@@ -11,7 +11,7 @@ dependencies:
   http: ^1.6.0
   ohlhof_software_ai_core:
     git:
-      url: https://github.com/frankohlhof/ohlhof_software_ai_core.git
+      url: https://github.com/Ohlhof-Software-ApS/ohlhof_software_ai_core.git
       ref: v0.1.0
   shelf: ^1.4.2
   shelf_router: ^1.1.2
