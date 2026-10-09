@@ -1,21 +1,20 @@
-# Use latest stable channel SDK.
+# syntax=docker/dockerfile:1
 FROM dart:stable AS build
 
-# Resolve app dependencies.
 WORKDIR /app
 COPY pubspec.* ./
-RUN dart pub get
+RUN --mount=type=secret,id=gh_token \
+    GIT_CONFIG_COUNT=1 \
+    GIT_CONFIG_KEY_0="url.https://x-access-token:$(cat /run/secrets/gh_token)@github.com/.insteadOf" \
+    GIT_CONFIG_VALUE_0="https://github.com/" \
+    dart pub get
 
-# Copy app source code (except anything in .dockerignore) and AOT compile app.
 COPY . .
 RUN dart build cli --target bin/server.dart -o output
 
-# Build minimal serving image from AOT-compiled `/server`
-# and the pre-built AOT-runtime in the `/runtime/` directory of the base image.
 FROM scratch
 COPY --from=build /runtime/ /
 COPY --from=build /app/output/bundle/ /app/
 
-# Start server.
 EXPOSE 8080
 CMD ["/app/bin/server"]

@@ -7,3 +7,5 @@ build/
 .gitignore
 .idea/
 .packages
+.fvm/
+pubspec_overrides.yaml

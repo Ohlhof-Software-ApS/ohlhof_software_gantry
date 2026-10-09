@@ -3,3 +3,4 @@
 .dart_tool/
 .fvm/
 pubspec_overrides.yaml
+**/.DS_Store
