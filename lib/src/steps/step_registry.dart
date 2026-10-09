@@ -1,5 +1,9 @@
 import '../config/run_config.dart';
 import '../engine/step_context.dart';
+import 'gate_step.dart';
+import 'implement/implement_step.dart';
+import 'investigate/investigate_step.dart';
+import 'report_step.dart';
 
 /// Placeholder for a step type this build does not implement yet.
 class NotAvailableStep implements RunStep {
@@ -14,9 +18,10 @@ class NotAvailableStep implements RunStep {
       StepOutcome.failed('step $type not available in this build yet');
 }
 
-/// The report step of this build: writes the minimal REPORT.md and
-/// succeeds. The engine rewrites the minimal report with the final status
-/// at the end of the run (artifact `reportIsMinimal`).
+/// A report step that only writes the minimal REPORT.md and succeeds. The
+/// engine rewrites the minimal report with the final status at the end of
+/// the run (artifact `reportIsMinimal`). Kept for tests and fallbacks; the
+/// registry uses the full ReportStep.
 class MinimalReportStep implements RunStep {
   /// Creates the step.
   const MinimalReportStep();
@@ -28,7 +33,7 @@ class MinimalReportStep implements RunStep {
   Future<StepOutcome> run(StepContext ctx) async {
     ctx.folder.writeMinimalReport(
       ctx.state,
-      'Minimal report (this build has no full report step yet); the final status is filled in at the end of the run.',
+      'Minimal report; the final status is filled in at the end of the run.',
     );
     return const StepOutcome.succeeded(
       note: 'minimal REPORT.md written',
@@ -45,7 +50,10 @@ class StepRegistry {
 
   /// The implementation of [spec].
   RunStep create(StepSpec spec) => switch (spec) {
-    ReportSpec() => const MinimalReportStep(),
+    InvestigateSpec s => InvestigateStep(s),
+    ImplementSpec s => ImplementStep(s),
+    GateSpec s => GateStep(s),
+    ReportSpec s => ReportStep(s),
     _ => NotAvailableStep(spec.type),
   };
 }

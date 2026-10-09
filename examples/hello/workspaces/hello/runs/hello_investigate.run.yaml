@@ -1,0 +1,24 @@
+gantry: 0
+run: hello-investigate
+intent: Add a greeting function to hello_pkg (greeting(name) returns "Hello, <name>!") with a unit test, exported from the package library.
+workspace: hello
+# No plan: investigate answers the question, implement derives the work packages from intent + dossier.
+routing:
+  default: "claude:claude-opus-5-5"
+  # Placeholder: switch to "lyceum:moonshotai/kimi-k3" once a lyceum provider
+  # (kind openai_compatible, baseUrl, keyEnv) is declared in machine.yaml.
+  investigate: "gemini:gemini-3.8-flash"
+  implement: "claude:claude-opus-5-5"
+merge: manual
+steps:
+  - investigate:
+      question: "Where would a greeting feature live and which tests exist?"
+      scope: [hello_pkg/lib, hello_pkg/test]
+      maxRounds: 4
+  - implement:
+      mode: derive
+      perWpGates: [static]
+      fixAttempts: 1
+  - gate:
+      levels: [static, unit]
+  - report: {}

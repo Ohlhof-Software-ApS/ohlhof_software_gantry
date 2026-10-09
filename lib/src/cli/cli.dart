@@ -11,10 +11,12 @@ import '../config/machine_config.dart';
 import '../config/validation.dart';
 import '../config/yaml_loader.dart';
 import '../engine/escalation.dart';
+import '../engine/merge_hook.dart';
 import '../engine/run_engine.dart';
 import '../engine/run_state.dart';
 import '../engine/step_context.dart';
 import '../events/run_folder.dart';
+import '../gates/gate_runner.dart';
 import '../notify/run_notifier.dart';
 import '../runners/runner.dart';
 import '../sandbox/command_allowlist.dart';
@@ -22,6 +24,7 @@ import '../sandbox/git_client.dart';
 import '../sandbox/repo_cache.dart';
 import '../sandbox/toolchain_resolver.dart';
 import '../sandbox/workspace_sandbox.dart';
+import '../steps/implement/wp_executor.dart';
 import '../steps/step_registry.dart';
 import 'doctor.dart';
 
@@ -84,6 +87,9 @@ BuiltEngine buildEngine({
   final list = allowlist ?? CommandAllowlist.fromBundle(bundle);
   final runners = RunnerRegistry.fromMachine(bundle.machine, RunnerDeps(shell: shell, allowlist: list));
   final sandbox = WorkspaceSandbox(git: git, repoCache: repoCache, toolchains: toolchains);
+  final gates = GateRunner.forSandbox(sandbox, toolchains, runners);
+  final wpExecutor = WpExecutor();
+  final mergeHook = MergeHook(sandbox: sandbox);
   final services = ServiceRegistry()
     ..register<ShellRunner>(shell)
     ..register<GitClient>(git)
@@ -91,13 +97,16 @@ BuiltEngine buildEngine({
     ..register<ToolchainResolver>(toolchains)
     ..register<CommandAllowlist>(list)
     ..register<RunnerRegistry>(runners)
-    ..register<WorkspaceSandbox>(sandbox);
+    ..register<WorkspaceSandbox>(sandbox)
+    ..register<GateRunner>(gates)
+    ..register<WpExecutor>(wpExecutor)
+    ..register<MergeHook>(mergeHook);
   final engine = RunEngine(
     bundle: bundle,
     registry: registry,
     services: services,
     notifier: notifier ?? const NoOpRunNotifier(),
-    hooks: [sandbox],
+    hooks: [sandbox, gates, wpExecutor, mergeHook],
     providers: providers,
     env: env,
     listenSigint: listenSigint,

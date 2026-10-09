@@ -1,0 +1,19 @@
+gantry: 0
+name: frank-mac
+home: /tmp/gantry-home
+# Child processes never inherit PATH: fvm (Homebrew) lives here on Apple Silicon.
+pathDirs: [/opt/homebrew/bin]
+providers:
+  claude:
+    kind: anthropic
+    keyEnv: CLAUDE_API_KEY
+  gemini:
+    kind: gemini
+    keyEnv: GEMINI_API_KEY
+toolchains:
+  dart:
+    cmd: fvm dart
+    versionCmd: fvm dart --version
+runners:
+  local:
+    kind: local

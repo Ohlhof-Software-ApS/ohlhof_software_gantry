@@ -1,0 +1,16 @@
+gantry: 0
+run: hello
+intent: Add a greeting function to hello_pkg (greeting(name) returns "Hello, <name>!") with a unit test, exported from the package library.
+workspace: hello
+plan: ../plans/hello.plan.json
+routing:
+  default: "claude:claude-opus-5-5"
+  implement: "claude:claude-opus-5-5"
+merge: manual
+steps:
+  - implement:
+      perWpGates: [static]
+      fixAttempts: 1
+  - gate:
+      levels: [static, unit]
+  - report: {}

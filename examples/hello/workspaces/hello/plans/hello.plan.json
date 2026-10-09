@@ -1,0 +1,24 @@
+{
+  "gantry": 0,
+  "name": "Hello greeting",
+  "goal": "hello_pkg offers a greeting function so the Gantry value moment can be shown end to end on a tiny package.",
+  "valueMoment": "gantry run leaves a commit with greeting.dart and its test on gantry/<runId>, green static and unit gates and a REPORT.md.",
+  "coreRisk": "",
+  "assumptions": [],
+  "workPackages": [
+    {
+      "index": 1,
+      "title": "Greeting function",
+      "goal": "Add greeting(name) to hello_pkg with a unit test.",
+      "deliverable": "fvm dart analyze --fatal-infos is clean and fvm dart test passes, including test/greeting_test.dart.",
+      "files": ["hello_pkg/lib/src/greeting.dart", "hello_pkg/test/greeting_test.dart"],
+      "hubFiles": ["hello_pkg/lib/hello_pkg.dart"],
+      "details": "Create hello_pkg/lib/src/greeting.dart with a top-level function `String greeting(String name)` that returns 'Hello, <name>!' (trimmed name; an empty or blank name returns 'Hello, world!'). Give it a one-line /// doc comment. Export it from the package library hello_pkg/lib/hello_pkg.dart by adding `export 'src/greeting.dart';` - keep the existing exports intact. Create hello_pkg/test/greeting_test.dart using package:test and package:hello_pkg/hello_pkg.dart with tests for a normal name, a name with surrounding spaces and a blank name. Do not touch pubspec.yaml (package:test is already a dev dependency of the dart create template).",
+      "manualTasks": [],
+      "acceptance": [
+        {"kind": "test", "project": "hello_pkg", "command": "unit", "text": "the unit tests incl. test/greeting_test.dart pass"},
+        {"kind": "code", "text": "hello_pkg/lib/hello_pkg.dart exports src/greeting.dart"}
+      ]
+    }
+  ]
+}

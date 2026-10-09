@@ -1,0 +1,10 @@
+gantry: 0
+workspace: hello
+projects:
+  - name: hello_pkg
+    repo: /tmp/gantry-hello.git
+    # no branch: key - the target branch is the bare repo's remote HEAD
+    stack: dart
+    scopes:
+      write: [lib, test]
+manualFiles: [pubspec.yaml, pubspec.lock]

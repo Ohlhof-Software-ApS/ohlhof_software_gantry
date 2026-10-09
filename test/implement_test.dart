@@ -1,0 +1,514 @@
+@TestOn('mac-os || linux')
+library;
+
+import 'dart:io';
+
+import 'package:ohlhof_software_ai_core/routing.dart' show StageRunner;
+import 'package:ohlhof_software_gantry/gantry.dart';
+import 'package:test/test.dart';
+
+import 'support/fake_provider.dart';
+
+String _machine(String home) => '''
+gantry: 0
+name: test
+home: "$home"
+pathDirs: [/opt/homebrew/bin]
+providers:
+  claude:
+    kind: anthropic
+    keyEnv: GANTRY_TEST_KEY
+toolchains:
+  dart: fvm dart
+prices:
+  claude-opus-5-5: {in: 4, out: 20}
+''';
+
+const _workspace = '''
+gantry: 0
+workspace: hello
+projects:
+  - name: hello_pkg
+    repo: /tmp/gantry-hello-test.git
+    stack: dart
+    scopes:
+      write: [lib, test]
+manualFiles: [pubspec.yaml]
+''';
+
+const _run = '''
+gantry: 0
+run: implement test
+intent: Add a greeting function.
+workspace: hello
+plan: ../plans/hello.plan.json
+routing:
+  default: "claude:claude-opus-5-5"
+steps:
+  - implement:
+      perWpGates: [static]
+      fixAttempts: 3
+  - report
+''';
+
+const _plan = '''
+{
+  "gantry": 0,
+  "name": "Hello greeting",
+  "goal": "Greet people.",
+  "workPackages": [
+    {
+      "index": 1,
+      "title": "Greeting function",
+      "goal": "Add greeting(name).",
+      "files": ["hello_pkg/lib/src/greeting.dart", "hello_pkg/test/greeting_test.dart"],
+      "manualTasks": ["Run the hello example by hand"]
+    }
+  ]
+}
+''';
+
+class _Fx {
+  _Fx(this.root);
+
+  final String root;
+
+  String get home => '$root/home';
+
+  String get runFile => '$root/config/workspaces/hello/runs/hello.run.yaml';
+
+  void write(String rel, String content) {
+    final f = File('$root/$rel');
+    f.parent.createSync(recursive: true);
+    f.writeAsStringSync(content);
+  }
+
+  Future<ConfigBundle> load() {
+    write('config/machine/machine.yaml', _machine(home));
+    write('config/workspaces/hello/workspace.yaml', _workspace);
+    write('config/workspaces/hello/runs/hello.run.yaml', _run);
+    write('config/workspaces/hello/plans/hello.plan.json', _plan);
+    return ConfigBundle.load(configRoot: '$root/config', runFile: runFile, environment: const {});
+  }
+
+  Future<StepContext> context(ConfigBundle bundle, FakeProvider provider, {GateRunner? gates}) async {
+    final folder = await RunFolder.create(home: home, workspace: 'hello', run: 'implement test');
+    final services = ServiceRegistry();
+    if (gates != null) services.register<GateRunner>(gates);
+    final resolver = RunStageResolver(bundle.run.routing, bundle.machine);
+    return StepContext(
+      bundle: bundle,
+      folder: folder,
+      state: RunState.fresh(runId: folder.runId),
+      blackboard: <String, Object?>{},
+      services: services,
+      cancel: CancelToken(),
+      stopRules: StopRuleTracker(bundle.run.stopRules),
+      cost: CostTracker(estimateUsd: 0, multiplier: 3),
+      escalations: EscalationStore(folder),
+      notifier: const NoOpRunNotifier(),
+      clock: RunClock(0),
+      runnerFactory: (role, step) => StageRunner(
+        resolver: FixedRoleResolver(resolver, role),
+        providers: {'claude': provider},
+        sleep: (_) async {},
+      ),
+    );
+  }
+}
+
+class _FakeGates extends GateRunner {
+  _FakeGates(MachineConfig machine, List<GateReport> script)
+    : script = List.of(script),
+      super(
+        toolchains: ToolchainResolver(machine, parentEnvironment: const {}),
+        runners: RunnerRegistry(const {}),
+        projectRootOf: (p) => p,
+        baselineRootOf: (p) async => p,
+      );
+
+  final List<GateReport> script;
+
+  final List<String> calls = [];
+
+  @override
+  Future<GateReport> evaluate(
+    String project,
+    String level, {
+    String label = '',
+    Set<String> onlyTestFiles = const {},
+    List<Signature> extraNewSignatures = const [],
+  }) async {
+    calls.add('$project/$level');
+    return script.removeAt(0);
+  }
+}
+
+class _BodyStep implements RunStep {
+  _BodyStep(this.body);
+
+  final Future<void> Function(StepContext ctx) body;
+
+  @override
+  String get type => 'report';
+
+  @override
+  Future<StepOutcome> run(StepContext ctx) async {
+    await body(ctx);
+    return const StepOutcome.succeeded(note: 'committed');
+  }
+}
+
+class _BodyRegistry extends StepRegistry {
+  const _BodyRegistry(this.body);
+
+  final Future<void> Function(StepContext ctx) body;
+
+  @override
+  RunStep create(StepSpec spec) => spec is ReportSpec ? _BodyStep(body) : super.create(spec);
+}
+
+Future<void> _git(List<String> args, String cwd) async {
+  final r = await Process.run('git', [
+    '-c',
+    'user.name=Seed',
+    '-c',
+    'user.email=seed@example.com',
+    ...args,
+  ], workingDirectory: cwd);
+  if (r.exitCode != 0) {
+    throw StateError('git ${args.join(' ')} failed in $cwd:\n${r.stdout}\n${r.stderr}');
+  }
+}
+
+Future<String?> _rev(String dir, String ref) async {
+  final r = await Process.run('git', ['rev-parse', '--verify', '--quiet', ref], workingDirectory: dir);
+  return r.exitCode == 0 ? '${r.stdout}'.trim() : null;
+}
+
+void _writeFiles(String dir, Map<String, String> files) {
+  for (final e in files.entries) {
+    final f = File('$dir/${e.key}');
+    f.parent.createSync(recursive: true);
+    f.writeAsStringSync(e.value);
+  }
+}
+
+/// A bare remote with default branch [branch] plus its seed clone.
+Future<(String, String)> _remote(String root, String name, String branch) async {
+  final bare = '$root/remotes/$name.git';
+  Directory(bare).createSync(recursive: true);
+  await _git(['init', '--bare', '--initial-branch=$branch', bare], root);
+  final seed = '$root/seeds/$name';
+  Directory(seed).createSync(recursive: true);
+  await _git(['init', '--initial-branch=$branch', seed], root);
+  await _git(['remote', 'add', 'origin', bare], seed);
+  _writeFiles(seed, {'a.txt': 'one\n'});
+  await _git(['add', '-A'], seed);
+  await _git(['commit', '-q', '-m', 'seed'], seed);
+  await _git(['push', '-q', 'origin', branch], seed);
+  return (bare, seed);
+}
+
+Future<void> _commitBoth(StepContext ctx) async {
+  final sandbox = ctx.services.get<WorkspaceSandbox>();
+  for (final p in sandbox.projects) {
+    final root = sandbox.projectRoot(p);
+    File('$root/a.txt').writeAsStringSync('feature $p\n');
+    await sandbox.git.commitAll(root, 'feature $p');
+  }
+}
+
+Future<RunFolder> _mergeRun(
+  String root,
+  String alpha,
+  String beta,
+  Future<void> Function(StepContext ctx) body,
+) async {
+  final home = '$root/home';
+  final cfg = '$root/mcfg';
+  _writeFiles(cfg, {
+    'machine/machine.yaml': '''
+gantry: 0
+name: test
+home: "$home"
+pathDirs: [/opt/homebrew/bin]
+providers:
+  claude:
+    kind: anthropic
+    keyEnv: GANTRY_TEST_KEY
+''',
+    'workspaces/mrg/workspace.yaml': '''
+gantry: 0
+workspace: mrg
+projects:
+  - name: alpha
+    repo: "$alpha"
+    stack: dart
+    scopes:
+      write: [lib]
+  - name: beta
+    repo: "$beta"
+    stack: dart
+    scopes:
+      write: [lib]
+''',
+    'workspaces/mrg/runs/mrg.run.yaml': '''
+gantry: 0
+run: merge test
+intent: Exercise the merge hook.
+workspace: mrg
+merge: auto
+routing:
+  default: "claude:claude-opus-5-5"
+steps:
+  - report
+''',
+  });
+  final env = {'HOME': root, 'GIT_CONFIG_NOSYSTEM': '1'};
+  final bundle = await ConfigBundle.load(
+    configRoot: cfg,
+    runFile: '$cfg/workspaces/mrg/runs/mrg.run.yaml',
+    environment: env,
+  );
+  final built = buildEngine(
+    bundle: bundle,
+    home: home,
+    environment: env,
+    providers: const {},
+    registry: _BodyRegistry(body),
+  );
+  final folder = await built.engine.prepare(home);
+  expect(await built.engine.execute(folder), RunStatus.succeeded);
+  return folder;
+}
+
+void main() {
+  late Directory tmp;
+  late String root;
+
+  setUp(() {
+    tmp = Directory.systemTemp.createTempSync('gantry_implement_');
+    root = tmp.resolveSymbolicLinksSync();
+  });
+
+  tearDown(() => tmp.deleteSync(recursive: true));
+
+  test('Applier writes inside scopes and blocks manual files, outside-scope paths and unknown projects', () async {
+    Directory('$root/ws/hello_pkg').createSync(recursive: true);
+    const ws = WorkspaceConfig(
+      file: 'workspace.yaml',
+      name: 'hello',
+      projects: [
+        ProjectSpec(name: 'hello_pkg', repo: '/tmp/x', stack: 'dart', writeScopes: ['lib', 'test']),
+      ],
+      manualFiles: ['pubspec.yaml'],
+    );
+    final applier = Applier(workspace: ws, stacks: builtinStacks(), projectRootOf: (p) => '$root/ws/$p');
+    final report = await applier.apply(const [
+      GeneratedFile(fileName: 'hello_pkg/lib/src/greeting.dart', code: 'a\nb\n'),
+      GeneratedFile(fileName: 'hello_pkg/lib/pubspec.yaml', code: 'name: x\n'),
+      GeneratedFile(fileName: 'hello_pkg/bin/main.dart', code: 'void main() {}\n'),
+      GeneratedFile(fileName: 'other/lib/a.dart', code: ''),
+      GeneratedFile(fileName: 'hello_pkg/lib/../../escape.dart', code: ''),
+    ]);
+    expect(report.applied, hasLength(1));
+    expect(report.applied.single.path, 'hello_pkg/lib/src/greeting.dart');
+    expect(report.applied.single.created, isTrue);
+    expect(report.applied.single.lines, 3);
+    expect(File('$root/ws/hello_pkg/lib/src/greeting.dart').readAsStringSync(), 'a\nb\n');
+    expect(report.touchedProjects, {'hello_pkg'});
+
+    final reasons = {for (final s in report.skipped) s.path: s.reason};
+    expect(reasons.keys, hasLength(4));
+    expect(reasons['hello_pkg/lib/pubspec.yaml'], contains('read-only'));
+    expect(reasons['hello_pkg/bin/main.dart'], contains('outside the write scopes'));
+    expect(reasons['other/lib/a.dart'], contains('unknown project'));
+    expect(reasons['hello_pkg/lib/../../escape.dart'], isNotNull);
+    expect(File('$root/ws/hello_pkg/bin/main.dart').existsSync(), isFalse);
+    expect(File('$root/ws/hello_pkg/lib/pubspec.yaml').existsSync(), isFalse);
+  });
+
+  test('manual tasks dedupe structurally by kind and normalized target, merging sources', () {
+    final tasks = ManualTasks.dedupe([
+      ManualTask(kind: 'env', target: 'CLAUDE_API_KEY', text: 'Export the key', sources: [2]),
+      ManualTask(kind: 'ENV', target: '  claude_api_key ', text: 'Set it on the server', sources: [1]),
+      ManualTask(kind: 'package', target: 'http', text: 'pub add http', sources: [1]),
+      ManualTask(kind: 'weird', text: 'Check the logs'),
+      ManualTask(kind: 'other', text: 'check   the LOGS', sources: [3]),
+    ]);
+    expect(tasks, hasLength(3));
+    expect(tasks.first.kind, 'env');
+    expect(tasks.first.text, 'Export the key');
+    expect(tasks.first.sources, [1, 2]);
+    expect(tasks.last.kind, 'other');
+    expect(tasks.last.sources, [3]);
+
+    final bb = <String, Object?>{};
+    ManualTasks.addToBlackboard(bb, tasks);
+    final merged = ManualTasks.addToBlackboard(bb, [ManualTask(kind: 'package', target: 'HTTP', text: 'x', sources: [4])]);
+    expect(merged, hasLength(3));
+    expect(merged.firstWhere((t) => t.kind == 'package').sources, [1, 4]);
+    expect(ManualTasks.fromBlackboard(bb[ManualTasks.blackboardKey]), hasLength(3));
+  });
+
+  test('WpExecutor applies via the guard, reports blocked paths and stops on sameErrorTwice', () async {
+    final fx = _Fx(root);
+    fx.write('ws/hello_pkg/pubspec.yaml', 'name: hello_pkg\n');
+    fx.write('ws/hello_pkg/lib/hello_pkg.dart', 'library;\n');
+    final bundle = await fx.load();
+    final output = {
+      'files': [
+        {'fileName': 'hello_pkg/lib/src/greeting.dart', 'code': "/// Greets.\nString greeting(String n) => 'Hi \$n';\n"},
+        {'fileName': 'hello_pkg/pubspec.yaml', 'code': 'name: x\n'},
+      ],
+      'manualTasks': [
+        {'kind': 'test', 'target': 'hello_pkg', 'text': 'Run the tests'},
+      ],
+      'newDependencies': <Object?>[],
+      'summary': 'greeting added',
+    };
+    final provider = FakeProvider('claude', [output, output]);
+    const sig = Signature(
+      tool: 'analyze',
+      file: 'hello_pkg/lib/src/greeting.dart',
+      code: 'undefined_identifier',
+      message: "Undefined name 'x'",
+    );
+    const red = GateReport(
+      project: 'hello_pkg',
+      level: 'static',
+      status: GateStatus.red,
+      newSignatures: [sig],
+      tail: 'error x',
+    );
+    final gates = _FakeGates(bundle.machine, const [red, red]);
+    final ctx = await fx.context(bundle, provider, gates: gates);
+    final commits = <String>[];
+    final executor = WpExecutor(
+      projectRootOf: (p) => '$root/ws/$p',
+      commit: (p, m) async {
+        commits.add('$p:$m');
+        return true;
+      },
+    )..attach(ctx);
+
+    final result = await executor.execute(bundle.plan!.workPackages.single, perWpGates: const ['static'], fixAttempts: 3);
+    expect(result.red, isTrue);
+    expect(result.attempts, 2);
+    expect(result.stopReason, contains('sameErrorTwice'));
+    expect(provider.requests, hasLength(2));
+    expect(provider.requests.first.input, isNot(contains('FIX ROUND')));
+    expect(provider.requests.last.input, contains('FIX ROUND 2'));
+    expect(provider.requests.last.input, contains('undefined_identifier'));
+    expect(provider.requests.last.input, contains('WRITE POLICY'));
+    expect(gates.calls, ['hello_pkg/static', 'hello_pkg/static']);
+    expect(File('$root/ws/hello_pkg/lib/src/greeting.dart').existsSync(), isTrue);
+    expect(result.skipped.map((s) => s.path), contains('hello_pkg/pubspec.yaml'));
+    expect(commits.single, contains('WP 1 Greeting function'));
+
+    final stops = ctx.folder.readEvents().where((e) => e.type == RunEventType.stopRule).toList();
+    expect(stops, hasLength(1));
+    expect(stops.single.data['rule'], 'sameErrorTwice');
+    expect(File('${ctx.folder.path}/wps/wp_01_attempt_1.json').existsSync(), isTrue);
+    expect(File('${ctx.folder.path}/wps/wp_01_attempt_2.json').existsSync(), isTrue);
+    expect(ctx.folder.readEvents().any((e) => e.type == RunEventType.filesApplied), isTrue);
+
+    final results = ctx.blackboard[WpExecutor.resultsKey] as List;
+    expect((results.single as Map)['red'], isTrue);
+    final tasks = ManualTasks.fromBlackboard(ctx.blackboard[ManualTasks.blackboardKey]);
+    expect(tasks, hasLength(2));
+    expect(tasks.firstWhere((t) => t.kind == 'test').sources, [1]);
+    expect(executor.doneIndexes(), isEmpty);
+  });
+
+  test('REPORT.md contains every section', () async {
+    final fx = _Fx(root);
+    final bundle = await fx.load();
+    final ctx = await fx.context(bundle, FakeProvider('claude', const []));
+    ctx.blackboard
+      ..['runBranch'] = 'gantry/x'
+      ..['targetBranches'] = {'hello_pkg': 'main'}
+      ..['findings'] = [
+        {'severity': 'major', 'source': 'seam_check', 'text': 'seam changed on one side only'},
+      ]
+      ..['manualTasks'] = [
+        ManualTask(kind: 'env', target: 'CLAUDE_API_KEY', text: 'Export the key', sources: [1]).toJson(),
+      ]
+      ..['finalGates'] = [
+        const GateReport(project: 'hello_pkg', level: 'static', status: GateStatus.green).toJson(includeTail: false),
+      ]
+      ..['wpResults'] = [
+        const WpResult(index: 1, title: 'Greeting function', red: false, summary: 'done').toJson(),
+      ];
+    ctx.state.putStepResult(const StepResult(index: 0, type: 'implement', status: 'succeeded', note: '1 WP'));
+
+    final md = await ReportBuilder.build(ctx);
+    for (final heading in const [
+      '## 1. Intent',
+      '## 2. Outcome',
+      '## 3. Per-step summary',
+      '## 4. Files changed',
+      '## 5. Gates',
+      '## 6. Findings',
+      '## 7. Escalations and answers',
+      '## 8. Parked manual tasks',
+      '## 9. Cost and duration',
+      '## 10. Proposed knowledge updates',
+      '## 11. Pointers',
+    ]) {
+      expect(md, contains(heading));
+    }
+    expect(md, contains('- Status: succeeded'));
+    expect(md, contains('- Merge: manual'));
+    expect(md, contains('| hello_pkg | gantry/x | main |'));
+    expect(md, contains('seam changed on one side only'));
+    expect(md, contains('CLAUDE_API_KEY'));
+    expect(md, contains('Run the hello example by hand'));
+    expect(md, contains('WP 1 Greeting function: green'));
+    expect(md.length, lessThanOrEqualTo(ReportBuilder.maxChars));
+
+    final outcome = await const ReportStep().run(ctx);
+    expect(outcome.status, StepStatus.succeeded);
+    expect(File(ctx.folder.reportPath).readAsStringSync(), contains('## 11. Pointers'));
+  });
+
+  group('MergeHook', () {
+    test('one conflicting repo: nothing is merged anywhere and both run branches are pushed', () async {
+      final (alpha, _) = await _remote(root, 'alpha', 'main');
+      final (beta, betaSeed) = await _remote(root, 'beta', 'master');
+      final alphaMainBefore = await _rev(alpha, 'refs/heads/main');
+      final folder = await _mergeRun(root, alpha, beta, (ctx) async {
+        await _commitBoth(ctx);
+        File('$betaSeed/a.txt').writeAsStringSync('upstream\n');
+        await _git(['commit', '-q', '-am', 'upstream'], betaSeed);
+        await _git(['push', '-q', 'origin', 'master'], betaSeed);
+      });
+
+      final merge = folder.readArtifacts()['merge'] as Map;
+      expect(merge['status'], 'skipped_conflict');
+      expect((merge['conflicts'] as Map).keys, ['beta']);
+      expect(await _rev(alpha, 'refs/heads/main'), alphaMainBefore);
+      final branch = 'refs/heads/gantry/${folder.runId}';
+      expect(await _rev(alpha, branch), isNotNull);
+      expect(await _rev(beta, branch), isNotNull);
+      final findings = folder.readArtifacts()['findings'] as List;
+      expect(findings.any((f) => '${(f as Map)['text']}'.contains('merge conflict in beta')), isTrue);
+    });
+
+    test('both clean: merges and pushes both targets (main and master), run branches stay local', () async {
+      final (alpha, _) = await _remote(root, 'alpha', 'main');
+      final (beta, _) = await _remote(root, 'beta', 'master');
+      final folder = await _mergeRun(root, alpha, beta, _commitBoth);
+
+      final merge = folder.readArtifacts()['merge'] as Map;
+      expect(merge['status'], 'merged');
+      expect(merge['targetBranches'], {'alpha': 'main', 'beta': 'master'});
+      expect(await _rev(alpha, 'refs/heads/main'), await _rev('${folder.path}/ws/alpha', 'HEAD'));
+      expect(await _rev(beta, 'refs/heads/master'), await _rev('${folder.path}/ws/beta', 'HEAD'));
+      final branch = 'refs/heads/gantry/${folder.runId}';
+      expect(await _rev(alpha, branch), isNull);
+      expect(await _rev(beta, branch), isNull);
+    });
+  });
+}

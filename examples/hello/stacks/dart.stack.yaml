@@ -1,0 +1,18 @@
+gantry: 0
+stack: dart
+detect: [pubspec.yaml]
+toolchain: dart
+manifest: pubspec.yaml
+importCheck: dart
+surface: dart
+writeExtensions: [.dart]
+# Fresh worktrees have no .dart_tool: resolve packages before analyze/test,
+# otherwise package imports in new test files show up as new signatures.
+gates:
+  static: "{dart} pub get && {dart} analyze --fatal-infos"
+  unit: "{dart} pub get && {dart} test"
+envPatterns:
+  - "requires SDK version"
+  - "version solving failed"
+  - "command not found"
+  - "Could not find package"
