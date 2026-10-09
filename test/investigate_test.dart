@@ -7,7 +7,8 @@ import 'package:test/test.dart';
 
 import 'support/fake_provider.dart';
 
-String _machine(String home) => '''
+String _machine(String home) =>
+    '''
 gantry: 0
 name: test
 home: "$home"
@@ -33,7 +34,8 @@ projects:
 manualFiles: [pubspec.yaml]
 ''';
 
-String _run({int maxRounds = 4, String extra = ''}) => '''
+String _run({int maxRounds = 4, String extra = ''}) =>
+    '''
 gantry: 0
 run: investigate test
 intent: Add a greeting function.
@@ -45,7 +47,7 @@ steps:
       question: Where would a greeting live?
       scope: [hello_pkg/lib, hello_pkg/test]
       maxRounds: $maxRounds
-${extra}  - report
+$extra  - report
 ''';
 
 const Map<String, Object?> _emptyDossier = {
@@ -188,10 +190,7 @@ void main() {
   test('two tool rounds, then done: dossier files, blackboard and proposals', () async {
     final bundle = await fx.load();
     final provider = FakeProvider('claude', [
-      _round([
-        _req('list', path: 'hello_pkg/lib'),
-        _req('read', path: 'hello_pkg/lib/hello_pkg.dart'),
-      ]),
+      _round([_req('list', path: 'hello_pkg/lib'), _req('read', path: 'hello_pkg/lib/hello_pkg.dart')]),
       _round([
         _req('grep', pattern: 'package:test'),
         _req('read', path: 'hello_pkg/test/hello_test.dart', from: 1, to: 3),
@@ -224,7 +223,9 @@ void main() {
     expect(WpExecutor.dossierSummary(ctx.blackboard), contains('hello() returns hello'));
     expect(ctx.blackboard['knowledgeProposals'] as List, hasLength(1));
 
-    final toolEvents = ctx.folder.readEvents().where((e) => e.type == RunEventType.info && e.data['tool'] != null);
+    final toolEvents = ctx.folder.readEvents().where(
+      (e) => e.type == RunEventType.info && e.data['tool'] != null,
+    );
     expect(toolEvents, hasLength(4));
   });
 
@@ -249,7 +250,9 @@ void main() {
     const ws = WorkspaceConfig(
       file: 'workspace.yaml',
       name: 'w',
-      projects: [ProjectSpec(name: 'hello_pkg', repo: '/tmp/x', stack: 'dart', writeScopes: ['lib'])],
+      projects: [
+        ProjectSpec(name: 'hello_pkg', repo: '/tmp/x', stack: 'dart', writeScopes: ['lib']),
+      ],
     );
     final tools = InvestigateTools(
       workspace: ws,

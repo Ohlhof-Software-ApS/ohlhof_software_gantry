@@ -115,7 +115,9 @@ List<ManifestProblem> checkPubspec(String content) {
     if (env is! Map) {
       out.add(ManifestProblem('environment', 'must be a map, got ${describeType(env)}'));
     } else if (env.containsKey('sdk') && env['sdk'] is! String) {
-      out.add(ManifestProblem('environment.sdk', 'must be a string like "^3.5.0", got ${describeType(env['sdk'])}'));
+      out.add(
+        ManifestProblem('environment.sdk', 'must be a string like "^3.5.0", got ${describeType(env['sdk'])}'),
+      );
     }
   }
   for (final key in _pubspecDepKeys) {
@@ -128,7 +130,9 @@ List<ManifestProblem> checkPubspec(String content) {
     for (final e in value.entries) {
       final v = e.value;
       if (v == null || v is String || v is Map) continue;
-      out.add(ManifestProblem('$key.${e.key}', 'must be a version string, null or a map, got ${describeType(v)}'));
+      out.add(
+        ManifestProblem('$key.${e.key}', 'must be a version string, null or a map, got ${describeType(v)}'),
+      );
     }
   }
   return out;
@@ -190,6 +194,25 @@ Map<String, StackProfile> loadStackProfiles(String configRoot, List<ValidationIs
     stacks[stem] = profile;
   }
   return stacks;
+}
+
+/// A project whose manifest is valid and whose throwaway worktree exists.
+class _PreparedProject {
+  const _PreparedProject({
+    required this.check,
+    required this.project,
+    required this.stack,
+    required this.handle,
+    required this.worktree,
+    required this.manifest,
+  });
+
+  final String check;
+  final ProjectSpec project;
+  final StackProfile stack;
+  final RepoHandle handle;
+  final String worktree;
+  final String manifest;
 }
 
 typedef _Add = void Function(DoctorLevel level, String check, String detail);
@@ -314,7 +337,9 @@ class Doctor {
     add(
       DoctorLevel.info,
       'setsid',
-      setsid == null ? 'not present (optional Linux extra, not required)' : 'present at $setsid (optional extra)',
+      setsid == null
+          ? 'not present (optional Linux extra, not required)'
+          : 'present at $setsid (optional extra)',
     );
     for (final p in machine.providers.values) {
       final set = (environment[p.keyEnv] ?? '').trim().isNotEmpty;
@@ -396,28 +421,53 @@ class Doctor {
     }
     if (ws == null) return;
     add(DoctorLevel.ok, 'workspace ${ws.name}', '${ws.projects.length} project(s)');
-    for (final p in ws.projects) {
-      await _checkProject(ws, p, gates, add);
+
+    // One temp root per workspace: all worktrees are siblings, exactly like
+    // runs/<id>/ws/<project>, so `path: ../<project>` dependencies resolve.
+    final tmp = await Directory.systemTemp.createTemp('gantry_doctor_');
+    final prepared = <_PreparedProject>[];
+    try {
+      for (final p in ws.projects) {
+        final ready = await _prepareProject(ws, p, tmp.path, add);
+        if (ready != null) prepared.add(ready);
+      }
+      for (final r in prepared) {
+        await _checkToolchainAndGate(r, gates, add);
+      }
+    } finally {
+      for (final r in prepared) {
+        await git.worktreeRemove(r.handle.dir, r.worktree);
+      }
+      try {
+        if (tmp.existsSync()) tmp.deleteSync(recursive: true);
+      } catch (_) {
+        // Temp leftovers are harmless.
+      }
     }
   }
 
-  Future<void> _checkProject(WorkspaceConfig ws, ProjectSpec p, bool gates, _Add add) async {
+  /// Reachability, target branch, manifest structure (first), detect files
+  /// and the sibling worktree; null when the project cannot be checked further.
+  Future<_PreparedProject?> _prepareProject(
+    WorkspaceConfig ws,
+    ProjectSpec p,
+    String tmpRoot,
+    _Add add,
+  ) async {
     final check = '${ws.name}/${p.name}';
-
-    // 1) reachability, cache, target branch
     try {
       await git.lsRemote(p.repo);
       add(DoctorLevel.ok, check, 'repo reachable: ${p.repo}');
     } catch (error) {
       add(DoctorLevel.fail, check, 'repo not reachable: ${p.repo} ($error)');
-      return;
+      return null;
     }
     final RepoHandle handle;
     try {
       handle = await repoCache.ensure(p);
     } catch (error) {
       add(DoctorLevel.fail, check, 'clone/fetch failed: $error');
-      return;
+      return null;
     }
     add(
       DoctorLevel.ok,
@@ -427,15 +477,14 @@ class Doctor {
     final stack = stacks[p.stack];
     if (stack == null) {
       add(DoctorLevel.fail, check, 'unknown stack "${p.stack}"');
-      return;
+      return null;
     }
 
-    // 2) manifest structure FIRST
     final content = await git.showFile(handle.dir, handle.baseRef, stack.manifest);
     if (content == null) {
       add(DoctorLevel.fail, check, 'manifest ${p.name}/${stack.manifest}: missing on ${handle.baseRef}');
       add(DoctorLevel.info, check, 'skipped: manifest invalid');
-      return;
+      return null;
     }
     final problems = checkManifest(stack.manifest, content);
     if (problems.isNotEmpty) {
@@ -443,32 +492,64 @@ class Doctor {
         add(DoctorLevel.fail, check, 'manifest ${p.name}/${stack.manifest}: $problem');
       }
       add(DoctorLevel.info, check, 'skipped: manifest invalid');
-      return;
+      return null;
     }
     add(DoctorLevel.ok, check, 'manifest ${stack.manifest} parses');
 
-    // 3) detect files
     for (final f in stack.detect) {
       final present = await git.showFile(handle.dir, handle.baseRef, f) != null;
-      add(present ? DoctorLevel.ok : DoctorLevel.warn, check, 'detect file $f ${present ? 'present' : 'missing'} for stack ${stack.stack}');
+      add(
+        present ? DoctorLevel.ok : DoctorLevel.warn,
+        check,
+        'detect file $f ${present ? 'present' : 'missing'} for stack ${stack.stack}',
+      );
     }
 
-    // 4) toolchain version vs manifest SDK (+ optional static gate)
-    final tmp = await Directory.systemTemp.createTemp('gantry_doctor_');
-    final wt = '${tmp.path}/${p.name}';
+    final wt = '$tmpRoot/${p.name}';
     try {
       await git.worktreeAdd(handle.dir, wt, baseRef: handle.baseRef, detach: true);
+    } catch (error) {
+      add(DoctorLevel.fail, check, 'throwaway worktree failed: $error');
+      return null;
+    }
+    return _PreparedProject(
+      check: check,
+      project: p,
+      stack: stack,
+      handle: handle,
+      worktree: wt,
+      manifest: content,
+    );
+  }
+
+  /// Toolchain version vs. manifest SDK, plus the optional static gate; runs
+  /// after ALL sibling worktrees of the workspace exist.
+  Future<void> _checkToolchainAndGate(_PreparedProject r, bool gates, _Add add) async {
+    final check = r.check;
+    final stack = r.stack;
+    try {
       final spec = machine.toolchains[stack.toolchain];
       if (spec == null) {
-        add(DoctorLevel.fail, check, 'toolchain "${stack.toolchain}" is not defined in machine.yaml toolchains');
+        add(
+          DoctorLevel.fail,
+          check,
+          'toolchain "${stack.toolchain}" is not defined in machine.yaml toolchains',
+        );
       } else {
-        final version = await toolchains.version(stack.toolchain, wt);
+        final version = await toolchains.version(stack.toolchain, r.worktree);
         if (version == null) {
           add(DoctorLevel.info, check, 'toolchain ${stack.toolchain}: no versionCmd configured');
         } else if (!version.ok) {
-          add(DoctorLevel.fail, check, 'toolchain ${stack.toolchain}: `${version.command}` failed (exit ${version.exitCode})');
+          add(
+            DoctorLevel.fail,
+            check,
+            'toolchain ${stack.toolchain}: `${version.command}` failed (exit ${version.exitCode})',
+          );
         } else if (stack.manifest == 'pubspec.yaml') {
-          final sdk = ToolchainResolver.checkSdk(ToolchainResolver.sdkConstraintOf(content), version.version);
+          final sdk = ToolchainResolver.checkSdk(
+            ToolchainResolver.sdkConstraintOf(r.manifest),
+            version.version,
+          );
           final level = switch (sdk.satisfied) {
             true => DoctorLevel.ok,
             false => DoctorLevel.fail,
@@ -479,16 +560,9 @@ class Doctor {
           add(DoctorLevel.ok, check, 'toolchain ${stack.toolchain}: ${version.version ?? 'version unknown'}');
         }
       }
-      if (gates) await _runStaticGate(check, stack, wt, add);
+      if (gates) await _runStaticGate(check, stack, r.worktree, add);
     } catch (error) {
-      add(DoctorLevel.fail, check, 'throwaway worktree failed: $error');
-    } finally {
-      await git.worktreeRemove(handle.dir, wt);
-      try {
-        if (tmp.existsSync()) tmp.deleteSync(recursive: true);
-      } catch (_) {
-        // Temp leftovers are harmless.
-      }
+      add(DoctorLevel.fail, check, 'toolchain/gate check failed: $error');
     }
   }
 
