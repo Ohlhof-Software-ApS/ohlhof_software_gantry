@@ -1,0 +1,435 @@
+@TestOn('mac-os || linux')
+library;
+
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:ohlhof_software_ai_core/workspace.dart' show ShellRunner;
+import 'package:ohlhof_software_gantry/gantry.dart';
+import 'package:test/test.dart';
+
+const _systemPath = '/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin';
+
+/// An isolated HOME (the temp root): tests never read the developer's global git config.
+Map<String, String> _homeEnv(String root) => {'HOME': root, 'GIT_CONFIG_NOSYSTEM': '1'};
+
+Future<void> _git(List<String> args, String cwd) async {
+  final r = await Process.run('git', [
+    '-c',
+    'user.name=Seed',
+    '-c',
+    'user.email=seed@example.com',
+    ...args,
+  ], workingDirectory: cwd);
+  if (r.exitCode != 0) {
+    throw StateError('git ${args.join(' ')} failed in $cwd:\n${r.stdout}\n${r.stderr}');
+  }
+}
+
+void _writeFiles(String dir, Map<String, String> files) {
+  for (final e in files.entries) {
+    final f = File('$dir/${e.key}');
+    f.parent.createSync(recursive: true);
+    f.writeAsStringSync(e.value);
+  }
+}
+
+/// A bare remote with default branch [branch] plus its seed clone.
+Future<(String, String)> _remote(
+  String root,
+  String name,
+  String branch, {
+  Map<String, String> files = const {'README.md': 'hello\n'},
+  Map<String, Map<String, String>> extraBranches = const {},
+}) async {
+  final bare = '$root/remotes/$name.git';
+  Directory(bare).createSync(recursive: true);
+  await _git(['init', '--bare', '--initial-branch=$branch', bare], root);
+  final seed = '$root/seeds/$name';
+  Directory(seed).createSync(recursive: true);
+  await _git(['init', '--initial-branch=$branch', seed], root);
+  await _git(['remote', 'add', 'origin', bare], seed);
+  _writeFiles(seed, files);
+  await _git(['add', '-A'], seed);
+  await _git(['commit', '-q', '-m', 'seed'], seed);
+  await _git(['push', '-q', 'origin', branch], seed);
+  for (final e in extraBranches.entries) {
+    await _git(['checkout', '-q', '-b', e.key], seed);
+    _writeFiles(seed, e.value);
+    await _git(['add', '-A'], seed);
+    await _git(['commit', '-q', '-m', 'branch ${e.key}'], seed);
+    await _git(['push', '-q', 'origin', e.key], seed);
+    await _git(['checkout', '-q', branch], seed);
+  }
+  return (bare, seed);
+}
+
+const _pubspec = 'name: pkg\nenvironment:\n  sdk: ^3.0.0\n';
+
+void main() {
+  late Directory tmp;
+  late String root;
+  late GitClient git;
+
+  setUp(() {
+    tmp = Directory.systemTemp.createTempSync('gantry_sandbox_');
+    root = tmp.resolveSymbolicLinksSync();
+    git = GitClient(const ShellRunner(), {'PATH': _systemPath, ..._homeEnv(root)});
+  });
+
+  tearDown(() => tmp.deleteSync(recursive: true));
+
+  test('worktrees are siblings on gantry/<runId> from the remote HEAD branch (main and master)', () async {
+    final (alpha, _) = await _remote(
+      root,
+      'alpha',
+      'main',
+      files: {'pubspec.yaml': _pubspec, 'lib/a.dart': '// a\n'},
+    );
+    final (beta, _) = await _remote(
+      root,
+      'beta',
+      'master',
+      files: {'pubspec.yaml': _pubspec, 'lib/b.dart': '// b\n'},
+    );
+    final home = '$root/home';
+    final cfg = '$root/config';
+    _writeFiles(cfg, {
+      'machine/machine.yaml':
+          '''
+gantry: 0
+name: test
+home: "$home"
+pathDirs: [/opt/homebrew/bin]
+providers:
+  claude:
+    kind: anthropic
+    keyEnv: GANTRY_TEST_KEY
+''',
+      'workspaces/sbx/workspace.yaml':
+          '''
+gantry: 0
+workspace: sbx
+projects:
+  - name: alpha
+    repo: "$alpha"
+    stack: dart
+    scopes:
+      write: [lib]
+  - name: beta
+    repo: "$beta"
+    stack: dart
+    scopes:
+      write: [lib]
+''',
+      'workspaces/sbx/runs/sbx.run.yaml': '''
+gantry: 0
+run: sandbox test
+intent: Exercise the sandbox.
+workspace: sbx
+routing:
+  default: "claude:claude-opus-5-5"
+steps:
+  - report
+''',
+    });
+    final env = _homeEnv(root);
+    final bundle = await ConfigBundle.load(
+      configRoot: cfg,
+      runFile: '$cfg/workspaces/sbx/runs/sbx.run.yaml',
+      environment: env,
+    );
+    final built = buildEngine(bundle: bundle, home: home, environment: env, providers: const {});
+    final folder = await built.engine.prepare(home);
+    expect(await built.engine.execute(folder), RunStatus.succeeded);
+
+    final wsAlpha = '${folder.path}/ws/alpha';
+    final wsBeta = '${folder.path}/ws/beta';
+    expect(File('$wsAlpha/.git').existsSync(), isTrue);
+    expect(File('$wsBeta/.git').existsSync(), isTrue);
+    expect(Directory(wsAlpha).parent.path, Directory(wsBeta).parent.path);
+
+    final branch = 'gantry/${folder.runId}';
+    expect(await git.run(['rev-parse', '--abbrev-ref', 'HEAD'], cwd: wsAlpha), branch);
+    expect(await git.run(['rev-parse', '--abbrev-ref', 'HEAD'], cwd: wsBeta), branch);
+    expect(await git.revParse(wsAlpha, 'HEAD'), await git.revParse('$home/repos/alpha', 'origin/main'));
+    expect(await git.revParse(wsBeta, 'HEAD'), await git.revParse('$home/repos/beta', 'origin/master'));
+
+    final artifacts = folder.readArtifacts();
+    expect(artifacts['targetBranches'], {'alpha': 'main', 'beta': 'master'});
+    expect((artifacts['baseCommits'] as Map).keys, containsAll(['alpha', 'beta']));
+
+    final envJson = jsonDecode(File('${folder.path}/env.json').readAsStringSync()) as Map<String, dynamic>;
+    final projects = envJson['projects'] as Map<String, dynamic>;
+    expect((projects['alpha'] as Map)['targetBranch'], 'main');
+    expect((projects['beta'] as Map)['targetBranch'], 'master');
+
+    final sandbox = built.sandbox;
+    expect(sandbox.projects, ['alpha', 'beta']);
+    expect(await sandbox.changedFiles('alpha'), isEmpty);
+    File('$wsAlpha/lib/new.dart').writeAsStringSync('// new\n');
+    final changed = await sandbox.changedFiles('alpha');
+    expect(changed.single.path, 'lib/new.dart');
+    expect(changed.single.status, 'added');
+
+    final baseline = await sandbox.baselineRoot('alpha');
+    expect(File('$baseline/.git').existsSync(), isTrue);
+    expect(File('${folder.path}/baseline/beta/.git').existsSync(), isTrue);
+    expect(File('$baseline/lib/new.dart').existsSync(), isFalse);
+
+    // Resume: a fresh engine reuses the existing worktrees.
+    final again = buildEngine(bundle: bundle, home: home, environment: env, providers: const {});
+    final reopened = await RunFolder.open(home, folder.runId, redactor: again.engine.redactor);
+    expect(await again.engine.execute(reopened), RunStatus.succeeded);
+    final reusedEvents = reopened
+        .readEvents()
+        .where((e) => e.data['reused'] == true)
+        .map((e) => e.data['project']);
+    expect(reusedEvents, containsAll(['alpha', 'beta']));
+    expect(File('$wsAlpha/lib/new.dart').existsSync(), isTrue);
+  });
+
+  test('an explicit branch override wins over the remote HEAD', () async {
+    final (bare, _) = await _remote(
+      root,
+      'over',
+      'main',
+      extraBranches: {
+        'develop': {'dev.txt': 'dev\n'},
+      },
+    );
+    final cache = RepoCache(home: '$root/home', git: git);
+    final handle = await cache.ensure(
+      ProjectSpec(name: 'over', repo: bare, branch: 'develop', stack: 'dart'),
+    );
+    expect(handle.targetBranch, 'develop');
+    expect(handle.baseRef, 'origin/develop');
+    expect(handle.branchFromOverride, isTrue);
+
+    final plain = await cache.ensure(ProjectSpec(name: 'over', repo: bare, stack: 'dart'));
+    expect(plain.targetBranch, 'main');
+    expect(plain.branchFromOverride, isFalse);
+
+    await expectLater(
+      cache.ensure(ProjectSpec(name: 'over', repo: bare, branch: 'nope', stack: 'dart')),
+      throwsA(isA<StateError>()),
+    );
+  });
+
+  test('defaultBranch recovers via set-head when origin/HEAD is missing', () async {
+    final (bare, _) = await _remote(root, 'legacy', 'master');
+    final dir = '$root/cache/legacy';
+    await git.clone(bare, dir);
+    expect(await git.defaultBranch(dir), 'master');
+    await git.run(['remote', 'set-head', 'origin', '-d'], cwd: dir);
+    expect((await git.raw(['symbolic-ref', 'refs/remotes/origin/HEAD'], cwd: dir)).isSuccess, isFalse);
+    expect(await git.defaultBranch(dir), 'master');
+  });
+
+  test('mergeDryRun reports clean vs conflict without moving refs; commitAll and changedFiles', () async {
+    final (bare, seed) = await _remote(root, 'merge', 'main', files: {'a.txt': 'one\n'});
+    final cache = '$root/cache/merge';
+    await git.clone(bare, cache);
+    final base = await git.revParse(cache, 'origin/main');
+    final wt = '$root/wt/merge';
+    await git.worktreeAdd(cache, wt, newBranch: 'gantry/t1', baseRef: base);
+
+    expect(await git.commitAll(wt, 'nothing'), isFalse);
+    File('$wt/a.txt').writeAsStringSync('feature\n');
+    expect(await git.commitAll(wt, 'feature'), isTrue);
+    File('$wt/b.txt').writeAsStringSync('new\n');
+    final changed = await git.changedFiles(wt, base);
+    expect([for (final c in changed) '${c.status} ${c.path}'], ['modified a.txt', 'added b.txt']);
+    File('$wt/b.txt').deleteSync();
+
+    final refsBefore = await git.run(['for-each-ref'], cwd: cache);
+    final clean = await git.mergeDryRun(cache, 'gantry/t1', 'main');
+    expect(clean.clean, isTrue);
+    expect(clean.fastForwardPossible, isTrue);
+    expect(await git.run(['for-each-ref'], cwd: cache), refsBefore);
+
+    File('$seed/a.txt').writeAsStringSync('upstream\n');
+    await _git(['commit', '-q', '-am', 'upstream'], seed);
+    await _git(['push', '-q', 'origin', 'main'], seed);
+    await git.fetch(cache);
+
+    final refs2 = await git.run(['for-each-ref'], cwd: cache);
+    final conflict = await git.mergeDryRun(cache, 'gantry/t1', 'main');
+    expect(conflict.clean, isFalse);
+    expect(conflict.fastForwardPossible, isFalse);
+    expect(conflict.conflictFiles, ['a.txt']);
+    expect(await git.run(['for-each-ref'], cwd: cache), refs2);
+    expect(await git.run(['worktree', 'list'], cwd: cache), isNot(contains('gantry_merge_')));
+  });
+
+  group('ToolchainResolver', () {
+    final machine = MachineConfig(
+      file: 'machine.yaml',
+      name: 't',
+      home: '/tmp/h',
+      toolchains: const {'dart': ToolchainSpec(name: 'dart', cmd: 'fvm dart')},
+      pathDirs: const ['/opt/tools/bin'],
+    );
+
+    test('placeholders resolve; unknown placeholders are errors', () {
+      final resolver = ToolchainResolver(machine, parentEnvironment: const {});
+      final r = resolver.resolveCommand('{dart} analyze --fatal-infos');
+      expect(r.command, 'fvm dart analyze --fatal-infos');
+      expect(r.usesFvm, isTrue);
+      expect(r.toolchains, ['dart']);
+      expect(() => resolver.resolveCommand('{npx} tsc'), throwsA(isA<UnknownToolchainException>()));
+    });
+
+    test('the environment never inherits PATH', () {
+      final resolver = ToolchainResolver(
+        machine,
+        parentEnvironment: const {
+          'PATH': '/evil/bin',
+          'HOME': '/home/f',
+          'PUB_CACHE': '/pc',
+          'SECRET_KEY': 'x',
+        },
+      );
+      final env = resolver.buildEnvironment();
+      expect(env['PATH'], '/opt/tools/bin:/usr/local/bin:/usr/bin:/bin');
+      expect(env['HOME'], '/home/f');
+      expect(env['PUB_CACHE'], '/pc');
+      expect(env['CI'], 'true');
+      expect(env['LANG'], 'C.UTF-8');
+      expect(env.containsKey('FVM_CACHE_PATH'), isFalse);
+      expect(env.containsKey('SECRET_KEY'), isFalse);
+    });
+
+    test('versions parse and SDK constraints compare', () {
+      expect(ToolchainResolver.parseVersion('Dart SDK version: 3.12.2 (stable) on "macos_arm64"'), '3.12.2');
+      expect(
+        ToolchainResolver.parseVersion('Flutter 3.40.0 • channel stable\nTools • Dart 3.12.1'),
+        '3.12.1',
+      );
+      expect(ToolchainResolver.checkSdk('^3.12.2', '3.12.5').satisfied, isTrue);
+      expect(ToolchainResolver.checkSdk('^3.12.2', '3.11.0').satisfied, isFalse);
+      expect(ToolchainResolver.checkSdk('^3.12.2', '4.0.0').satisfied, isFalse);
+      expect(ToolchainResolver.checkSdk('>=3.0.0 <4.0.0', '3.5.1').satisfied, isTrue);
+      expect(ToolchainResolver.checkSdk('>=3.0.0 <4.0.0', '4.1.0').satisfied, isFalse);
+      expect(ToolchainResolver.checkSdk(null, '3.5.1').satisfied, isNull);
+    });
+  });
+
+  test('allowlist warns for capture commands and allows them only after consent', () {
+    final allowlist = CommandAllowlist(
+      stackCommands: {'fvm dart analyze --fatal-infos'},
+      consentCommands: const [
+        ConsentCommand(
+          command: './tool/shot.sh',
+          file: 'hello.run.yaml',
+          keyPath: 'steps[0].capture.command',
+        ),
+      ],
+    );
+    final warnings = allowlist.warnings();
+    expect(warnings.single.severity, IssueSeverity.warning);
+    expect(warnings.single.keyPath, 'steps[0].capture.command');
+    expect(allowlist.needsConsent, isTrue);
+    expect(allowlist.isAllowed('fvm dart analyze --fatal-infos'), isTrue);
+    expect(allowlist.isAllowed('./tool/shot.sh'), isFalse);
+    allowlist.accept();
+    expect(allowlist.isAllowed('./tool/shot.sh'), isTrue);
+    expect(allowlist.isAllowed('rm -rf /'), isFalse);
+  });
+
+  group('LocalRunner', () {
+    final allowlist = CommandAllowlist(stackCommands: {'sleep 5', 'echo hi'});
+
+    RunnerJob job(List<String> commands, {Duration timeout = const Duration(seconds: 20)}) => RunnerJob(
+      runId: 'r',
+      jobId: 'j',
+      project: 'p',
+      workingDirectory: root,
+      commands: commands,
+      env: const {'PATH': '/usr/bin:/bin'},
+      timeout: timeout,
+    );
+
+    test('timeout, not allowlisted and passed', () async {
+      final local = LocalRunner(allowlist: allowlist);
+      expect(local.id, 'local');
+
+      final timedOut = await local.run(job(['sleep 5'], timeout: const Duration(seconds: 1)), CancelToken());
+      expect(timedOut.status, RunnerStatus.timeout);
+
+      final refused = await local.run(job(['touch evil.txt']), CancelToken());
+      expect(refused.status, RunnerStatus.envFailure);
+      expect(File('$root/evil.txt').existsSync(), isFalse);
+
+      final passed = await local.run(job(['echo hi']), CancelToken());
+      expect(passed.status, RunnerStatus.passed);
+      expect(passed.log, contains('hi'));
+    });
+  });
+
+  group('doctor', () {
+    test('checkPubspec flags a dependencies list and YAML syntax errors with line info', () {
+      final problems = checkPubspec('name: x\ndependencies:\n  - http\n');
+      expect(problems.single.keyPath, 'dependencies');
+      final syntax = checkPubspec('name: x\nenvironment: [unclosed\n');
+      expect(syntax.single.message, contains('line'));
+      expect(checkPubspec(_pubspec), isEmpty);
+      expect(
+        checkPackageJson('{"name": "x", "dependencies": {"react": 18}}').single.keyPath,
+        'dependencies.react',
+      );
+    });
+
+    test('an invalid pubspec is a FAIL and its toolchain check is skipped', () async {
+      final (bare, _) = await _remote(
+        root,
+        'bad',
+        'main',
+        files: {
+          'pubspec.yaml': 'name: bad\nenvironment:\n  sdk: ^3.0.0\ndependencies:\n  - http\n',
+          'lib/a.dart': '// a\n',
+        },
+      );
+      final cfg = '$root/config';
+      _writeFiles(cfg, {
+        'workspaces/w/workspace.yaml':
+            '''
+gantry: 0
+workspace: w
+projects:
+  - name: bad
+    repo: "$bare"
+    stack: dart
+    scopes:
+      write: [lib]
+''',
+      });
+      final machine = MachineConfig(
+        file: 'machine.yaml',
+        name: 't',
+        home: '$root/home',
+        pathDirs: const ['/opt/homebrew/bin'],
+      );
+      final doctor = Doctor(
+        configRoot: cfg,
+        machine: machine,
+        home: '$root/home',
+        environment: _homeEnv(root),
+      );
+      final report = await doctor.run();
+      expect(
+        report.rows.any(
+          (r) => r.level == DoctorLevel.fail && r.detail.contains('manifest bad/pubspec.yaml: dependencies:'),
+        ),
+        isTrue,
+        reason: report.format(),
+      );
+      expect(
+        report.rows.any((r) => r.level == DoctorLevel.info && r.detail == 'skipped: manifest invalid'),
+        isTrue,
+      );
+      expect(report.rows.where((r) => r.check == 'w/bad' && r.detail.contains('toolchain')), isEmpty);
+      expect(report.hasFail, isTrue);
+    });
+  });
+}

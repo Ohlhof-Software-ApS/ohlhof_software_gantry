@@ -1,0 +1,314 @@
+import 'package:ohlhof_software_ai_core/routing.dart' show StageRunner;
+
+import '../config/config_bundle.dart';
+import '../config/run_config.dart';
+import '../events/run_event.dart';
+import '../events/run_folder.dart';
+import '../notify/run_notifier.dart';
+import 'cancel_token.dart';
+import 'escalation.dart';
+import 'run_state.dart';
+import 'stop_rules.dart';
+
+/// The outcome class of one step.
+enum StepStatus {
+  /// The step did what it was asked.
+  succeeded,
+
+  /// The step finished but left red findings (later steps handle them).
+  red,
+
+  /// The step failed; remaining steps are skipped except a report step.
+  failed,
+
+  /// The step did not run.
+  skipped,
+}
+
+/// What a step returns to the engine.
+class StepOutcome {
+  /// Creates an outcome.
+  const StepOutcome(this.status, {this.note = '', this.artifacts = const {}});
+
+  /// A succeeded outcome.
+  const StepOutcome.succeeded({this.note = '', this.artifacts = const {}}) : status = StepStatus.succeeded;
+
+  /// A red outcome.
+  const StepOutcome.red(this.note, {this.artifacts = const {}}) : status = StepStatus.red;
+
+  /// A failed outcome.
+  const StepOutcome.failed(this.note, {this.artifacts = const {}}) : status = StepStatus.failed;
+
+  /// A skipped outcome.
+  const StepOutcome.skipped(this.note, {this.artifacts = const {}}) : status = StepStatus.skipped;
+
+  /// The status.
+  final StepStatus status;
+
+  /// Short note for state.json and the report.
+  final String note;
+
+  /// Values merged into the blackboard (artifacts.json).
+  final Map<String, Object?> artifacts;
+}
+
+/// One executable step of the fixed vocabulary.
+abstract class RunStep {
+  /// The step type (one of kStepTypes).
+  String get type;
+
+  /// Runs the step.
+  Future<StepOutcome> run(StepContext ctx);
+}
+
+/// Type-keyed services (sandbox, gate runner, wp executor, ...) that later
+/// work packages register without touching the engine.
+class ServiceRegistry {
+  final Map<Type, Object> _services = <Type, Object>{};
+
+  /// Registers [service] under its type [T] (replacing an earlier one).
+  void register<T extends Object>(T service) => _services[T] = service;
+
+  /// The service of type [T]; throws StateError when none is registered.
+  T get<T extends Object>() {
+    final service = _services[T];
+    if (service == null) throw StateError('no service of type $T is registered');
+    return service as T;
+  }
+
+  /// The service of type [T], or null.
+  T? maybe<T extends Object>() => _services[T] as T?;
+
+  /// True when a service of type [T] is registered.
+  bool has<T extends Object>() => _services.containsKey(T);
+}
+
+/// Run-level hooks with no-op defaults.
+abstract class RunHook {
+  /// Const constructor for subclasses.
+  const RunHook();
+
+  /// Called before the first step of every execution (also on resume).
+  Future<void> beforeSteps(StepContext ctx) async {}
+
+  /// Called after the final status is known.
+  Future<void> afterRun(StepContext ctx, RunStatus status) async {}
+}
+
+/// Everything a step can use: config, run folder, state, blackboard,
+/// services, cancellation, stop rules, cost, AI runners and escalations.
+class StepContext {
+  /// Creates a context (the engine does this).
+  StepContext({
+    required this.bundle,
+    required this.folder,
+    required this.state,
+    required this.blackboard,
+    required this.services,
+    required this.cancel,
+    required this.stopRules,
+    required this.cost,
+    required this.escalations,
+    required this.notifier,
+    required this.clock,
+    required this._runnerFactory,
+  });
+
+  /// The loaded config.
+  final ConfigBundle bundle;
+
+  /// The run folder.
+  final RunFolder folder;
+
+  /// The live run state.
+  final RunState state;
+
+  /// Step blackboard (persisted to artifacts.json after every step).
+  final Map<String, Object?> blackboard;
+
+  /// Registered services.
+  final ServiceRegistry services;
+
+  /// Cancellation.
+  final CancelToken cancel;
+
+  /// Loop stop-rule bookkeeping.
+  final StopRuleTracker stopRules;
+
+  /// Cost against the estimate.
+  final CostTracker cost;
+
+  /// Escalations of the run.
+  final EscalationStore escalations;
+
+  /// The notifier.
+  final RunNotifier notifier;
+
+  /// Active-time clock.
+  final RunClock clock;
+
+  final StageRunner Function(String role, String? step) _runnerFactory;
+
+  /// The step being executed (null outside steps).
+  StepSpec? currentStepSpec;
+
+  /// A StageRunner routed for [role]; every call lands in events.jsonl and calls/.
+  StageRunner stageRunner(String role) => _runnerFactory(role, currentStepSpec?.type);
+
+  /// Appends an event (step defaults to the current step).
+  RunEvent emit(String type, Map<String, Object?> data, {String? step}) =>
+      folder.append(type, data, step: step ?? currentStepSpec?.type);
+
+  /// Syncs active time and cost into the state and writes state.json.
+  void persistState() {
+    state.activeMillis = clock.activeMillis;
+    state.spentUsd = cost.spentUsd;
+    state.estimateUsd = cost.estimateUsd;
+    state.fuseMultiplier = cost.multiplier;
+    state.updatedAt = DateTime.now().toUtc();
+    folder.writeState(state);
+  }
+
+  /// Sends [kind] when the run file lists it; notifier errors become warnings.
+  Future<void> notify(String kind, String summary) async {
+    if (!bundle.run.notify.contains(kind)) return;
+    try {
+      await notifier.notify(kind, state, summary);
+    } catch (error) {
+      emit(RunEventType.warning, {'message': 'notifier failed for $kind: $error'});
+    }
+  }
+
+  /// Hands [escalation] to a human and waits for the answer: status
+  /// waiting_human (active time paused), needs_you notification, polling
+  /// answers/, then running again. A known signature returns its stored
+  /// answer without asking. Throws [RunCancelled] when cancelled while waiting.
+  Future<EscalationAnswer> escalate(Escalation escalation) async {
+    cancel.throwIfCancelled();
+    final signature = escalation.signature.trim();
+    if (signature.isNotEmpty) {
+      final known = escalations.answerForSignature(signature);
+      if (known != null) {
+        emit(RunEventType.answer, {
+          'message': 'reused the stored answer for signature $signature',
+          'escalationId': known.escalationId,
+          'optionId': known.optionId,
+          'text': known.text,
+          'signature': signature,
+          'reused': true,
+        });
+        return known;
+      }
+    }
+
+    final stored = escalations.write(escalation, step: currentStepSpec?.type);
+    emit(RunEventType.escalation, {
+      'question': stored.question,
+      'escalationId': stored.id,
+      'escalationClass': stored.escalationClass,
+      'options': [for (final o in stored.options) o.id],
+      'recommendation': stored.recommendation,
+      'signature': signature,
+      'file': 'escalations/${stored.id}.md',
+    });
+
+    clock.pause();
+    state.status = RunStatus.waitingHuman;
+    state.waitingEscalationId = stored.id;
+    persistState();
+    await notify(
+      NotifyKind.needsYou,
+      'Escalation ${stored.id} (${stored.escalationClass}): ${stored.question}',
+    );
+
+    final answer = await escalations.waitForAnswer(stored.id, cancel: cancel);
+    clock.resume();
+    state.status = RunStatus.running;
+    state.waitingEscalationId = null;
+    persistState();
+    if (answer == null) {
+      throw RunCancelled(cancel.reason ?? 'cancelled while waiting for ${stored.id}');
+    }
+    if (signature.isNotEmpty) escalations.rememberSignature(signature, answer);
+    emit(RunEventType.answer, {
+      'message': 'answered ${stored.id}',
+      'escalationId': stored.id,
+      'optionId': answer.optionId,
+      'text': answer.text,
+      'signature': signature,
+      'reused': false,
+    });
+    return answer;
+  }
+
+  /// Escalates while the cost fuse is tripped: `continue` raises the fuse to
+  /// the next multiple, anything else stops. Returns false when the run
+  /// must stop. Throws [RunCancelled] when cancelled while waiting.
+  Future<bool> checkCostFuse() async {
+    while (cost.isFuseTripped) {
+      final multiple = cost.multiplier.toStringAsFixed(1);
+      emit(RunEventType.stopRule, {
+        'message': 'cost fuse tripped: ${formatUsd(cost.spentUsd)} > ${multiple}x estimate',
+        'rule': 'cost_fuse',
+        'decision': 'escalate',
+        'spentUsd': cost.spentUsd,
+        'estimateUsd': cost.estimateUsd,
+        'multiplier': cost.multiplier,
+        'limitUsd': cost.fuseLimitUsd,
+      });
+      final context = StringBuffer()
+        ..writeln(
+          'Spent ${formatUsd(cost.spentUsd)} against an estimate of ${formatUsd(cost.estimateUsd)} '
+          '(fuse at ${multiple}x = ${formatUsd(cost.fuseLimitUsd)}).',
+        )
+        ..writeln()
+        ..writeln('Estimate heuristic:');
+      for (final note in state.estimateNotes) {
+        context.writeln('- $note');
+      }
+      final answer = await escalate(
+        Escalation(
+          escalationClass: EscalationClass.costFuse,
+          question:
+              'The run spent ${formatUsd(cost.spentUsd)}, more than ${multiple}x the estimate. '
+              'Continue to the next multiple or stop the run?',
+          context: context.toString(),
+          options: const [
+            EscalationOption(
+              id: 'continue',
+              label: 'Continue',
+              consequence: 'the fuse moves to the next multiple of the estimate',
+            ),
+            EscalationOption(
+              id: 'stop',
+              label: 'Stop',
+              consequence: 'remaining steps are skipped (a report step still runs)',
+            ),
+          ],
+          recommendation: 'stop',
+          signature: 'cost_fuse:$multiple',
+        ),
+      );
+      final choice = (answer.optionId ?? answer.text).trim().toLowerCase();
+      if (choice != 'continue') {
+        emit(RunEventType.stopRule, {
+          'message': 'cost fuse: stop',
+          'rule': 'cost_fuse',
+          'decision': 'stop',
+          'spentUsd': cost.spentUsd,
+        });
+        return false;
+      }
+      final raised = cost.raiseFuse();
+      emit(RunEventType.stopRule, {
+        'message': 'cost fuse raised to ${raised.toStringAsFixed(1)}x',
+        'rule': 'cost_fuse',
+        'decision': 'continue',
+        'multiplier': raised,
+        'limitUsd': cost.fuseLimitUsd,
+      });
+      persistState();
+    }
+    return true;
+  }
+}

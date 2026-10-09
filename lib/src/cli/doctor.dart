@@ -1,0 +1,522 @@
+import 'dart:io';
+import 'dart:math' as math;
+
+import 'package:ohlhof_software_ai_core/workspace.dart' show ShellRunner;
+
+import '../config/builtin_stacks.dart';
+import '../config/machine_config.dart';
+import '../config/stack_profile.dart';
+import '../config/validation.dart';
+import '../config/workspace_config.dart';
+import '../config/yaml_loader.dart';
+import '../sandbox/git_client.dart';
+import '../sandbox/repo_cache.dart';
+import '../sandbox/toolchain_resolver.dart';
+
+/// Severity of one doctor row.
+enum DoctorLevel {
+  /// Fine.
+  ok('OK'),
+
+  /// Worth a look, not blocking.
+  warn('WARN'),
+
+  /// Broken; doctor exits 1.
+  fail('FAIL'),
+
+  /// Information only.
+  info('INFO');
+
+  const DoctorLevel(this.label);
+
+  /// Table label.
+  final String label;
+}
+
+/// One doctor finding.
+class DoctorRow {
+  /// Creates a row.
+  const DoctorRow(this.level, this.check, this.detail);
+
+  /// Severity.
+  final DoctorLevel level;
+
+  /// What was checked (`git`, `workspace/project`, ...).
+  final String check;
+
+  /// The finding.
+  final String detail;
+
+  @override
+  String toString() => '${level.label} $check: $detail';
+}
+
+/// All rows of one doctor pass.
+class DoctorReport {
+  /// Creates a report.
+  DoctorReport(List<DoctorRow> rows) : rows = List.unmodifiable(rows);
+
+  /// The rows in check order.
+  final List<DoctorRow> rows;
+
+  /// True when any row failed.
+  bool get hasFail => rows.any((r) => r.level == DoctorLevel.fail);
+
+  /// The OK/WARN/FAIL/INFO table.
+  String format() {
+    final width = math.min(40, rows.fold<int>(5, (m, r) => math.max(m, r.check.length)));
+    final sb = StringBuffer()..writeln('${'LEVEL'.padRight(5)}  ${'CHECK'.padRight(width)}  DETAIL');
+    for (final r in rows) {
+      final lines = r.detail.split('\n');
+      sb.writeln('${r.level.label.padRight(5)}  ${r.check.padRight(width)}  ${lines.first}');
+      for (final extra in lines.skip(1)) {
+        sb.writeln('${''.padRight(5)}  ${''.padRight(width)}  $extra');
+      }
+    }
+    final fails = rows.where((r) => r.level == DoctorLevel.fail).length;
+    final warns = rows.where((r) => r.level == DoctorLevel.warn).length;
+    sb.writeln();
+    sb.write('$fails FAIL, $warns WARN, ${rows.length} checks');
+    return sb.toString();
+  }
+}
+
+/// A structural manifest problem: key path plus message.
+class ManifestProblem {
+  /// Creates a problem.
+  const ManifestProblem(this.keyPath, this.message);
+
+  /// Key path inside the manifest ('' for the document).
+  final String keyPath;
+
+  /// What is wrong.
+  final String message;
+
+  @override
+  String toString() => keyPath.isEmpty ? message : '$keyPath: $message';
+}
+
+const List<String> _pubspecDepKeys = ['dependencies', 'dev_dependencies', 'dependency_overrides'];
+const List<String> _packageJsonDepKeys = ['dependencies', 'devDependencies', 'peerDependencies'];
+
+/// Structural checks of a pubspec.yaml (YAML syntax errors with line info).
+List<ManifestProblem> checkPubspec(String content) {
+  final issues = <ValidationIssue>[];
+  final doc = loadYamlString(content, 'pubspec.yaml', issues);
+  if (issues.isNotEmpty) return [for (final i in issues) ManifestProblem('', i.message)];
+  if (doc is! Map) return [ManifestProblem('', 'must be a map, got ${describeType(doc)}')];
+  final out = <ManifestProblem>[];
+  final name = doc['name'];
+  if (name is! String || name.trim().isEmpty) {
+    out.add(ManifestProblem('name', 'must be a non-empty string, got ${describeType(name)}'));
+  }
+  if (doc.containsKey('environment') && doc['environment'] != null) {
+    final env = doc['environment'];
+    if (env is! Map) {
+      out.add(ManifestProblem('environment', 'must be a map, got ${describeType(env)}'));
+    } else if (env.containsKey('sdk') && env['sdk'] is! String) {
+      out.add(ManifestProblem('environment.sdk', 'must be a string like "^3.5.0", got ${describeType(env['sdk'])}'));
+    }
+  }
+  for (final key in _pubspecDepKeys) {
+    final value = doc[key];
+    if (value == null) continue;
+    if (value is! Map) {
+      out.add(ManifestProblem(key, 'must be a map of package -> version, got ${describeType(value)}'));
+      continue;
+    }
+    for (final e in value.entries) {
+      final v = e.value;
+      if (v == null || v is String || v is Map) continue;
+      out.add(ManifestProblem('$key.${e.key}', 'must be a version string, null or a map, got ${describeType(v)}'));
+    }
+  }
+  return out;
+}
+
+/// Structural checks of a package.json (JSON syntax errors with line info).
+List<ManifestProblem> checkPackageJson(String content) {
+  final issues = <ValidationIssue>[];
+  final doc = loadJsonString(content, 'package.json', issues);
+  if (issues.isNotEmpty) return [for (final i in issues) ManifestProblem('', i.message)];
+  if (doc is! Map) return [ManifestProblem('', 'must be an object, got ${describeType(doc)}')];
+  final out = <ManifestProblem>[];
+  if (doc.containsKey('name') && doc['name'] is! String) {
+    out.add(ManifestProblem('name', 'must be a string, got ${describeType(doc['name'])}'));
+  }
+  for (final key in _packageJsonDepKeys) {
+    final value = doc[key];
+    if (value == null) continue;
+    if (value is! Map) {
+      out.add(ManifestProblem(key, 'must be an object of package -> version, got ${describeType(value)}'));
+      continue;
+    }
+    for (final e in value.entries) {
+      if (e.value is! String) {
+        out.add(ManifestProblem('$key.${e.key}', 'must be a version string, got ${describeType(e.value)}'));
+      }
+    }
+  }
+  return out;
+}
+
+/// Structural checks of [fileName] by its basename (unknown files pass).
+List<ManifestProblem> checkManifest(String fileName, String content) {
+  final base = fileName.replaceAll('\\', '/').split('/').last.toLowerCase();
+  if (base == 'pubspec.yaml') return checkPubspec(content);
+  if (base == 'package.json') return checkPackageJson(content);
+  return const [];
+}
+
+/// Built-in stacks overridden by `<configRoot>/stacks/<stack>.stack.yaml`.
+Map<String, StackProfile> loadStackProfiles(String configRoot, List<ValidationIssue> issues) {
+  final stacks = builtinStacks();
+  final dir = Directory('$configRoot/stacks');
+  if (!dir.existsSync()) return stacks;
+  const suffix = '.stack.yaml';
+  final files = dir.listSync().whereType<File>().where((f) => f.path.endsWith(suffix)).toList()
+    ..sort((a, b) => a.path.compareTo(b.path));
+  for (final f in files) {
+    final path = f.path.replaceAll('\\', '/');
+    final stem = path.substring(path.lastIndexOf('/') + 1, path.length - suffix.length);
+    final map = loadConfigMap(path, issues);
+    if (map == null) continue;
+    final profile = StackProfile.fromMap(map, path, issues);
+    if (profile == null) continue;
+    if (profile.stack != stem) {
+      issues.add(ValidationIssue.error(path, 'stack', 'must match the file name "$stem"'));
+      continue;
+    }
+    stacks[stem] = profile;
+  }
+  return stacks;
+}
+
+typedef _Add = void Function(DoctorLevel level, String check, String detail);
+
+/// Checks the machine and every workspace project: git/pgrep, provider
+/// keys (names only), toolchains, runners, then per project reachability,
+/// MANIFEST STRUCTURE FIRST, detect files and toolchain vs SDK constraint.
+class Doctor {
+  Doctor._({
+    required this.configRoot,
+    required this.machine,
+    required this.home,
+    required this.shell,
+    required this.environment,
+    required this.toolchains,
+    required this.git,
+    required this.repoCache,
+    required this.stacks,
+    required this.stackIssues,
+  });
+
+  /// Creates a doctor; [environment] defaults to the process environment.
+  factory Doctor({
+    required String configRoot,
+    required MachineConfig machine,
+    required String home,
+    ShellRunner shell = const ShellRunner(),
+    Map<String, String>? environment,
+    Map<String, StackProfile>? stacks,
+  }) {
+    final env = environment ?? Platform.environment;
+    final issues = <ValidationIssue>[];
+    final toolchains = ToolchainResolver(machine, shell: shell, parentEnvironment: env);
+    final git = GitClient(shell, toolchains.buildEnvironment());
+    return Doctor._(
+      configRoot: configRoot,
+      machine: machine,
+      home: home,
+      shell: shell,
+      environment: env,
+      toolchains: toolchains,
+      git: git,
+      repoCache: RepoCache(home: home, git: git),
+      stacks: stacks ?? loadStackProfiles(configRoot, issues),
+      stackIssues: issues,
+    );
+  }
+
+  /// Config root.
+  final String configRoot;
+
+  /// Machine config.
+  final MachineConfig machine;
+
+  /// Gantry home (clones live in `home/repos`).
+  final String home;
+
+  /// Process runner.
+  final ShellRunner shell;
+
+  /// Environment the provider key names are checked in.
+  final Map<String, String> environment;
+
+  /// Toolchain resolver.
+  final ToolchainResolver toolchains;
+
+  /// Git client.
+  final GitClient git;
+
+  /// Clone cache.
+  final RepoCache repoCache;
+
+  /// Stack profiles.
+  final Map<String, StackProfile> stacks;
+
+  /// Issues of the stack override files.
+  final List<ValidationIssue> stackIssues;
+
+  /// Runs all checks; [workspace] limits to one workspace, [gates] also
+  /// runs the static gate in a throwaway worktree.
+  Future<DoctorReport> run({String? workspace, bool gates = false}) async {
+    final rows = <DoctorRow>[];
+    void add(DoctorLevel level, String check, String detail) => rows.add(DoctorRow(level, check, detail));
+    for (final i in stackIssues) {
+      add(i.isError ? DoctorLevel.fail : DoctorLevel.warn, 'stacks', i.toString());
+    }
+    await _globalChecks(add);
+    for (final file in _workspaceFiles(workspace, add)) {
+      await _checkWorkspace(file, gates, add);
+    }
+    return DoctorReport(rows);
+  }
+
+  Future<String?> _which(String name, Map<String, String> env) async {
+    final r = await shell.run(
+      'command -v $name',
+      workingDirectory: Directory.systemTemp.path,
+      environment: env,
+      timeout: const Duration(seconds: 15),
+    );
+    final out = r.output.trim();
+    return r.isSuccess && out.isNotEmpty ? out.split('\n').first : null;
+  }
+
+  Future<void> _globalChecks(_Add add) async {
+    final env = toolchains.buildEnvironment();
+    final gitVersion = await git.version();
+    add(
+      gitVersion.isSuccess ? DoctorLevel.ok : DoctorLevel.fail,
+      'git',
+      gitVersion.isSuccess
+          ? gitVersion.output.trim().split('\n').first
+          : 'git not found on PATH ${env['PATH']} - clones, worktrees and merges need git',
+    );
+    final pgrep = await _which('pgrep', env);
+    add(
+      pgrep != null ? DoctorLevel.ok : DoctorLevel.fail,
+      'pgrep',
+      pgrep ?? 'not found - process-tree kill (cancel, timeouts) depends on pgrep; install procps',
+    );
+    final setsid = await _which('setsid', env);
+    add(
+      DoctorLevel.info,
+      'setsid',
+      setsid == null ? 'not present (optional Linux extra, not required)' : 'present at $setsid (optional extra)',
+    );
+    for (final p in machine.providers.values) {
+      final set = (environment[p.keyEnv] ?? '').trim().isNotEmpty;
+      add(
+        set ? DoctorLevel.ok : DoctorLevel.warn,
+        'provider ${p.id}',
+        set ? '${p.keyEnv} is set' : '${p.keyEnv} is not set - provider "${p.id}" cannot authenticate',
+      );
+    }
+    for (final t in machine.toolchains.values) {
+      final cmd = t.versionCmd;
+      if (cmd == null) {
+        add(DoctorLevel.info, 'toolchain ${t.name}', '${t.cmd} (no versionCmd configured)');
+        continue;
+      }
+      final r = await shell.run(
+        cmd,
+        workingDirectory: Directory.current.path,
+        environment: env,
+        timeout: const Duration(minutes: 2),
+      );
+      final version = r.isSuccess ? ToolchainResolver.parseVersion(r.output) : null;
+      add(
+        r.isSuccess ? DoctorLevel.ok : DoctorLevel.warn,
+        'toolchain ${t.name}',
+        r.isSuccess
+            ? '${t.cmd} -> ${version ?? r.tail(lines: 1)}'
+            : '`$cmd` failed (exit ${r.exitCode}): ${r.tail(lines: 3, chars: 400)}',
+      );
+    }
+    for (final r in machine.runners.values) {
+      if (r.kind == 'local') {
+        add(DoctorLevel.ok, 'runner ${r.id}', 'local runner available');
+      } else if (r.kind == 'codemagic') {
+        final token = r.tokenEnv;
+        final set = token != null && (environment[token] ?? '').trim().isNotEmpty;
+        add(
+          set ? DoctorLevel.ok : DoctorLevel.warn,
+          'runner ${r.id}',
+          set ? 'codemagic: $token is set' : 'codemagic: ${token ?? '(no tokenEnv)'} is not set',
+        );
+      } else {
+        add(DoctorLevel.info, 'runner ${r.id}', 'kind ${r.kind}');
+      }
+    }
+  }
+
+  List<String> _workspaceFiles(String? workspace, _Add add) {
+    final root = '$configRoot/workspaces';
+    if (workspace != null) {
+      final file = '$root/$workspace/workspace.yaml';
+      if (!File(file).existsSync()) {
+        add(DoctorLevel.fail, 'workspace $workspace', 'not found: $file');
+        return const [];
+      }
+      return [file];
+    }
+    final dir = Directory(root);
+    if (!dir.existsSync()) {
+      add(DoctorLevel.warn, 'workspaces', 'no workspaces folder at $root');
+      return const [];
+    }
+    final out = [
+      for (final d in dir.listSync().whereType<Directory>())
+        if (File('${d.path}/workspace.yaml').existsSync()) '${d.path}/workspace.yaml',
+    ]..sort();
+    if (out.isEmpty) add(DoctorLevel.warn, 'workspaces', 'no workspace.yaml below $root');
+    return out;
+  }
+
+  Future<void> _checkWorkspace(String file, bool gates, _Add add) async {
+    final issues = <ValidationIssue>[];
+    final map = loadConfigMap(file, issues);
+    final ws = map == null ? null : WorkspaceConfig.fromMap(map, file, issues);
+    final errors = issues.where((i) => i.isError).toList();
+    final label = ws?.name ?? file;
+    for (final e in errors.take(5)) {
+      add(DoctorLevel.fail, 'workspace $label', e.toString());
+    }
+    if (ws == null) return;
+    add(DoctorLevel.ok, 'workspace ${ws.name}', '${ws.projects.length} project(s)');
+    for (final p in ws.projects) {
+      await _checkProject(ws, p, gates, add);
+    }
+  }
+
+  Future<void> _checkProject(WorkspaceConfig ws, ProjectSpec p, bool gates, _Add add) async {
+    final check = '${ws.name}/${p.name}';
+
+    // 1) reachability, cache, target branch
+    try {
+      await git.lsRemote(p.repo);
+      add(DoctorLevel.ok, check, 'repo reachable: ${p.repo}');
+    } catch (error) {
+      add(DoctorLevel.fail, check, 'repo not reachable: ${p.repo} ($error)');
+      return;
+    }
+    final RepoHandle handle;
+    try {
+      handle = await repoCache.ensure(p);
+    } catch (error) {
+      add(DoctorLevel.fail, check, 'clone/fetch failed: $error');
+      return;
+    }
+    add(
+      DoctorLevel.ok,
+      check,
+      'target branch: ${handle.targetBranch} (${handle.branchFromOverride ? 'workspace branch: override' : 'remote HEAD'})',
+    );
+    final stack = stacks[p.stack];
+    if (stack == null) {
+      add(DoctorLevel.fail, check, 'unknown stack "${p.stack}"');
+      return;
+    }
+
+    // 2) manifest structure FIRST
+    final content = await git.showFile(handle.dir, handle.baseRef, stack.manifest);
+    if (content == null) {
+      add(DoctorLevel.fail, check, 'manifest ${p.name}/${stack.manifest}: missing on ${handle.baseRef}');
+      add(DoctorLevel.info, check, 'skipped: manifest invalid');
+      return;
+    }
+    final problems = checkManifest(stack.manifest, content);
+    if (problems.isNotEmpty) {
+      for (final problem in problems) {
+        add(DoctorLevel.fail, check, 'manifest ${p.name}/${stack.manifest}: $problem');
+      }
+      add(DoctorLevel.info, check, 'skipped: manifest invalid');
+      return;
+    }
+    add(DoctorLevel.ok, check, 'manifest ${stack.manifest} parses');
+
+    // 3) detect files
+    for (final f in stack.detect) {
+      final present = await git.showFile(handle.dir, handle.baseRef, f) != null;
+      add(present ? DoctorLevel.ok : DoctorLevel.warn, check, 'detect file $f ${present ? 'present' : 'missing'} for stack ${stack.stack}');
+    }
+
+    // 4) toolchain version vs manifest SDK (+ optional static gate)
+    final tmp = await Directory.systemTemp.createTemp('gantry_doctor_');
+    final wt = '${tmp.path}/${p.name}';
+    try {
+      await git.worktreeAdd(handle.dir, wt, baseRef: handle.baseRef, detach: true);
+      final spec = machine.toolchains[stack.toolchain];
+      if (spec == null) {
+        add(DoctorLevel.fail, check, 'toolchain "${stack.toolchain}" is not defined in machine.yaml toolchains');
+      } else {
+        final version = await toolchains.version(stack.toolchain, wt);
+        if (version == null) {
+          add(DoctorLevel.info, check, 'toolchain ${stack.toolchain}: no versionCmd configured');
+        } else if (!version.ok) {
+          add(DoctorLevel.fail, check, 'toolchain ${stack.toolchain}: `${version.command}` failed (exit ${version.exitCode})');
+        } else if (stack.manifest == 'pubspec.yaml') {
+          final sdk = ToolchainResolver.checkSdk(ToolchainResolver.sdkConstraintOf(content), version.version);
+          final level = switch (sdk.satisfied) {
+            true => DoctorLevel.ok,
+            false => DoctorLevel.fail,
+            null => DoctorLevel.info,
+          };
+          add(level, check, 'toolchain ${stack.toolchain}: ${sdk.message}');
+        } else {
+          add(DoctorLevel.ok, check, 'toolchain ${stack.toolchain}: ${version.version ?? 'version unknown'}');
+        }
+      }
+      if (gates) await _runStaticGate(check, stack, wt, add);
+    } catch (error) {
+      add(DoctorLevel.fail, check, 'throwaway worktree failed: $error');
+    } finally {
+      await git.worktreeRemove(handle.dir, wt);
+      try {
+        if (tmp.existsSync()) tmp.deleteSync(recursive: true);
+      } catch (_) {
+        // Temp leftovers are harmless.
+      }
+    }
+  }
+
+  Future<void> _runStaticGate(String check, StackProfile stack, String wt, _Add add) async {
+    final template = stack.gates['static'];
+    if (template == null) {
+      add(DoctorLevel.info, check, 'stack ${stack.stack} has no static gate');
+      return;
+    }
+    final String command;
+    try {
+      command = toolchains.resolveCommand(template, projectRoot: wt).command;
+    } on UnknownToolchainException catch (error) {
+      add(DoctorLevel.fail, check, 'static gate: ${error.message}');
+      return;
+    }
+    final r = await shell.run(
+      command,
+      workingDirectory: wt,
+      environment: toolchains.buildEnvironment(),
+      timeout: machine.limits.commandTimeout,
+    );
+    add(
+      r.isSuccess ? DoctorLevel.ok : DoctorLevel.fail,
+      check,
+      r.isSuccess
+          ? 'static gate passed: $command'
+          : 'static gate failed (exit ${r.exitCode}): $command\n${r.tail(lines: 15, chars: 2000)}',
+    );
+  }
+}
