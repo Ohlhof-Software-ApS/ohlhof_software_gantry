@@ -240,7 +240,7 @@ void main() {
   test('a missing step fails the run; resume continues at currentStepIndex with monotonic seq', () async {
     final bundle = await fx.load();
     final investigate = _okStep('investigate');
-    final first = _engine(bundle, [investigate]);
+    final first = _engine(bundle, [investigate, const NotAvailableStep('triage')]);
     final folder = await first.prepare(fx.home);
     expect(await first.execute(folder), RunStatus.failed);
 

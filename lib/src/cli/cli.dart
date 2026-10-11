@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:args/command_runner.dart';
+import 'package:http/http.dart' as http;
 import 'package:ohlhof_software_ai_core/providers.dart' show StructuredProvider;
 import 'package:ohlhof_software_ai_core/workspace.dart' show ShellRunner;
 
@@ -17,13 +18,16 @@ import '../engine/run_state.dart';
 import '../engine/step_context.dart';
 import '../events/run_folder.dart';
 import '../gates/gate_runner.dart';
+import '../knowledge/findings_ledger.dart';
 import '../notify/run_notifier.dart';
+import '../notify/smtp_notifier.dart';
 import '../runners/runner.dart';
 import '../sandbox/command_allowlist.dart';
 import '../sandbox/git_client.dart';
 import '../sandbox/repo_cache.dart';
 import '../sandbox/toolchain_resolver.dart';
 import '../sandbox/workspace_sandbox.dart';
+import '../server/run_queue.dart' show processAlive;
 import '../steps/implement/wp_executor.dart';
 import '../steps/step_registry.dart';
 import 'doctor.dart';
@@ -68,7 +72,8 @@ class BuiltEngine {
 }
 
 /// The single place the engine is assembled; later work packages extend it
-/// additively (more steps, hooks, notifier).
+/// additively (more steps, hooks, notifier). Without [notifier] the SMTP
+/// notifier is used when the machine mail host env is set, else NoOp.
 BuiltEngine buildEngine({
   required ConfigBundle bundle,
   required String home,
@@ -101,12 +106,24 @@ BuiltEngine buildEngine({
     ..register<GateRunner>(gates)
     ..register<WpExecutor>(wpExecutor)
     ..register<MergeHook>(mergeHook);
+  final mail = bundle.machine.mail;
+  final resolvedNotifier =
+      notifier ??
+      (mail != null && SmtpNotifier.isConfigured(bundle.machine, env)
+          ? SmtpNotifier(
+              mail: mail,
+              environment: env,
+              workspace: bundle.run.workspace,
+              run: bundle.run.name,
+              home: home,
+            )
+          : const NoOpRunNotifier());
   final engine = RunEngine(
     bundle: bundle,
     registry: registry,
     services: services,
-    notifier: notifier ?? const NoOpRunNotifier(),
-    hooks: [sandbox, gates, wpExecutor, mergeHook],
+    notifier: resolvedNotifier,
+    hooks: [sandbox, gates, wpExecutor, mergeHook, const FindingsLedgerHook()],
     providers: providers,
     env: env,
     listenSigint: listenSigint,
@@ -173,14 +190,14 @@ String _absolute(String raw) {
 }
 
 /// True when [pid] is a live (non-zombie) process.
-bool isPidAlive(int pid) {
-  try {
-    final r = Process.runSync('/bin/sh', ['-c', 'ps -o stat= -p $pid']);
-    final stat = '${r.stdout}'.trim();
-    return r.exitCode == 0 && stat.isNotEmpty && !stat.startsWith('Z');
-  } catch (_) {
-    return false;
+bool isPidAlive(int pid) => processAlive(pid);
+
+/// The step index a failed, cancelled or interrupted run resumes at.
+int resumeIndexOf(RunState state) {
+  for (final r in state.stepResults) {
+    if (r.status == 'failed' || r.status == 'skipped' || r.status == 'running') return r.index;
   }
+  return state.currentStepIndex;
 }
 
 /// The `gantry` command runner with the global options.
@@ -344,21 +361,27 @@ class DoctorCommand extends GantryCommand {
   }
 }
 
-/// `gantry run <run.yaml> [--accept-commands]` (foreground).
+/// `gantry run <run.yaml> [--accept-commands]` (foreground) or
+/// `gantry run --server-mode <runId>` (execute an existing queued or
+/// interrupted run folder; spawned by the server supervisor).
 class RunCommand extends GantryCommand {
   /// Creates the command.
   RunCommand(super.cli) {
-    argParser.addFlag('accept-commands', negatable: false, help: 'Consent to non-stack commands.');
+    argParser
+      ..addFlag('accept-commands', negatable: false, help: 'Consent to non-stack commands.')
+      ..addOption('server-mode', help: 'Execute the existing queued/interrupted run folder <runId>.');
   }
 
   @override
   String get name => 'run';
 
   @override
-  String get description => 'Execute a run in the foreground.';
+  String get description => 'Execute a run in the foreground (or a queued run folder with --server-mode).';
 
   @override
   Future<int> run() async {
+    final serverRun = argResults!['server-mode'] as String?;
+    if (serverRun != null && serverRun.trim().isNotEmpty) return _serverMode(serverRun.trim());
     final runFile = _absolute(positional(0, 'run file'));
     final bundle = await ConfigBundle.load(configRoot: configRoot, runFile: runFile, machineFile: machineFile);
     for (final w in bundle.validation.warnings) {
@@ -393,6 +416,62 @@ class RunCommand extends GantryCommand {
     final tailer = LogTailer(folder.logPath, out)..start();
     final status = await built.engine.execute(folder);
     await tailer.stop();
+    out.writeln('finished: ${status.jsonName} - report: ${folder.reportPath}');
+    return status == RunStatus.succeeded ? 0 : 1;
+  }
+
+  Future<int> _serverMode(String runId) async {
+    final home = resolveHome();
+    final probe = await openRun(home, runId);
+    final origin = probe.readJson('origin.json');
+    if (origin is! Map || origin['runFile'] is! String) {
+      err.writeln('origin.json missing in ${probe.path} - cannot locate the run file.');
+      return 2;
+    }
+    final rawMachine = origin['machineFile'];
+    final bundle = await ConfigBundle.load(
+      configRoot: '${origin['configRoot'] ?? configRoot}',
+      runFile: '${origin['runFile']}',
+      machineFile: machineFile ?? (rawMachine is String ? rawMachine : null),
+    );
+    final state = probe.readState();
+    if (state == null) {
+      err.writeln('no state.json in ${probe.path}');
+      return 2;
+    }
+    final recorded = state.pid;
+    final live =
+        (state.status == RunStatus.running || state.status == RunStatus.waitingHuman) &&
+        recorded != null &&
+        recorded != pid &&
+        isPidAlive(recorded);
+    if (live) {
+      err.writeln('run $runId is still executing (pid $recorded).');
+      return 2;
+    }
+    const executable = {RunStatus.queued, RunStatus.interrupted, RunStatus.running, RunStatus.waitingHuman};
+    if (!executable.contains(state.status)) {
+      err.writeln('run $runId has status ${state.status.jsonName} - server mode executes queued or interrupted runs.');
+      return 2;
+    }
+    final allowlist = CommandAllowlist.fromBundle(bundle);
+    final accepted = origin['acceptCommands'] == true || probe.readEvents().any((e) => e.type == 'commands_accepted');
+    if (allowlist.needsConsent && !accepted) {
+      err.writeln('run $runId needs command consent that was never given.');
+      return 2;
+    }
+    if (accepted) allowlist.accept();
+    final built = buildEngine(bundle: bundle, home: home, allowlist: allowlist);
+    final folder = await openRun(home, runId, engine: built.engine);
+    if (state.status != RunStatus.queued) {
+      final resumeAt = resumeIndexOf(state);
+      state.currentStepIndex = resumeAt;
+      state.stepResults.removeWhere((r) => r.index >= resumeAt);
+      state.status = RunStatus.interrupted;
+      folder.writeState(state);
+    }
+    out.writeln('server mode: executing $runId (pid $pid)');
+    final status = await built.engine.execute(folder);
     out.writeln('finished: ${status.jsonName} - report: ${folder.reportPath}');
     return status == RunStatus.succeeded ? 0 : 1;
   }
@@ -571,7 +650,7 @@ class ResumeCommand extends GantryCommand {
     final cancelFile = File(folder.cancelRequestPath);
     if (cancelFile.existsSync()) cancelFile.deleteSync();
 
-    final resumeAt = _resumeIndex(state);
+    final resumeAt = resumeIndexOf(state);
     state.currentStepIndex = resumeAt;
     state.stepResults.removeWhere((r) => r.index >= resumeAt);
     state.status = RunStatus.interrupted;
@@ -583,13 +662,6 @@ class ResumeCommand extends GantryCommand {
     await tailer.stop();
     out.writeln('finished: ${status.jsonName} - report: ${folder.reportPath}');
     return status == RunStatus.succeeded ? 0 : 1;
-  }
-
-  static int _resumeIndex(RunState state) {
-    for (final r in state.stepResults) {
-      if (r.status == 'failed' || r.status == 'skipped' || r.status == 'running') return r.index;
-    }
-    return state.currentStepIndex;
   }
 }
 
@@ -644,10 +716,16 @@ class AnswerCommand extends GantryCommand {
   }
 }
 
-/// `gantry submit` (arrives with the server package).
+/// `gantry submit <run.yaml> --server <url>`: posts the run file path
+/// (relative to the config root) to the Gantry server. URL from --server or
+/// GANTRY_SERVER_URL, token from GANTRY_SERVER_TOKEN.
 class SubmitCommand extends GantryCommand {
   /// Creates the command.
-  SubmitCommand(super.cli);
+  SubmitCommand(super.cli) {
+    argParser
+      ..addOption('server', help: 'Server base URL (env GANTRY_SERVER_URL).')
+      ..addFlag('accept-commands', negatable: false, help: 'Consent to non-stack commands.');
+  }
 
   @override
   String get name => 'submit';
@@ -657,7 +735,44 @@ class SubmitCommand extends GantryCommand {
 
   @override
   Future<int> run() async {
-    out.writeln('server submit arrives with the server package');
-    return 0;
+    final runFile = _absolute(positional(0, 'run file'));
+    var root = configRoot;
+    while (root.length > 1 && root.endsWith('/')) {
+      root = root.substring(0, root.length - 1);
+    }
+    if (!runFile.startsWith('$root/')) {
+      err.writeln('$runFile is not inside the config root $root (set --config-root or GANTRY_CONFIG_ROOT).');
+      return 2;
+    }
+    final rel = runFile.substring(root.length + 1);
+    final server = (argResults!['server'] as String?)?.trim() ?? _env('GANTRY_SERVER_URL');
+    if (server == null || server.isEmpty) usageException('give --server <url> or set GANTRY_SERVER_URL');
+    final token = _env('GANTRY_SERVER_TOKEN');
+    if (token == null) {
+      err.writeln('GANTRY_SERVER_TOKEN is not set.');
+      return 2;
+    }
+    var base = server;
+    while (base.endsWith('/')) {
+      base = base.substring(0, base.length - 1);
+    }
+    try {
+      final res = await http.post(
+        Uri.parse('$base/runs'),
+        headers: {'authorization': 'Bearer $token', 'content-type': 'application/json'},
+        body: jsonEncode({'runFile': rel, 'acceptCommands': argResults!['accept-commands'] as bool}),
+      );
+      if (res.statusCode == 202) {
+        final decoded = jsonDecode(res.body);
+        final runId = decoded is Map ? decoded['runId'] : null;
+        out.writeln('queued $runId on $base (UI: $base/ui/runs/$runId)');
+        return 0;
+      }
+      err.writeln('server answered ${res.statusCode}: ${res.body}');
+      return 1;
+    } catch (error) {
+      err.writeln('submit to $base failed: $error');
+      return 1;
+    }
   }
 }

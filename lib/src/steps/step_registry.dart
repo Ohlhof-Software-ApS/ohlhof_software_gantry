@@ -1,9 +1,12 @@
 import '../config/run_config.dart';
 import '../engine/step_context.dart';
+import 'capture_step.dart';
 import 'gate_step.dart';
 import 'implement/implement_step.dart';
 import 'investigate/investigate_step.dart';
 import 'report_step.dart';
+import 'review/review_step.dart';
+import 'triage/triage_step.dart';
 
 /// Placeholder for a step type this build does not implement yet.
 class NotAvailableStep implements RunStep {
@@ -51,9 +54,11 @@ class StepRegistry {
   /// The implementation of [spec].
   RunStep create(StepSpec spec) => switch (spec) {
     InvestigateSpec s => InvestigateStep(s),
+    CaptureSpec s => CaptureStep(s),
     ImplementSpec s => ImplementStep(s),
     GateSpec s => GateStep(s),
+    TriageSpec s => TriageStep(s),
+    ReviewSpec s => ReviewStep(s),
     ReportSpec s => ReportStep(s),
-    _ => NotAvailableStep(spec.type),
   };
 }
