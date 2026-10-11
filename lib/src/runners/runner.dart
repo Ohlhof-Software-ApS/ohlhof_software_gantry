@@ -1,8 +1,13 @@
+import 'package:http/http.dart' as http;
 import 'package:ohlhof_software_ai_core/workspace.dart' show ShellRunner;
 
 import '../config/machine_config.dart';
+import '../config/workspace_config.dart';
 import '../engine/cancel_token.dart';
+import '../engine/step_context.dart';
 import '../sandbox/command_allowlist.dart';
+import '../sandbox/git_client.dart';
+import 'codemagic_runner.dart';
 import 'local_runner.dart';
 
 /// The outcome class of a runner job.
@@ -146,6 +151,15 @@ abstract class Runner {
   Future<RunnerResult> run(RunnerJob job, CancelToken cancel);
 }
 
+/// Receives runner events (type + data) for the run trail.
+typedef RunnerEventSink = void Function(String type, Map<String, Object?> data);
+
+/// A runner that can report events (e.g. warnings) into the run trail.
+abstract interface class EventAwareRunner {
+  /// Binds [sink] (null unbinds; the runner then logs to stderr).
+  void bindEvents(RunnerEventSink? sink);
+}
+
 /// A runner kind this build cannot execute; every job is an env failure.
 class UnavailableRunner implements Runner {
   /// Creates the placeholder.
@@ -164,14 +178,41 @@ class UnavailableRunner implements Runner {
 
 /// Dependencies runners are built from.
 class RunnerDeps {
-  /// Creates the deps.
-  const RunnerDeps({this.shell = const ShellRunner(), required this.allowlist});
+  /// Creates the deps; the optional ones feed remote runners (codemagic).
+  const RunnerDeps({
+    this.shell = const ShellRunner(),
+    required this.allowlist,
+    this.git,
+    this.repoDirOf,
+    this.workspace,
+    this.home,
+    this.environment = const {},
+    this.httpClient,
+  });
 
   /// The process runner.
   final ShellRunner shell;
 
   /// The command allowlist (final check before every command).
   final CommandAllowlist allowlist;
+
+  /// Git client (push / delete of run branches).
+  final GitClient? git;
+
+  /// Project -> Gantry's cached clone (WorkspaceSandbox.repoDir).
+  final String Function(String project)? repoDirOf;
+
+  /// The workspace (codemagic bindings of the projects).
+  final WorkspaceConfig? workspace;
+
+  /// Gantry home (run folders).
+  final String? home;
+
+  /// Environment (runner tokens by name, GANTRY_PUBLIC_URL).
+  final Map<String, String> environment;
+
+  /// HTTP client for remote runners (tests inject a mock).
+  final http.Client? httpClient;
 }
 
 /// Runner id -> runner, built from the machine config.
@@ -179,13 +220,16 @@ class RunnerRegistry {
   /// Creates a registry from [runners].
   RunnerRegistry(Map<String, Runner> runners) : _runners = Map.unmodifiable(runners);
 
-  /// local -> LocalRunner; other kinds -> UnavailableRunner (codemagic in WP13).
+  /// local -> LocalRunner, codemagic -> CodemagicRunner, other kinds ->
+  /// UnavailableRunner.
   factory RunnerRegistry.fromMachine(MachineConfig machine, RunnerDeps deps) {
     final out = <String, Runner>{};
     for (final spec in machine.runners.values) {
-      out[spec.id] = spec.kind == 'local'
-          ? LocalRunner(id: spec.id, shell: deps.shell, allowlist: deps.allowlist)
-          : UnavailableRunner(spec.id, 'runner kind ${spec.kind} not available in this build');
+      out[spec.id] = switch (spec.kind) {
+        'local' => LocalRunner(id: spec.id, shell: deps.shell, allowlist: deps.allowlist),
+        'codemagic' => CodemagicRunner.fromDeps(spec, deps),
+        _ => UnavailableRunner(spec.id, 'runner kind ${spec.kind} not available in this build'),
+      };
     }
     out.putIfAbsent('local', () => LocalRunner(shell: deps.shell, allowlist: deps.allowlist));
     return RunnerRegistry(out);
@@ -199,4 +243,27 @@ class RunnerRegistry {
   /// The runner [id], or an UnavailableRunner explaining the miss.
   Runner runnerFor(String id) =>
       _runners[id] ?? UnavailableRunner(id, 'unknown runner "$id" (machine runners: ${_runners.keys.join(', ')})');
+
+  /// Binds [sink] to every event-aware runner.
+  void bindEvents(RunnerEventSink? sink) {
+    for (final r in _runners.values) {
+      if (r is EventAwareRunner) (r as EventAwareRunner).bindEvents(sink);
+    }
+  }
+}
+
+/// Routes runner events (codemagic warnings) into the run's events.jsonl.
+class RunnerEventsHook extends RunHook {
+  /// Creates the hook for [registry].
+  RunnerEventsHook(this.registry);
+
+  /// The runners of the run.
+  final RunnerRegistry registry;
+
+  @override
+  Future<void> beforeSteps(StepContext ctx) async {
+    registry.bindEvents((type, data) {
+      ctx.emit(type, data);
+    });
+  }
 }

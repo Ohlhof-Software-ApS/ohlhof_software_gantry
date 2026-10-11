@@ -1,0 +1,66 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/Ohlhof-Software-ApS/ohlhof_software_gantry/schemas/plan.schema.json",
+  "title": "Gantry / Shaper work plan (*.plan.json)",
+  "description": "A Shaper work plan, parsed tolerantly (Mega Shaper plans without gantry: 0 are accepted with a warning). Mirrors PlanConfig.fromMap: titleless work packages are dropped, broken indexes renumbered.",
+  "type": "object",
+  "required": [],
+  "properties": {
+    "gantry": {"const": 0},
+    "name": {"type": "string"},
+    "goal": {"type": "string"},
+    "valueMoment": {"type": "string"},
+    "coreRisk": {"type": "string"},
+    "assumptions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "id": {"type": "string"},
+          "text": {"type": "string"},
+          "recommendation": {"type": "string"},
+          "status": {"type": "string"},
+          "userNote": {"type": "string"}
+        }
+      }
+    },
+    "workPackages": {"type": "array", "items": {"$ref": "#/$defs/workPackage"}}
+  },
+  "$defs": {
+    "workPackage": {
+      "type": "object",
+      "required": ["title"],
+      "properties": {
+        "index": {"type": "integer", "minimum": 1},
+        "title": {"type": "string", "minLength": 1},
+        "goal": {"type": "string"},
+        "deliverable": {"type": "string"},
+        "files": {"type": "array", "items": {"type": "string"}, "description": "Project-prefixed, inside the write scopes, never manual files."},
+        "hubFiles": {"type": "array", "items": {"type": "string"}},
+        "details": {"type": "string"},
+        "manualTasks": {"type": "array", "items": {"type": "string"}},
+        "acceptance": {"type": "array", "items": {"$ref": "#/$defs/acceptance"}}
+      }
+    },
+    "acceptance": {
+      "oneOf": [
+        {"type": "string", "minLength": 1},
+        {
+          "type": "object",
+          "properties": {
+            "kind": {"enum": ["test", "code"]},
+            "project": {"type": "string"},
+            "command": {"type": "string", "description": "A GATE LEVEL of the project's stack - never a shell command."},
+            "text": {"type": "string"}
+          },
+          "allOf": [
+            {
+              "if": {"required": ["kind"], "properties": {"kind": {"const": "test"}}},
+              "then": {"required": ["project", "command"]}
+            }
+          ]
+        }
+      ]
+    }
+  }
+}

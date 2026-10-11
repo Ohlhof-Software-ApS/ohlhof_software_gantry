@@ -44,6 +44,8 @@ export 'src/gates/seam_check.dart';
 export 'src/knowledge/findings_ledger.dart';
 export 'src/notify/run_notifier.dart';
 export 'src/notify/smtp_notifier.dart';
+export 'src/runners/codemagic_client.dart';
+export 'src/runners/codemagic_runner.dart';
 export 'src/runners/local_runner.dart';
 export 'src/runners/runner.dart';
 export 'src/sandbox/applier.dart';

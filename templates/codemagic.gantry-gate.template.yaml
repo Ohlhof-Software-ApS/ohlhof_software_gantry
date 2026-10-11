@@ -1,0 +1,118 @@
+# Gantry gate workflow for Codemagic - TEMPLATE. Adapt per project in sparring
+# and copy it into the app repo's codemagic.yaml.
+#
+# How Gantry uses it:
+# - Gantry pushes the run branch gantry/<runId> to the project remote BEFORE it
+#   triggers this workflow through the Codemagic REST API, and deletes the
+#   branch again afterwards (success, failure, timeout and cancel alike). At the
+#   end of a run Gantry may push it once more when a manual merge needs it.
+# - The build receives four variables:
+#     GANTRY_RUN_ID          the run id
+#     GANTRY_JOB             base64 JSON of {jobId, project, commands, artifacts}
+#     GANTRY_CALLBACK_URL    server mode only: <GANTRY_PUBLIC_URL>/callbacks/codemagic/<jobId>
+#     GANTRY_CALLBACK_TOKEN  server mode only: the run's callback token
+#   Local runs have no callback and poll the build status instead.
+# - The commands are Gantry stack gate commands (never model output), rendered
+#   with the Gantry machine's toolchains - e.g. "fvm flutter test".
+#
+# Secrets: ONLY test accounts and the callback token. Never signing
+# certificates, never store credentials, never production keys.
+#
+# Built-in variable names (CM_BRANCH, CM_ENV) and the artifact behaviour:
+# VERIFY against current Codemagic docs.
+workflows:
+  gantry-gate:
+    name: Gantry gate
+    # Placeholder - pick the Mac mini instance type of your Codemagic plan.
+    instance_type: mac_mini_m2
+    max_build_duration: 90
+    environment:
+      # Use the Flutter version pinned in the project's .fvmrc (keep both in sync).
+      flutter: stable
+      xcode: latest
+      groups:
+        # Test accounts only (e.g. TEST_USER / TEST_PASSWORD). No signing certs.
+        - gantry_test_accounts
+    # This workflow is meant for gantry/* branches and is started by Gantry via
+    # the API. Do NOT enable push triggering: the push Gantry does before every
+    # build (and the one at the end of a run) would start a second build
+    # without GANTRY_JOB. Kept only to document the branch convention:
+    # triggering:
+    #   events: [push]
+    #   branch_patterns:
+    #     - pattern: 'gantry/*'
+    #       include: true
+    #       source: true
+    scripts:
+      - name: Guard and decode the Gantry job
+        script: |
+          set -euo pipefail
+          case "${CM_BRANCH:-}" in
+            gantry/*) ;;
+            *) echo "gantry-gate only builds gantry/* branches (got '${CM_BRANCH:-}')"; exit 1 ;;
+          esac
+          if [ -z "${GANTRY_JOB:-}" ]; then
+            echo "GANTRY_JOB is empty - this build was not started by Gantry"
+            exit 1
+          fi
+          echo "$GANTRY_JOB" | base64 --decode > gantry-job.json
+          jq . gantry-job.json
+          mkdir -p gantry-logs
+      - name: Toolchain (fvm when the commands need it)
+        script: |
+          set -euo pipefail
+          if jq -r '.commands[]' gantry-job.json | grep -q '^fvm '; then
+            if ! command -v fvm >/dev/null 2>&1; then
+              dart pub global activate fvm
+              echo "PATH=$PATH:$HOME/.pub-cache/bin" >> "$CM_ENV"
+              export PATH="$PATH:$HOME/.pub-cache/bin"
+            fi
+            if [ -f .fvmrc ]; then fvm install; fi
+          fi
+      - name: Run the Gantry commands
+        script: |
+          set -uo pipefail
+          status=passed
+          code=0
+          : > gantry-logs/gantry.log
+          count=$(jq '.commands | length' gantry-job.json)
+          i=0
+          while [ "$i" -lt "$count" ]; do
+            cmd=$(jq -r ".commands[$i]" gantry-job.json)
+            echo "\$ $cmd" | tee -a gantry-logs/gantry.log
+            bash -c "$cmd" 2>&1 | tee -a gantry-logs/gantry.log
+            code=${PIPESTATUS[0]}
+            if [ "$code" -ne 0 ]; then
+              status=failed
+              break
+            fi
+            i=$((i + 1))
+          done
+          tail -n 200 gantry-logs/gantry.log > gantry-logs/tail.log
+          jq -n --arg status "$status" --argjson exitCode "$code" --rawfile logTail gantry-logs/tail.log \
+            '{status: $status, exitCode: $exitCode, logTail: $logTail}' > gantry-result.json
+          jq '{status, exitCode}' gantry-result.json
+          # Always exit 0: the verdict travels in gantry-result.json, so the
+          # artifacts and the callback below also happen on a red gate.
+          exit 0
+      - name: Notify Gantry (callback)
+        script: |
+          set -uo pipefail
+          if [ -n "${GANTRY_CALLBACK_URL:-}" ] && [ -n "${GANTRY_CALLBACK_TOKEN:-}" ]; then
+            job_id=$(jq -r .jobId gantry-job.json)
+            jq -c --arg runId "$GANTRY_RUN_ID" --arg jobId "$job_id" '. + {runId: $runId, jobId: $jobId}' \
+              gantry-result.json > gantry-callback.json
+            curl -fsS -X POST "$GANTRY_CALLBACK_URL" \
+              -H "Content-Type: application/json" \
+              -H "X-Gantry-Callback-Token: $GANTRY_CALLBACK_TOKEN" \
+              --data @gantry-callback.json \
+              || echo "callback failed - Gantry falls back to polling the build"
+          else
+            echo "no callback configured - Gantry polls the build"
+          fi
+    artifacts:
+      - gantry-result.json
+      - gantry-logs/**
+      - build/**/test-results/**/*.xml
+      - test-results/**
+      - screenshots/**/*.png

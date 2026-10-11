@@ -1,0 +1,26 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/Ohlhof-Software-ApS/ohlhof_software_gantry/schemas/stack.schema.json",
+  "title": "Gantry stack profile (<config-root>/stacks/<stack>.stack.yaml)",
+  "description": "How Gantry detects, writes and gates one kind of project. An override replaces the built-in profile of the same name entirely. Mirrors StackProfile.fromMap.",
+  "type": "object",
+  "required": ["gantry", "stack", "toolchain", "manifest"],
+  "additionalProperties": false,
+  "properties": {
+    "gantry": {"const": 0},
+    "stack": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$", "description": "Must match the file name stem."},
+    "detect": {"type": "array", "items": {"type": "string"}, "description": "Marker files in the project root."},
+    "toolchain": {"type": "string", "minLength": 1, "description": "Main machine toolchain."},
+    "manifest": {"type": "string", "minLength": 1, "description": "Read-only for every write; packages become manual tasks."},
+    "importCheck": {"enum": ["dart", "ts", "none"]},
+    "surface": {"enum": ["dart", "ts", "none"]},
+    "writeExtensions": {"type": "array", "items": {"type": "string", "pattern": "^\\.?[A-Za-z0-9]+$"}},
+    "gates": {
+      "type": "object",
+      "description": "Gate level -> command template with {toolchain} placeholders. The only source of gate commands.",
+      "propertyNames": {"pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$"},
+      "additionalProperties": {"type": "string", "minLength": 1}
+    },
+    "envPatterns": {"type": "array", "items": {"type": "string"}, "description": "Output fragments that classify a failure as environment failure."}
+  }
+}

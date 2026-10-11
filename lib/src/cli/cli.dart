@@ -90,8 +90,19 @@ BuiltEngine buildEngine({
   final git = GitClient(shell, toolchains.buildEnvironment());
   final repoCache = RepoCache(home: home, git: git);
   final list = allowlist ?? CommandAllowlist.fromBundle(bundle);
-  final runners = RunnerRegistry.fromMachine(bundle.machine, RunnerDeps(shell: shell, allowlist: list));
   final sandbox = WorkspaceSandbox(git: git, repoCache: repoCache, toolchains: toolchains);
+  final runners = RunnerRegistry.fromMachine(
+    bundle.machine,
+    RunnerDeps(
+      shell: shell,
+      allowlist: list,
+      git: git,
+      repoDirOf: sandbox.repoDir,
+      workspace: bundle.workspace,
+      home: home,
+      environment: env,
+    ),
+  );
   final gates = GateRunner.forSandbox(sandbox, toolchains, runners);
   final wpExecutor = WpExecutor();
   final mergeHook = MergeHook(sandbox: sandbox);
@@ -123,7 +134,7 @@ BuiltEngine buildEngine({
     registry: registry,
     services: services,
     notifier: resolvedNotifier,
-    hooks: [sandbox, gates, wpExecutor, mergeHook, const FindingsLedgerHook()],
+    hooks: [sandbox, gates, wpExecutor, mergeHook, RunnerEventsHook(runners), const FindingsLedgerHook()],
     providers: providers,
     env: env,
     listenSigint: listenSigint,

@@ -1,0 +1,62 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/Ohlhof-Software-ApS/ohlhof_software_gantry/schemas/workspace.schema.json",
+  "title": "Gantry workspace.yaml (<config-root>/workspaces/<name>/workspace.yaml)",
+  "description": "The repositories a run may touch, their write scopes, edges and seams. Mirrors WorkspaceConfig.fromMap.",
+  "type": "object",
+  "required": ["gantry", "workspace", "projects"],
+  "additionalProperties": false,
+  "properties": {
+    "gantry": {"const": 0},
+    "workspace": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$"},
+    "projects": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/project"}},
+    "edges": {"type": "array", "items": {"$ref": "#/$defs/edge"}},
+    "seams": {
+      "type": "array",
+      "description": "Groups of project-prefixed files that must change together.",
+      "items": {"type": "array", "minItems": 2, "items": {"type": "string", "minLength": 1}}
+    },
+    "knowledge": {"type": "array", "items": {"type": "string"}, "description": "Project-prefixed knowledge files every run sees."},
+    "manualFiles": {"type": "array", "items": {"type": "string", "pattern": "^[^/\\\\]+$"}, "description": "Bare file names that are never written."}
+  },
+  "$defs": {
+    "project": {
+      "type": "object",
+      "required": ["name", "repo", "stack"],
+      "additionalProperties": false,
+      "properties": {
+        "name": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$"},
+        "repo": {"type": "string", "minLength": 1, "description": "Git URL or absolute local path."},
+        "branch": {"type": "string", "minLength": 1, "description": "Optional target branch override; omit to use the remote HEAD (origin/HEAD)."},
+        "stack": {"type": "string", "minLength": 1},
+        "scopes": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {"write": {"type": "array", "items": {"type": "string", "minLength": 1}}}
+        },
+        "runners": {
+          "type": "object",
+          "description": "Gate level -> machine runner id (unlisted levels run on local).",
+          "additionalProperties": {"type": "string", "minLength": 1}
+        },
+        "codemagic": {
+          "type": "object",
+          "required": ["appId", "workflow"],
+          "additionalProperties": false,
+          "properties": {"appId": {"type": "string", "minLength": 1}, "workflow": {"type": "string", "minLength": 1}}
+        }
+      }
+    },
+    "edge": {
+      "type": "object",
+      "required": ["from", "to"],
+      "additionalProperties": false,
+      "properties": {
+        "from": {"type": "string"},
+        "to": {"type": "string"},
+        "kind": {"enum": ["path", "http_contract", "other"]},
+        "files": {"type": "array", "items": {"type": "string"}}
+      }
+    }
+  }
+}

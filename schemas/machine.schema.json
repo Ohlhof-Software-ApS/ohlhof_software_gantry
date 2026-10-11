@@ -1,0 +1,121 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/Ohlhof-Software-ApS/ohlhof_software_gantry/schemas/machine.schema.json",
+  "title": "Gantry machine.yaml",
+  "description": "What one machine has: providers (API key env NAMES only), toolchains, runners, limits, mail, prices. Mirrors MachineConfig.fromMap.",
+  "type": "object",
+  "required": ["gantry", "name", "home"],
+  "additionalProperties": false,
+  "properties": {
+    "gantry": {"const": 0, "description": "Format version; every Gantry config file declares gantry: 0."},
+    "name": {"type": "string", "minLength": 1, "description": "Machine name (logs, reports)."},
+    "home": {"type": "string", "minLength": 1, "description": "Gantry home; run folders live under <home>/runs, clones under <home>/repos."},
+    "pathDirs": {
+      "type": "array",
+      "description": "Explicit PATH entries for child processes (PATH is never inherited).",
+      "items": {"type": "string", "minLength": 1}
+    },
+    "providers": {
+      "type": "object",
+      "propertyNames": {"$ref": "#/$defs/id"},
+      "additionalProperties": {"$ref": "#/$defs/provider"}
+    },
+    "toolchains": {
+      "type": "object",
+      "description": "Toolchain name -> command; the name is the gate placeholder ({dart}).",
+      "propertyNames": {"$ref": "#/$defs/id"},
+      "additionalProperties": {"$ref": "#/$defs/toolchain"}
+    },
+    "runners": {
+      "type": "object",
+      "description": "Runner id -> runner; 'local' always exists.",
+      "propertyNames": {"$ref": "#/$defs/id"},
+      "additionalProperties": {"$ref": "#/$defs/runner"}
+    },
+    "limits": {"$ref": "#/$defs/limits"},
+    "mail": {"$ref": "#/$defs/mail"},
+    "prices": {
+      "type": "object",
+      "description": "Model prefix -> $ per million tokens.",
+      "additionalProperties": {"$ref": "#/$defs/price"}
+    }
+  },
+  "$defs": {
+    "id": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$"},
+    "envName": {"type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_]*$", "description": "An environment variable NAME, never its value."},
+    "duration": {"type": "string", "pattern": "^(\\d+(ms|s|m|h|d))+$", "description": "Like 6h, 90m, 30s or 1h30m."},
+    "provider": {
+      "type": "object",
+      "required": ["kind", "keyEnv"],
+      "additionalProperties": false,
+      "properties": {
+        "kind": {"enum": ["anthropic", "gemini", "openai", "openai_compatible"]},
+        "keyEnv": {"$ref": "#/$defs/envName"},
+        "baseUrl": {"type": "string"},
+        "streaming": {"type": "boolean"}
+      },
+      "allOf": [
+        {
+          "if": {"required": ["kind"], "properties": {"kind": {"const": "openai_compatible"}}},
+          "then": {"required": ["baseUrl"]}
+        }
+      ]
+    },
+    "toolchain": {
+      "oneOf": [
+        {"type": "string", "minLength": 1},
+        {
+          "type": "object",
+          "required": ["cmd"],
+          "additionalProperties": false,
+          "properties": {"cmd": {"type": "string", "minLength": 1}, "versionCmd": {"type": "string"}}
+        }
+      ]
+    },
+    "runner": {
+      "type": "object",
+      "required": ["kind"],
+      "additionalProperties": false,
+      "properties": {
+        "kind": {"enum": ["local", "codemagic"]},
+        "labels": {"type": "array", "items": {"type": "string"}},
+        "tokenEnv": {"$ref": "#/$defs/envName"},
+        "baseUrl": {"type": "string"}
+      },
+      "allOf": [
+        {
+          "if": {"required": ["kind"], "properties": {"kind": {"const": "codemagic"}}},
+          "then": {"required": ["tokenEnv"]}
+        }
+      ]
+    },
+    "limits": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "maxConcurrentRuns": {"type": "integer", "minimum": 1},
+        "maxRunWallTime": {"$ref": "#/$defs/duration"},
+        "commandTimeout": {"$ref": "#/$defs/duration"}
+      }
+    },
+    "mail": {
+      "type": "object",
+      "required": ["hostEnv", "userEnv", "passEnv", "to"],
+      "additionalProperties": false,
+      "properties": {
+        "hostEnv": {"$ref": "#/$defs/envName"},
+        "portEnv": {"$ref": "#/$defs/envName"},
+        "userEnv": {"$ref": "#/$defs/envName"},
+        "passEnv": {"$ref": "#/$defs/envName"},
+        "to": {"type": "string", "minLength": 1},
+        "from": {"type": "string"}
+      }
+    },
+    "price": {
+      "type": "object",
+      "required": ["in", "out"],
+      "additionalProperties": false,
+      "properties": {"in": {"type": "number", "minimum": 0}, "out": {"type": "number", "minimum": 0}}
+    }
+  }
+}
