@@ -37,6 +37,7 @@ class WpResult {
     this.stopReason,
     this.committedProjects = const [],
     this.manualTasks = const [],
+    this.decisionNotes = const [],
   });
 
   /// WP index.
@@ -72,6 +73,9 @@ class WpResult {
   /// Manual tasks of this WP.
   final List<ManualTask> manualTasks;
 
+  /// How the executor says the covered decisions were satisfied (latest per id).
+  final List<DecisionNote> decisionNotes;
+
   /// JSON representation (blackboard `wpResults` entry).
   Map<String, Object?> toJson() => {
     'index': index,
@@ -85,6 +89,7 @@ class WpResult {
     'summary': summary,
     'committed': committedProjects,
     'manualTasks': [for (final t in manualTasks) t.toJson()],
+    'decisionNotes': [for (final n in decisionNotes) n.toJson()],
   };
 }
 
@@ -298,18 +303,22 @@ class WpExecutor extends RunHook {
     final contract = ContextSelector.contractFilesFor(wpProjects, workspace);
     final dossier = dossierFiles(ctx.blackboard);
     final dossierText = dossierSummary(ctx.blackboard);
+    final decisions = ctx.decisions;
+    final covered = ImplementPart.coveredDecisions(wp, [...decisions, ...?usedPlan?.decisions]);
     ctx.stopRules.resetFixRounds();
     ctx.emit(RunEventType.info, {
       'message': 'WP ${wp.index} ${wp.title}: start',
       'wp': wp.index,
       'files': wp.files,
       'hubFiles': wp.hubFiles,
+      if (covered.isNotEmpty) 'covers': [for (final d in covered) d.id],
     });
 
     final applied = <AppliedFile>[];
     final skipped = <SkippedFile>[];
     final touched = <String>{};
     final tasks = <ManualTask>[];
+    final notes = <String, DecisionNote>{};
     var reports = <GateReport>[];
     var attempt = 0;
     var gateOutput = '';
@@ -351,7 +360,7 @@ class WpExecutor extends RunHook {
         attempt: attempt,
         gateOutput: gateOutput,
         hint: fixHint,
-        decisions: ctx.decisions,
+        decisions: decisions,
       );
 
       Map<String, dynamic> json;
@@ -377,11 +386,15 @@ class WpExecutor extends RunHook {
 
       final output = ImplementOutput.parse(json, wp: wp.index);
       summary = output.summary;
+      for (final n in output.decisionNotes) {
+        notes[n.id.trim()] = n;
+      }
       final applyReport = await applier.apply(
         output.files,
         ctx: ctx,
         eventData: {'wp': wp.index, 'attempt': attempt},
       );
+      _recordDeleteRequests(ctx, wp, attempt, output.deleteFiles);
       applied.addAll(applyReport.applied);
       skipped.addAll(applyReport.skipped);
       touched.addAll(applyReport.touchedProjects);
@@ -456,6 +469,18 @@ class WpExecutor extends RunHook {
         reports.any((r) => r.isRed || r.status == GateStatus.env) ||
         (applied.isEmpty && wp.files.isNotEmpty);
 
+    final missingNotes = [
+      for (final d in covered)
+        if (!notes.containsKey(d.id.trim())) d.id,
+    ];
+    if (!callFailed && missingNotes.isNotEmpty) {
+      ctx.emit(RunEventType.warning, {
+        'message': 'WP ${wp.index}: no decision note for covered decision(s) ${missingNotes.join(', ')}',
+        'wp': wp.index,
+        'missing': missingNotes,
+      });
+    }
+
     final committed = <String>[];
     final message = 'gantry(${ctx.folder.runId}): WP ${wp.index} ${wp.title}';
     for (final p in touched.toList()..sort()) {
@@ -481,6 +506,7 @@ class WpExecutor extends RunHook {
       stopReason: red ? stopReason : null,
       committedProjects: committed,
       manualTasks: wpTasks,
+      decisionNotes: List.unmodifiable(notes.values),
     );
     _storeResult(ctx, result);
     ctx.emit(RunEventType.info, {
@@ -492,6 +518,16 @@ class WpExecutor extends RunHook {
       'committed': committed,
     });
     return result;
+  }
+
+  void _recordDeleteRequests(StepContext ctx, PlanWorkPackage wp, int attempt, List<String> paths) {
+    if (paths.isEmpty) return;
+    ctx.emit(RunEventType.info, {
+      'message': 'WP ${wp.index} attempt $attempt: ${paths.length} file deletion(s) requested - not applied by this build',
+      'wp': wp.index,
+      'attempt': attempt,
+      'deleteFiles': paths,
+    });
   }
 
   Future<bool> _commit(StepContext ctx, String project, String message) {
@@ -572,6 +608,8 @@ class WpExecutor extends RunHook {
       ],
       'manualTasks': [for (final t in output.manualTasks) t.toJson()],
       'newDependencies': [for (final d in output.newDependencies) d.toJson()],
+      'decisionNotes': [for (final n in output.decisionNotes) n.toJson()],
+      'deleteFiles': output.deleteFiles,
       'apply': applyReport.toJson(),
       'gates': [for (final r in reports) r.toJson(includeTail: false)],
     });

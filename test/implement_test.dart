@@ -51,6 +51,30 @@ steps:
   - report
 ''';
 
+const _decisions = '''
+decisions:
+  - id: d1
+    text: Greetings are always polite.
+  - id: d2
+    text: The greeting never prints to stdout.
+''';
+
+const _runDerive = '''
+gantry: 0
+run: implement test
+intent: Add a greeting function.
+workspace: hello
+routing:
+  default: "claude:claude-opus-5-5"
+$_decisions
+steps:
+  - implement:
+      mode: derive
+  - report
+''';
+
+const _runPlanDecisions = '$_run$_decisions';
+
 const _plan = '''
 {
   "gantry": 0,
@@ -83,10 +107,10 @@ class _Fx {
     f.writeAsStringSync(content);
   }
 
-  Future<ConfigBundle> load() {
+  Future<ConfigBundle> load({String run = _run}) {
     write('config/machine/machine.yaml', _machine(home));
     write('config/workspaces/hello/workspace.yaml', _workspace);
-    write('config/workspaces/hello/runs/hello.run.yaml', _run);
+    write('config/workspaces/hello/runs/hello.run.yaml', run);
     write('config/workspaces/hello/plans/hello.plan.json', _plan);
     return ConfigBundle.load(configRoot: '$root/config', runFile: runFile, environment: const {});
   }
@@ -283,6 +307,27 @@ steps:
   return folder;
 }
 
+Map<String, Object?> _derived(List<String> covers) => {
+  'workPackages': [
+    {
+      'index': 1,
+      'title': 'Greeting function',
+      'goal': 'Add greeting(name).',
+      'deliverable': 'compiles',
+      'files': ['hello_pkg/lib/src/greeting.dart'],
+      'hubFiles': <Object?>[],
+      'details': 'Add greeting(name) in lib/src/greeting.dart.',
+      'manualTasks': <Object?>[],
+      'acceptance': <Object?>[],
+      'covers': covers,
+    },
+  ],
+  'changeSummary': 'one package',
+};
+
+WpExecutor _attachExecutor(String root, StepContext ctx) =>
+    WpExecutor(projectRootOf: (p) => '$root/ws/$p', commit: (p, m) async => true)..attach(ctx);
+
 void main() {
   late Directory tmp;
   late String root;
@@ -420,6 +465,120 @@ void main() {
     expect(tasks, hasLength(2));
     expect(tasks.firstWhere((t) => t.kind == 'test').sources, [1]);
     expect(executor.doneIndexes(), isEmpty);
+  });
+
+  group('decision coverage', () {
+    test('derive with full coverage proceeds; covers persist and the WP prompt lists its decisions', () async {
+      final fx = _Fx(root);
+      fx.write('ws/hello_pkg/pubspec.yaml', 'name: hello_pkg\n');
+      fx.write('ws/hello_pkg/lib/hello_pkg.dart', 'library;\n');
+      final bundle = await fx.load(run: _runDerive);
+      final provider = FakeProvider('claude', [
+        _derived(['d1', 'd2']),
+        {
+          'files': [
+            {'fileName': 'hello_pkg/lib/src/greeting.dart', 'code': "/// Greets politely.\nString greeting(String n) => 'Hello, \$n!';\n"},
+          ],
+          'manualTasks': <Object?>[],
+          'newDependencies': <Object?>[],
+          'decisionNotes': [
+            {'id': 'd1', 'how': 'the greeting says Hello'},
+            {'id': 'd2', 'how': 'it returns a string and prints nothing'},
+          ],
+          'deleteFiles': <Object?>[],
+          'summary': 'greeting added',
+        },
+      ]);
+      final ctx = await fx.context(bundle, provider);
+      _attachExecutor(root, ctx);
+
+      final outcome = await ImplementStep(bundle.run.stepsOf<ImplementSpec>().single).run(ctx);
+
+      expect(outcome.status, StepStatus.succeeded, reason: outcome.note);
+      expect(provider.requests, hasLength(2));
+      final deriveInput = provider.requests.first.input;
+      expect(deriveInput, contains(kDecisionBlockHeading));
+      expect(deriveInput, contains('[d2] The greeting never prints to stdout.'));
+      expect(deriveInput, contains('Coverage rule'));
+      expect(deriveInput, isNot(contains('DECISION COVERAGE GAP')));
+      final wpInput = provider.requests.last.input;
+      final wpSection = wpInput.substring(wpInput.indexOf('This WP must satisfy'));
+      expect(wpSection, contains('[d1] Greetings are always polite.'));
+      expect(wpSection, contains('[d2] The greeting never prints to stdout.'));
+      expect(ctx.escalations.list(), isEmpty);
+
+      final derived = ctx.folder.readJson('derived.plan.json') as Map;
+      expect(((derived['workPackages'] as List).single as Map)['covers'], ['d1', 'd2']);
+      final coverage = ctx.blackboard[ImplementStep.decisionCoverageKey] as List;
+      expect(coverage.map((c) => (c as Map)['coveredBy']).toList(), [
+        [1],
+        [1],
+      ]);
+      final results = ctx.blackboard[WpExecutor.resultsKey] as List;
+      final notes = (results.single as Map)['decisionNotes'] as List;
+      expect(notes.map((n) => (n as Map)['id']).toList(), ['d1', 'd2']);
+    });
+
+    test('derive leaving a decision uncovered re-derives once, then escalates; abort fails the step', () async {
+      final fx = _Fx(root);
+      fx.write('ws/hello_pkg/pubspec.yaml', 'name: hello_pkg\n');
+      fx.write('ws/hello_pkg/lib/hello_pkg.dart', 'library;\n');
+      final bundle = await fx.load(run: _runDerive);
+      final provider = FakeProvider('claude', [
+        _derived(['d1']),
+        _derived(['d1']),
+      ]);
+      final ctx = await fx.context(bundle, provider);
+      _attachExecutor(root, ctx);
+      EscalationStore(ctx.folder).writeAnswer(
+        EscalationAnswer(escalationId: '${ctx.folder.runId}.e1', optionId: 'abort', at: DateTime.now()),
+      );
+
+      final outcome = await ImplementStep(bundle.run.stepsOf<ImplementSpec>().single).run(ctx);
+
+      expect(outcome.status, StepStatus.failed);
+      expect(outcome.note, contains('d2'));
+      expect(provider.requests, hasLength(2));
+      expect(provider.requests.first.input, isNot(contains('DECISION COVERAGE GAP')));
+      expect(provider.requests.last.input, contains('DECISION COVERAGE GAP'));
+      expect(provider.requests.last.input, contains('- [d2] The greeting never prints to stdout.'));
+      final escalation = ctx.escalations.list().single;
+      expect(escalation.escalationClass, EscalationClass.other);
+      expect(escalation.options.map((o) => o.id), ['proceed', 'abort']);
+      expect(escalation.question, contains('d2'));
+      expect(escalation.signature, 'decision_coverage:derive:d2');
+      expect(ctx.blackboard[WpExecutor.resultsKey], isNull);
+    });
+
+    test('plan mode with an uncovered decision escalates directly without any AI call', () async {
+      final fx = _Fx(root);
+      fx.write('ws/hello_pkg/pubspec.yaml', 'name: hello_pkg\n');
+      final bundle = await fx.load(run: _runPlanDecisions);
+      final provider = FakeProvider('claude', const []);
+      final ctx = await fx.context(bundle, provider);
+      _attachExecutor(root, ctx);
+      EscalationStore(ctx.folder).writeAnswer(
+        EscalationAnswer(escalationId: '${ctx.folder.runId}.e1', optionId: 'abort', at: DateTime.now()),
+      );
+
+      final outcome = await ImplementStep(bundle.run.stepsOf<ImplementSpec>().single).run(ctx);
+
+      expect(outcome.status, StepStatus.failed);
+      expect(provider.requests, isEmpty);
+      final escalation = ctx.escalations.list().single;
+      expect(escalation.escalationClass, EscalationClass.other);
+      expect(escalation.signature, 'decision_coverage:plan:d1,d2');
+      expect(escalation.context, contains('NOT COVERED'));
+    });
+
+    test('answer decisions are not required to be covered', () {
+      final required = DecisionCoverage.requiredDecisions(const [
+        RunDecision(id: 'd1', text: 'one'),
+        RunDecision(id: 'a1', text: 'retry', source: 'run.e1'),
+        RunDecision(id: 'd1', text: 'dup', source: 'plan'),
+      ]);
+      expect(required.map((d) => d.id), ['d1']);
+    });
   });
 
   test('REPORT.md contains every section', () async {

@@ -11,6 +11,12 @@ import 'manual_tasks.dart';
 
 String _s(Object? v) => v == null || v is Map || v is List ? '' : '$v'.trim();
 
+List<String> _strings(Object? raw) => [
+  if (raw is List)
+    for (final x in raw)
+      if (_s(x).isNotEmpty) _s(x),
+];
+
 /// The shared preamble of every Gantry stage instruction (Frank's voice).
 const String kGantryPreamble = '''
 [how_my_tool_works]
@@ -42,6 +48,8 @@ Deliver every file this package needs as a complete file, production-quality, ma
 - No questions mid package: decide, note the decision in the summary.
 - manualTasks: every manual step this package implies - kind env|package|server|asset|test|other, target = what it is about (an env variable name, a package, a server, a file path), text = what I have to do. Assume they are done and continue.
 - newDependencies: packages you import that are not declared in the manifest of that project (project, package = exact pub.dev/npm name, scope main|dev, reason). Assume them installed. NEVER output pubspec.yaml, package.json or any other manifest - manifests are mine; an undeclared import turns the gate red, so declare rather than hope.
+- decisionNotes: for every binding decision listed under 'This WP must satisfy' one entry {id, how} - one sentence on how the delivered code satisfies it. Empty when the package lists none.
+- deleteFiles: exact '<project>/...' paths (inside the write policy) of files this package removes; empty when none. Never list a file you also output.
 - Fix round: fix exactly what the gate output names, keep everything else, output every file you change as a whole file. Do not start over, do not "improve" unrelated parts. Signatures that already existed on the base commit are not shown and not yours.
 - summary: markdown, short - what you delivered per file (one line each), deviations, decisions, what should compile now. Do not repeat the code.
 <important>If a 'MY NOTE FOR THIS WORK PACKAGE' block is present, it is the highest-priority instruction and may override the package text. The write policy always wins over everything.</important>
@@ -50,6 +58,8 @@ Deliver every file this package needs as a complete file, production-quality, ma
 files => every changed or created file with exact '<project>/...' fileName and complete code;
 manualTasks => parked manual steps (kind, target, text);
 newDependencies => undeclared packages you import (project, package, scope, reason); empty when none;
+decisionNotes => {id, how} per covered binding decision; empty when none;
+deleteFiles => project-prefixed paths of files to remove; empty when none;
 summary => short markdown;
 [/output]
 ''';
@@ -57,7 +67,7 @@ summary => short markdown;
 const String _kDeriveInstructions = '''
 $kGantryPreamble
 [context]
-The prompt contains the run intent (what I want), the investigation dossier if there was one, knowledge sections from my docs and the WRITE POLICY of the workspace (projects, writable scopes, extensions, gate levels). Attached as context is the SURFACE MAP of the code that exists today: paths, imports, signatures, doc comments. There is no plan file - you write the work packages.
+The prompt contains the run intent (what I want), the binding decisions if there are any, the investigation dossier if there was one, knowledge sections from my docs and the WRITE POLICY of the workspace (projects, writable scopes, extensions, gate levels). Attached as context is the SURFACE MAP of the code that exists today: paths, imports, signatures, doc comments. There is no plan file - you write the work packages.
 [/context]
 [goal]
 Turn the intent into sequential work packages sized for an executor that sees only ITS slice: its own files in full, the hub files, their imports and the surface map for everything else. The executor never saw this call, never saw the other packages and cannot ask - every seam it must honour has to be spelled out in its details.
@@ -72,12 +82,13 @@ Every package carries:
 - files and hubFiles: exact paths starting with the project folder, inside a writable scope with an allowed extension (see WRITE POLICY); existing paths verbatim from the surface map, new files next to their neighbours,
 - details: self-contained instructions - which classes/functions to add or change, data flow, naming, what to reuse from the surface map, what NOT to touch, and the reminder that every public member gets a one-line doc comment,
 - manualTasks: manual steps it implies (env vars, servers, assets, package installs),
-- acceptance: 1-4 checks. kind test = project + command, where command is a GATE LEVEL listed for that project in the write policy (e.g. unit) - never a shell command; kind code = text checkable by reading code (project and command empty).
+- acceptance: 1-4 checks. kind test = project + command, where command is a GATE LEVEL listed for that project in the write policy (e.g. unit) - never a shell command; kind code = text checkable by reading code (project and command empty),
+- covers: the ids of the binding decisions this package implements ([] when the prompt lists none). Every binding decision appears in the covers of at least one package, and a package that covers a decision carries at least one acceptance check that proves it; its details spell the decision out, because the executor sees only its own package.
 changeSummary: a short markdown list - how many packages, what each delivers, what you deferred.
-<important>Self-containment is not optional. Exclusive file ownership, hub files additive, exact project-prefixed paths inside the write policy. Manifests (pubspec.yaml, package.json) never appear in files or hubFiles - needed packages become manual tasks. Plan the change I described, not a bigger one.</important>
+<important>Self-containment is not optional. Exclusive file ownership, hub files additive, exact project-prefixed paths inside the write policy. Manifests (pubspec.yaml, package.json) never appear in files or hubFiles - needed packages become manual tasks. Every binding decision is covered. Plan the change I described, not a bigger one.</important>
 [/tasks]
 [output]
-workPackages => sequential, self-contained packages (index, title, goal, deliverable, files, hubFiles, details, manualTasks, acceptance);
+workPackages => sequential, self-contained packages (index, title, goal, deliverable, files, hubFiles, details, manualTasks, acceptance, covers);
 changeSummary => short markdown;
 [/output]
 ''';
@@ -124,6 +135,89 @@ class NewDependency {
   Map<String, Object?> toJson() => {'project': project, 'package': package, 'scope': scope, 'reason': reason};
 }
 
+/// How a work package satisfied one binding decision, as the executor reported it.
+class DecisionNote {
+  /// Creates a note.
+  const DecisionNote({required this.id, this.how = ''});
+
+  /// The decision id.
+  final String id;
+
+  /// One sentence on how the delivered code satisfies the decision.
+  final String how;
+
+  /// Parses the `decisionNotes` array; entries without id are dropped.
+  static List<DecisionNote> parseList(Object? raw) => [
+    if (raw is List)
+      for (final item in raw)
+        if (item is Map && _s(item['id']).isNotEmpty) DecisionNote(id: _s(item['id']), how: _s(item['how'])),
+  ];
+
+  /// JSON representation.
+  Map<String, Object?> toJson() => {'id': id, 'how': how};
+}
+
+/// Which binding decisions the work packages of a plan cover.
+class DecisionCoverage {
+  /// Creates a coverage record.
+  const DecisionCoverage({this.decisions = const [], this.coveredBy = const {}});
+
+  /// The decisions that must be covered.
+  final List<RunDecision> decisions;
+
+  /// Decision id to the indexes of the work packages covering it.
+  final Map<String, List<int>> coveredBy;
+
+  /// The decisions every plan must cover: run file and plan decisions, deduplicated by id; decisions recorded from escalation answers are excluded.
+  static List<RunDecision> requiredDecisions(Iterable<RunDecision> decisions) {
+    final seen = <String>{};
+    return [
+      for (final d in decisions)
+        if (!d.fromAnswer && d.id.trim().isNotEmpty && seen.add(d.id.trim())) d,
+    ];
+  }
+
+  /// The coverage of [required] by the `covers` of the work packages of [plan].
+  static DecisionCoverage compute(PlanConfig plan, List<RunDecision> required) {
+    final by = <String, List<int>>{for (final d in required) d.id.trim(): <int>[]};
+    for (final wp in plan.workPackages) {
+      for (final raw in wp.covers) {
+        final list = by[raw.trim()];
+        if (list != null && !list.contains(wp.index)) list.add(wp.index);
+      }
+    }
+    return DecisionCoverage(decisions: List.unmodifiable(required), coveredBy: by);
+  }
+
+  /// The decisions no work package covers.
+  List<RunDecision> get uncovered => [
+    for (final d in decisions)
+      if ((coveredBy[d.id.trim()] ?? const <int>[]).isEmpty) d,
+  ];
+
+  /// True when every decision is covered.
+  bool get complete => uncovered.isEmpty;
+
+  /// JSON representation (blackboard `decisionCoverage`).
+  List<Map<String, Object?>> toJson() => [
+    for (final d in decisions)
+      {'id': d.id, 'text': d.text, 'source': d.source, 'coveredBy': List<int>.of(coveredBy[d.id.trim()] ?? const <int>[])},
+  ];
+
+  /// The coverage as a markdown table.
+  String toMarkdown() {
+    final sb = StringBuffer()
+      ..writeln('| decision | text | covered by |')
+      ..writeln('|---|---|---|');
+    for (final d in decisions) {
+      final wps = coveredBy[d.id.trim()] ?? const <int>[];
+      final text = d.text.replaceAll('|', '/').replaceAll(RegExp(r'\s+'), ' ').trim();
+      sb.writeln('| ${d.id} | $text | ${wps.isEmpty ? 'NOT COVERED' : wps.map((i) => 'WP $i').join(', ')} |');
+    }
+    return sb.toString();
+  }
+}
+
 /// The parsed output of one implement call.
 class ImplementOutput {
   /// Creates an output.
@@ -131,6 +225,8 @@ class ImplementOutput {
     this.files = const [],
     this.manualTasks = const [],
     this.newDependencies = const [],
+    this.decisionNotes = const [],
+    this.deleteFiles = const [],
     this.summary = '',
   });
 
@@ -143,6 +239,12 @@ class ImplementOutput {
   /// Undeclared packages.
   final List<NewDependency> newDependencies;
 
+  /// How the covered decisions were satisfied.
+  final List<DecisionNote> decisionNotes;
+
+  /// Project-prefixed paths the executor wants removed.
+  final List<String> deleteFiles;
+
   /// Markdown summary.
   final String summary;
 
@@ -151,6 +253,8 @@ class ImplementOutput {
     files: GeneratedFile.parseList(json['files']),
     manualTasks: ManualTasks.parseModelTasks(json['manualTasks'], wp: wp),
     newDependencies: NewDependency.parseList(json['newDependencies']),
+    decisionNotes: DecisionNote.parseList(json['decisionNotes']),
+    deleteFiles: _strings(json['deleteFiles']),
     summary: (json['summary'] ?? '').toString().trim(),
   );
 }
@@ -189,6 +293,12 @@ class ImplementPart implements StructuredCallPart {
         'reason': StringProperty('reason'),
       },
     ),
+    ArrayProperty(
+      'decisionNotes',
+      itemsType: JsonPropertyType.object,
+      objectProperties: {'id': StringProperty('id'), 'how': StringProperty('how')},
+    ),
+    ArrayProperty('deleteFiles', itemsType: JsonPropertyType.string),
     StringProperty('summary'),
   ];
 
@@ -197,7 +307,7 @@ class ImplementPart implements StructuredCallPart {
 
   @override
   String get outputDescription =>
-      'Whole files for one work package plus parked manual tasks, undeclared dependencies and a summary.';
+      'Whole files for one work package plus parked manual tasks, undeclared dependencies, decision notes, files to delete and a summary.';
 
   /// The WRITE POLICY section generated from the workspace scopes.
   static String writePolicySection(WorkspaceConfig workspace, Map<String, StackProfile> stacks) {
@@ -222,8 +332,22 @@ class ImplementPart implements StructuredCallPart {
     return sb.toString();
   }
 
-  /// The prompt block of one work package.
-  static String wpBlock(PlanWorkPackage wp) {
+  /// The decisions [wp] covers, looked up by id in [known] (first match wins); unknown ids get a placeholder text.
+  static List<RunDecision> coveredDecisions(PlanWorkPackage wp, Iterable<RunDecision> known) {
+    final byId = <String, RunDecision>{};
+    for (final d in known) {
+      byId.putIfAbsent(d.id.trim(), () => d);
+    }
+    final seen = <String>{};
+    return [
+      for (final raw in wp.covers)
+        if (seen.add(raw.trim()))
+          byId[raw.trim()] ?? RunDecision(id: raw.trim(), text: '(decision text not found in the run file or the plan)'),
+    ];
+  }
+
+  /// The prompt block of one work package; [covered] become its 'This WP must satisfy' section.
+  static String wpBlock(PlanWorkPackage wp, {List<RunDecision> covered = const []}) {
     final sb = StringBuffer()
       ..writeln('WP ${wp.index} — ${wp.title}')
       ..writeln('Goal: ${wp.goal.isEmpty ? '(none)' : wp.goal}')
@@ -232,6 +356,12 @@ class ImplementPart implements StructuredCallPart {
       ..writeln(
         'Hub files (touch additively, keep the rest intact): ${wp.hubFiles.isEmpty ? '(none)' : wp.hubFiles.join(', ')}',
       );
+    if (covered.isNotEmpty) {
+      sb.writeln('This WP must satisfy (binding decisions it covers - report how in decisionNotes):');
+      for (final d in covered) {
+        sb.writeln('- [${d.id.trim()}] ${d.text.replaceAll(RegExp(r'\s+'), ' ').trim()}');
+      }
+    }
     if (wp.details.trim().isNotEmpty) {
       sb
         ..writeln('Details:')
@@ -255,7 +385,8 @@ class ImplementPart implements StructuredCallPart {
 
   /// The implement input. [attempt] > 1 adds the fix-round section with
   /// [gateOutput]; [hint] becomes the MY NOTE block; [decisions] become the
-  /// binding-decisions block right after the run intent.
+  /// binding-decisions block right after the run intent and, with the plan
+  /// decisions, resolve the decisions the work package covers.
   static String buildInput({
     required String intent,
     required PlanWorkPackage wp,
@@ -333,10 +464,11 @@ class ImplementPart implements StructuredCallPart {
         ..writeln('### END DOSSIER ###');
     }
 
+    final covered = coveredDecisions(wp, [...decisions, ...?plan?.decisions]);
     sb
       ..writeln()
       ..writeln('### THE WORK PACKAGE TO EXECUTE NOW ###')
-      ..write(wpBlock(wp))
+      ..write(wpBlock(wp, covered: covered))
       ..writeln('### END WORK PACKAGE ###')
       ..writeln()
       ..write(writePolicy)
@@ -422,6 +554,7 @@ class DerivePart implements StructuredCallPart {
             'text': StringProperty('text'),
           },
         ),
+        'covers': ArrayProperty('covers', itemsType: JsonPropertyType.string),
       },
     ),
     StringProperty('changeSummary'),
@@ -431,10 +564,11 @@ class DerivePart implements StructuredCallPart {
   String get outputName => 'gantry_derive';
 
   @override
-  String get outputDescription => 'Sequential work packages in the plan shape plus a change summary.';
+  String get outputDescription => 'Sequential work packages in the plan shape (with covered decision ids) plus a change summary.';
 
-  /// The derive input; the surface map travels as a context section and
-  /// [decisions] become the binding-decisions block right after the intent.
+  /// The derive input; the surface map travels as a context section,
+  /// [decisions] become the binding-decisions block right after the intent
+  /// and [uncovered] (a re-derive) the coverage gap of the previous answer.
   static String buildInput({
     required String intent,
     required String writePolicy,
@@ -442,12 +576,32 @@ class DerivePart implements StructuredCallPart {
     String knowledge = '',
     String? myNote,
     List<RunDecision> decisions = const [],
+    List<RunDecision> uncovered = const [],
   }) {
     final sb = StringBuffer()
       ..writeln('### RUN INTENT (what I want - highest priority) ###')
       ..writeln(intent.trim().isEmpty ? '(none)' : intent.trim())
       ..writeln('### END RUN INTENT ###');
     writeDecisionBlock(sb, decisions);
+    if (orderDecisions(decisions).isNotEmpty) {
+      sb
+        ..writeln()
+        ..writeln(
+          'Coverage rule: every binding decision above appears in the `covers` of at least one work package, and every package that covers a decision carries at least one acceptance check that proves it.',
+        );
+    }
+    if (uncovered.isNotEmpty) {
+      sb
+        ..writeln()
+        ..writeln('### DECISION COVERAGE GAP (your previous answer) ###')
+        ..writeln(
+          'Your previous work packages covered none of these binding decisions. Add each to the `covers` of the package that implements it (with an acceptance check), or add a package for it:',
+        );
+      for (final d in uncovered) {
+        sb.writeln('- [${d.id.trim()}] ${d.text.replaceAll(RegExp(r'\s+'), ' ').trim()}');
+      }
+      sb.writeln('### END ###');
+    }
     if (dossierSummary.trim().isNotEmpty) {
       sb
         ..writeln()
@@ -480,7 +634,7 @@ class DerivePart implements StructuredCallPart {
   }
 
   /// Parses the model JSON into a plan (titleless WPs dropped, broken
-  /// indexes renumbered by the tolerant plan parser).
+  /// indexes renumbered by the tolerant plan parser; covers kept).
   static DerivedPlan parse(
     Map<String, dynamic> json, {
     required String name,
