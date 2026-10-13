@@ -211,6 +211,32 @@ int resumeIndexOf(RunState state) {
   return state.currentStepIndex;
 }
 
+/// One `gantry status` line: id, status padded to 13, steps, spent/est, the
+/// waiting escalation with its class (when known) and a needs_changes hint.
+String formatStatusLine(String id, RunState state, {String? escalationClass}) {
+  final waiting = state.waitingEscalationId;
+  final waitingPart = waiting == null
+      ? ''
+      : '  waiting: $waiting${escalationClass == null || escalationClass.isEmpty ? '' : ' ($escalationClass)'}';
+  final hint = state.status == RunStatus.needsChanges
+      ? '  (gates green, review findings left open by a human - see REPORT.md)'
+      : '';
+  return '$id  ${state.status.jsonName.padRight(13)}  steps ${state.stepResults.length}  '
+      'spent ${formatUsd(state.spentUsd)} / est ${formatUsd(state.estimateUsd)}$waitingPart$hint';
+}
+
+String? _escalationClassOf(String runDir, String escalationId) {
+  final file = File('$runDir/escalations/$escalationId.json');
+  if (!file.existsSync()) return null;
+  try {
+    final decoded = jsonDecode(file.readAsStringSync());
+    if (decoded is Map && decoded['escalationClass'] != null) return '${decoded['escalationClass']}';
+  } catch (_) {
+    // An unreadable escalation file only loses the class label.
+  }
+  return null;
+}
+
 /// The `gantry` command runner with the global options.
 class GantryCommandRunner extends CommandRunner<int> {
   /// Creates the runner.
@@ -503,7 +529,9 @@ class StatusCommand extends GantryCommand {
   String get name => 'status';
 
   @override
-  String get description => 'List runs (or one run) with status; dead running runs become interrupted.';
+  String get description =>
+      'List runs (or one run) with status (incl. needs_changes and the class of a waiting escalation); '
+      'dead running runs become interrupted.';
 
   @override
   Future<int> run() async {
@@ -538,11 +566,9 @@ class StatusCommand extends GantryCommand {
         state.updatedAt = DateTime.now().toUtc();
         (await openRun(home, id)).writeState(state);
       }
-      out.writeln(
-        '$id  ${state.status.jsonName.padRight(13)}  steps ${state.stepResults.length}  '
-        'spent ${formatUsd(state.spentUsd)} / est ${formatUsd(state.estimateUsd)}'
-        '${state.waitingEscalationId == null ? '' : '  waiting: ${state.waitingEscalationId}'}',
-      );
+      final waiting = state.waitingEscalationId;
+      final escalationClass = waiting == null ? null : _escalationClassOf('${runsDir.path}/$id', waiting);
+      out.writeln(formatStatusLine(id, state, escalationClass: escalationClass));
       if (rest.isNotEmpty) {
         for (final r in state.stepResults) {
           out.writeln('  ${r.index + 1}. ${r.type.padRight(11)} ${r.status.padRight(9)} ${r.note}');
@@ -688,14 +714,19 @@ class AnswerCommand extends GantryCommand {
   AnswerCommand(super.cli) {
     argParser
       ..addOption('option', help: 'The chosen option id.')
-      ..addOption('text', help: 'Free text answer or note.');
+      ..addOption(
+        'text',
+        help: 'Free text answer or note; for reroute on a call_failure the new route as <providerId>:<model>.',
+      );
   }
 
   @override
   String get name => 'answer';
 
   @override
-  String get description => 'Answer an escalation (writes answers/<id>.json).';
+  String get description =>
+      'Answer an escalation (writes answers/<id>.json). call_failure: retry | abort | '
+      'reroute with --text "<providerId>:<model>"; review_red: fix | accept | stop.';
 
   @override
   Future<int> run() async {
