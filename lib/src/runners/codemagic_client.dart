@@ -14,10 +14,10 @@ abstract final class CodemagicApi {
   /// VERIFY against current Codemagic docs: the auth header carrying the API token.
   static const String authHeader = 'x-auth-token';
 
-  /// VERIFY against current Codemagic docs: POST (trigger) and GET /<id> (status).
+  /// VERIFY against current Codemagic docs: POST (trigger) and GET /{id} (status).
   static const String buildsPath = '/builds';
 
-  /// VERIFY against current Codemagic docs: POST /builds/<id>/cancel.
+  /// VERIFY against current Codemagic docs: POST /builds/{id}/cancel.
   static const String cancelSuffix = '/cancel';
 
   /// VERIFY: trigger body field of the application id.
@@ -38,7 +38,7 @@ abstract final class CodemagicApi {
   /// VERIFY: trigger response fields that may carry the build id (first hit wins).
   static const List<String> buildIdFields = ['buildId', '_id', 'id'];
 
-  /// VERIFY: GET /builds/<id> wraps the build in this field (falls back to the root).
+  /// VERIFY: GET /builds/{id} wraps the build in this field (falls back to the root).
   static const String fieldBuild = 'build';
 
   /// VERIFY: build status field.
@@ -110,7 +110,7 @@ class CodemagicBuild {
   /// Creates a build record.
   const CodemagicBuild({required this.id, required this.status, this.artifacts = const []});
 
-  /// Parses a GET /builds/<id> response (the `build` object or the root).
+  /// Parses a GET /builds/{id} response (the `build` object or the root).
   factory CodemagicBuild.fromJson(String buildId, Map<String, dynamic> json) {
     final raw = json[CodemagicApi.fieldBuild];
     final b = raw is Map ? Map<String, dynamic>.from(raw) : json;
@@ -159,15 +159,14 @@ class CodemagicBuild {
 /// download) plus a best-effort cancel. Every endpoint: VERIFY against
 /// current Codemagic docs (see [CodemagicApi]).
 class CodemagicClient {
-  /// Creates a client with the Codemagic API [token].
+  /// Creates a client with the Codemagic API [_token].
   CodemagicClient({
     required http.Client httpClient,
-    required String token,
+    required this._token,
     String? baseUrl,
     this.timeout = const Duration(minutes: 2),
     this.downloadTimeout = const Duration(minutes: 10),
   }) : _http = httpClient,
-       _token = token,
        baseUrl = _trim(baseUrl ?? CodemagicApi.defaultBaseUrl);
 
   /// API base without trailing slash.
@@ -232,9 +231,18 @@ class CodemagicClient {
     required String branch,
     Map<String, String> variables = const {},
   }) async {
-    final body = CodemagicApi.triggerBody(appId: appId, workflowId: workflowId, branch: branch, variables: variables);
+    final body = CodemagicApi.triggerBody(
+      appId: appId,
+      workflowId: workflowId,
+      branch: branch,
+      variables: variables,
+    );
     final res = await _send(
-      () => _http.post(Uri.parse('$baseUrl${CodemagicApi.buildsPath}'), headers: _headers, body: jsonEncode(body)),
+      () => _http.post(
+        Uri.parse('$baseUrl${CodemagicApi.buildsPath}'),
+        headers: _headers,
+        body: jsonEncode(body),
+      ),
       'trigger build',
       timeout,
     );
@@ -247,7 +255,7 @@ class CodemagicClient {
   }
 
   /// The status and artifacts of [buildId]. VERIFY against current Codemagic
-  /// docs: GET /builds/<id>.
+  /// docs: GET /builds/{id}.
   Future<CodemagicBuild> getBuild(String buildId) async {
     final res = await _send(
       () => _http.get(Uri.parse('$baseUrl${CodemagicApi.buildsPath}/$buildId'), headers: _headers),
@@ -258,7 +266,7 @@ class CodemagicClient {
   }
 
   /// Best-effort cancel of [buildId]. VERIFY against current Codemagic docs:
-  /// POST /builds/<id>/cancel.
+  /// POST /builds/{id}/cancel.
   Future<void> cancelBuild(String buildId) async {
     await _send(
       () => _http.post(
@@ -276,7 +284,11 @@ class CodemagicClient {
     final uri = Uri.parse(url);
     final apiHost = Uri.parse(baseUrl).host;
     final headers = uri.host == apiHost ? {CodemagicApi.authHeader: _token} : const <String, String>{};
-    final res = await _send(() => _http.get(uri, headers: headers), 'download ${uri.pathSegments.isEmpty ? url : uri.pathSegments.last}', downloadTimeout);
+    final res = await _send(
+      () => _http.get(uri, headers: headers),
+      'download ${uri.pathSegments.isEmpty ? url : uri.pathSegments.last}',
+      downloadTimeout,
+    );
     file.parent.createSync(recursive: true);
     file.writeAsBytesSync(res.bodyBytes, flush: true);
   }
