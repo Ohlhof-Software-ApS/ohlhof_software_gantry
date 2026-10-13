@@ -4,7 +4,7 @@ import 'package:ohlhof_software_gantry/gantry.dart';
 import 'package:test/test.dart';
 
 const _dartSample = '''
-import 'package:hello_pkg/src/util.dart';
+import 'package:ohlhof_software_gantry/src/util.dart';
 
 /// Greets people.
 class Greeter {
@@ -111,7 +111,7 @@ void main() {
         const SourceFile(path: 'hello/lib/greeter.dart', content: _dartSample),
       );
       expect(entry.language, 'dart');
-      expect(entry.imports, ['package:hello_pkg/src/util.dart']);
+      expect(entry.imports, ['package:ohlhof_software_gantry/src/util.dart']);
       final sigs = entry.members.map((m) => m.signature).toList();
       expect(sigs, contains('class Greeter'));
       expect(sigs, contains('String greet(String name)'));
