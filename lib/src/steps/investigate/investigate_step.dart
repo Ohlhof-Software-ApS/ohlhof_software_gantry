@@ -8,7 +8,6 @@ import '../../engine/cancel_token.dart';
 import '../../engine/escalation.dart';
 import '../../engine/step_context.dart';
 import '../../events/run_event.dart';
-import '../../gates/seam_check.dart';
 import '../../sandbox/workspace_sandbox.dart';
 import 'dossier.dart';
 import 'investigate_part.dart';
@@ -16,8 +15,8 @@ import 'investigate_tools.dart';
 
 /// The `investigate` step: a read-only, provider-agnostic tool loop that
 /// answers the run's question with a dossier (dossier.json, dossier.md,
-/// blackboard `dossier`) and escalates unmeasured external behaviour instead
-/// of guessing it.
+/// blackboard `dossier`) and escalates only unmeasured external behaviour the
+/// code depends on and nothing covers; the rest become recorded assumptions.
 class InvestigateStep implements RunStep {
   /// Creates the step; [projectRootOf] overrides the sandbox roots (tests).
   InvestigateStep(this.spec, {this.projectRootOf});
@@ -64,6 +63,22 @@ class InvestigateStep implements RunStep {
   /// True when the unmeasured-behaviour rule applies (default, or listed in stopIf).
   static bool unmeasuredRuleActive(InvestigateSpec spec) =>
       spec.stopIf.isEmpty || spec.stopIf.contains(stopIfUnmeasured);
+
+  /// True when [run] has a capture step after [spec].
+  static bool hasLaterCapture(RunConfig run, InvestigateSpec spec) =>
+      run.steps.any((s) => s is CaptureSpec && s.index > spec.index);
+
+  /// The recommended option of an unmeasured escalation: capture only when a
+  /// later capture step exists, else proceed.
+  static String recommendationFor(RunConfig run, InvestigateSpec spec) =>
+      hasLaterCapture(run, spec) ? 'capture' : 'proceed';
+
+  /// The unmeasured items of [dossier] that escalate: the rule is active, no
+  /// later capture step exists and the item is dependent and uncovered.
+  static List<UnmeasuredBehaviour> escalationItems(Dossier dossier, InvestigateSpec spec, RunConfig run) {
+    if (!unmeasuredRuleActive(spec) || hasLaterCapture(run, spec)) return const <UnmeasuredBehaviour>[];
+    return dossier.escalating;
+  }
 
   /// The surface map capped at [maxChars] (whole files dropped with a note).
   static String renderSurface(SurfaceMap map, {int maxChars = surfaceBudgetChars}) {
@@ -169,6 +184,7 @@ class InvestigateStep implements RunStep {
     final scopeFiles = tools.scopeFiles();
     final surface = renderSurface(SurfaceExtractor.buildMap(scopeFiles));
     final knowledge = _knowledge(ctx, roots);
+    final decisions = ctx.decisions;
     final limit = tokenLimitFor(run);
     ctx.emit(RunEventType.info, {
       'message':
@@ -201,6 +217,7 @@ class InvestigateStep implements RunStep {
         tokenLimit: limit,
         knowledge: knowledge,
         history: renderHistory(results),
+        decisions: decisions,
       );
       (InvestigateOutput, int)? res;
       Object? failure;
@@ -296,6 +313,7 @@ class InvestigateStep implements RunStep {
         history: renderHistory(results),
         finalRound: true,
         stopReason: stopReason,
+        decisions: decisions,
       );
       (InvestigateOutput, int)? res;
       Object? failure;
@@ -339,8 +357,7 @@ class InvestigateStep implements RunStep {
     _write(ctx, dossier);
 
     if (dossier.unmeasured.isNotEmpty && unmeasuredRuleActive(spec)) {
-      final laterCapture = run.steps.any((s) => s is CaptureSpec && s.index > spec.index);
-      if (laterCapture) {
+      if (hasLaterCapture(run, spec)) {
         dossier = dossier.withNote(
           'unmeasured external behaviour noted; a later capture step in the run is expected to measure it',
         );
@@ -349,27 +366,37 @@ class InvestigateStep implements RunStep {
           'unmeasured': [for (final u in dossier.unmeasured) u.behaviour],
         });
       } else {
-        final answer = await ctx.escalate(_unmeasuredEscalation(dossier));
-        final choice = (answer.optionId ?? answer.text).trim().toLowerCase();
-        if (choice == 'proceed') {
-          dossier = dossier.proceedAsAssumed();
-          recordFinding(
-            ctx,
-            GateFinding(
-              source: 'investigate',
-              severity: 'major',
-              text:
-                  'unmeasured external behaviour treated as assumption (human chose proceed): '
-                  '${dossier.unmeasured.map((u) => u.behaviour).join('; ')}',
-            ),
+        final assumed = dossier.assumptions;
+        if (assumed.isNotEmpty) {
+          dossier = dossier.withNote(
+            '${assumed.length} unmeasured behaviour(s) recorded as assumptions, not escalated '
+            '(no code depends on the answer, or a design or decision covers it)',
           );
-        } else {
-          final note = choice == 'capture'
-              ? 'stopped so a capture can be added or approved for the unmeasured external behaviour'
-              : 'aborted on unmeasured external behaviour';
-          final stopped = dossier.withNote(note);
-          _write(ctx, stopped);
-          return StepOutcome.failed(note, artifacts: _artifacts(ctx, stopped));
+          ctx.emit(RunEventType.info, {
+            'message': '${assumed.length} unmeasured behaviour(s) recorded as assumptions (not escalated)',
+            'assumptions': [for (final u in assumed) u.assumptionJson()],
+          });
+        }
+        final open = escalationItems(dossier, spec, run);
+        if (open.isNotEmpty) {
+          final answer = await ctx.escalate(_unmeasuredEscalation(dossier, open, recommendationFor(run, spec)));
+          final choice = (answer.optionId ?? answer.text).trim().toLowerCase();
+          if (choice == 'proceed') {
+            dossier = dossier.proceedAsAssumed();
+            ctx.emit(RunEventType.info, {
+              'message':
+                  'unmeasured external behaviour recorded as assumption (human chose proceed): '
+                  '${open.map((u) => u.behaviour).join('; ')}',
+              'proceeded': [for (final u in open) u.behaviour],
+            });
+          } else {
+            final note = choice == 'capture'
+                ? 'stopped so a capture can be added or approved for the unmeasured external behaviour'
+                : 'aborted on unmeasured external behaviour';
+            final stopped = dossier.withNote(note);
+            _write(ctx, stopped);
+            return StepOutcome.failed(note, artifacts: _artifacts(ctx, stopped));
+          }
         }
       }
       _write(ctx, dossier);
@@ -386,7 +413,8 @@ class InvestigateStep implements RunStep {
     return StepOutcome.succeeded(
       note:
           'dossier: ${dossier.files.length} file(s), ${dossier.facts.length} fact(s) ($measured measured), '
-          '${dossier.unmeasured.length} unmeasured; $calls call(s), stop: $stopReason${forced ? ' (forced final)' : ''}',
+          '${dossier.escalating.length} unmeasured, ${dossier.assumptions.length} assumption(s); '
+          '$calls call(s), stop: $stopReason${forced ? ' (forced final)' : ''}',
       artifacts: artifacts,
     );
   }
@@ -406,13 +434,14 @@ class InvestigateStep implements RunStep {
     return artifacts;
   }
 
-  Escalation _unmeasuredEscalation(Dossier d) {
-    final items = [for (final u in d.unmeasured) u.toLine()];
-    final behaviours = [for (final u in d.unmeasured) u.behaviour]..sort();
+  Escalation _unmeasuredEscalation(Dossier d, List<UnmeasuredBehaviour> open, String recommendation) {
+    final items = [for (final u in open) u.toLine()];
+    final behaviours = [for (final u in open) u.behaviour]..sort();
     return Escalation(
       escalationClass: EscalationClass.unmeasuredExternalBehaviour,
       question:
-          'The investigation relies on external behaviour that nothing in this run has measured:\n'
+          'The investigation relies on external behaviour that nothing in this run has measured and that the code '
+          'depends on:\n'
           '${items.join('\n')}\n'
           'Add or approve a capture, proceed with these as assumptions, or abort?',
       context: '${d.summary()}\n\nFull dossier: dossier.md in the run folder.',
@@ -425,11 +454,11 @@ class InvestigateStep implements RunStep {
         EscalationOption(
           id: 'proceed',
           label: 'Proceed',
-          consequence: 'the run continues; the behaviour is marked as assumed in the dossier and the report',
+          consequence: 'the run continues; the behaviour is recorded as an assumption in the dossier and the report',
         ),
         EscalationOption(id: 'abort', label: 'Abort', consequence: 'the run stops'),
       ],
-      recommendation: 'capture',
+      recommendation: recommendation,
       signature: 'unmeasured:${behaviours.join('|')}',
     );
   }

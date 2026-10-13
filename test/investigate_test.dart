@@ -50,6 +50,8 @@ steps:
 $extra  - report
 ''';
 
+const _captureStep = '  - capture:\n      command: ./tool/shot.sh\n';
+
 const Map<String, Object?> _emptyDossier = {
   'files': <Object?>[],
   'factsRelied': <Object?>[],
@@ -103,11 +105,58 @@ Map<String, Object?> _done({List<Map<String, Object?>> unmeasured = const []}) =
   },
 };
 
+/// A legacy item without classification fields (defaults: dependent, uncovered).
 const _unmeasured = [
   {
     'behaviour': 'the greeting API returns 429 when called twice a second',
     'system': 'greet.example.com',
     'suggestedCapture': 'curl twice and record the responses',
+  },
+];
+
+const _covered = [
+  {
+    'behaviour': 'the upstream sends email addresses in the payload',
+    'system': 'campus.example.com',
+    'suggestedCapture': 'record one response',
+    'dependsOnAnswer': false,
+    'coveredBy': 'design',
+    'reason': 'emails are redacted unconditionally',
+  },
+  {
+    'behaviour': 'the campus API paginates at 50 items',
+    'system': 'campus.example.com',
+    'suggestedCapture': 'curl page 2',
+    'dependsOnAnswer': true,
+    'coveredBy': 'decision',
+    'reason': 'decision d2 fixes the page size',
+  },
+  {
+    'behaviour': 'the production disk has free space',
+    'system': 'deploy server',
+    'suggestedCapture': 'df -h',
+    'dependsOnAnswer': 'false',
+    'coveredBy': 'none',
+    'reason': 'no code reads the disk',
+  },
+];
+
+const _mixed = [
+  {
+    'behaviour': 'the campus API returns rooms as a nested list',
+    'system': 'campus.example.com',
+    'suggestedCapture': 'record one rooms response',
+    'dependsOnAnswer': true,
+    'coveredBy': 'none',
+    'reason': 'the parser depends on the shape',
+  },
+  {
+    'behaviour': 'the upstream sends email addresses in the payload',
+    'system': 'campus.example.com',
+    'suggestedCapture': 'record one response',
+    'dependsOnAnswer': false,
+    'coveredBy': 'design',
+    'reason': 'emails are redacted unconditionally',
   },
 ];
 
@@ -357,7 +406,77 @@ void main() {
     expect(fx.dossierJson(ctx)['stopReason'], contains('maxRounds'));
   });
 
-  test('unmeasured external behaviour escalates; proceed marks it as assumed', () async {
+  test('unmeasured classification: legacy defaults, parsing and the recommendation rule', () async {
+    final legacy = UnmeasuredBehaviour.fromJson({'behaviour': 'x'});
+    expect(legacy.dependsOnAnswer, isTrue);
+    expect(legacy.coveredBy, 'none');
+    expect(legacy.escalates, isTrue);
+
+    final design = UnmeasuredBehaviour.fromJson({'behaviour': 'x', 'dependsOnAnswer': 'false', 'coveredBy': 'DESIGN'});
+    expect(design.dependsOnAnswer, isFalse);
+    expect(design.coveredBy, 'design');
+    expect(design.escalates, isFalse);
+    expect(UnmeasuredBehaviour.fromJson({'behaviour': 'x', 'dependsOnAnswer': 1, 'coveredBy': 'magic'}).coveredBy, 'none');
+    expect(UnmeasuredBehaviour.fromJson({'behaviour': 'x', 'coveredBy': 'decision'}).escalates, isFalse);
+    expect(UnmeasuredBehaviour.fromJson({'behaviour': 'x', 'dependsOnAnswer': false}).escalates, isFalse);
+
+    final plain = await fx.load();
+    final spec = plain.run.stepsOf<InvestigateSpec>().single;
+    expect(InvestigateStep.hasLaterCapture(plain.run, spec), isFalse);
+    expect(InvestigateStep.recommendationFor(plain.run, spec), 'proceed');
+    final d = Dossier.fromModel({'unmeasured': _mixed}, question: 'q');
+    expect(InvestigateStep.escalationItems(d, spec, plain.run).map((u) => u.behaviour), [
+      'the campus API returns rooms as a nested list',
+    ]);
+    expect(d.assumptions.single.coveredBy, 'design');
+
+    final withCapture = await fx.load(extra: _captureStep);
+    final spec2 = withCapture.run.stepsOf<InvestigateSpec>().single;
+    expect(InvestigateStep.recommendationFor(withCapture.run, spec2), 'capture');
+    expect(InvestigateStep.escalationItems(d, spec2, withCapture.run), isEmpty);
+  });
+
+  test('covered or independent unmeasured items do not escalate and are listed as assumptions', () async {
+    final bundle = await fx.load();
+    final provider = FakeProvider('claude', [_done(unmeasured: _covered)]);
+    final ctx = await fx.context(bundle, provider);
+    final outcome = await fx.step(bundle).run(ctx);
+
+    expect(outcome.status, StepStatus.succeeded, reason: outcome.note);
+    expect(ctx.escalations.list(), isEmpty);
+    final json = fx.dossierJson(ctx);
+    final assumptions = (json['assumptions'] as List).cast<Map>();
+    expect(assumptions, hasLength(3));
+    expect(assumptions.map((a) => a['coveredBy']), ['design', 'decision', 'none']);
+    expect(assumptions.first['reason'], 'emails are redacted unconditionally');
+    final md = File('${ctx.folder.path}/dossier.md').readAsStringSync();
+    expect(md, contains('## Assumptions (not escalated)'));
+    expect(md, contains('covered by design'));
+    expect(((outcome.artifacts['dossier'] as Map)['assumptions'] as List), hasLength(3));
+    expect(WpExecutor.dossierSummary(ctx.blackboard), contains('Assumptions (not escalated)'));
+    expect(ctx.blackboard['findings'], isNull);
+  });
+
+  test('a dependent uncovered item escalates alone, recommending proceed without a capture step', () async {
+    final bundle = await fx.load();
+    final provider = FakeProvider('claude', [_done(unmeasured: _mixed)]);
+    final ctx = await fx.context(bundle, provider);
+    EscalationStore(ctx.folder).writeAnswer(
+      EscalationAnswer(escalationId: '${ctx.folder.runId}.e1', optionId: 'abort', at: DateTime.now()),
+    );
+    final outcome = await fx.step(bundle).run(ctx);
+
+    expect(outcome.status, StepStatus.failed);
+    final escalation = ctx.escalations.list().single;
+    expect(escalation.escalationClass, EscalationClass.unmeasuredExternalBehaviour);
+    expect(escalation.recommendation, 'proceed');
+    expect(escalation.question, contains('nested list'));
+    expect(escalation.question, isNot(contains('email addresses')));
+    final assumptions = (fx.dossierJson(ctx)['assumptions'] as List).cast<Map>();
+    expect(assumptions.single['coveredBy'], 'design');
+  });
+
+  test('a legacy unmeasured item escalates; proceed records it as an assumption, not a finding', () async {
     final bundle = await fx.load();
     final provider = FakeProvider('claude', [_done(unmeasured: _unmeasured)]);
     final ctx = await fx.context(bundle, provider);
@@ -371,13 +490,16 @@ void main() {
     expect(escalation.escalationClass, EscalationClass.unmeasuredExternalBehaviour);
     expect(escalation.question, contains('curl twice and record the responses'));
     expect(escalation.options.map((o) => o.id), ['capture', 'proceed', 'abort']);
-    expect(escalation.recommendation, 'capture');
+    expect(escalation.recommendation, 'proceed');
 
     final json = fx.dossierJson(ctx);
     expect(json['proceededAsAssumed'], isTrue);
     final facts = (json['facts'] as List).cast<Map>();
     expect(facts.any((f) => f['grade'] == 'assumed' && '${f['text']}'.contains('429')), isTrue);
-    expect((ctx.blackboard['findings'] as List), hasLength(1));
+    final assumptions = (json['assumptions'] as List).cast<Map>();
+    expect(assumptions.single['proceeded'], isTrue);
+    expect('${assumptions.single['behaviour']}', contains('429'));
+    expect(ctx.blackboard['findings'], isNull);
   });
 
   test('unmeasured behaviour answered with capture stops the run', () async {
@@ -396,7 +518,7 @@ void main() {
   });
 
   test('a later capture step means note only, no escalation', () async {
-    final bundle = await fx.load(extra: '  - capture:\n      command: ./tool/shot.sh\n');
+    final bundle = await fx.load(extra: _captureStep);
     final provider = FakeProvider('claude', [_done(unmeasured: _unmeasured)]);
     final ctx = await fx.context(bundle, provider);
     final outcome = await fx.step(bundle).run(ctx);
