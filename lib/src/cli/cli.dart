@@ -350,7 +350,13 @@ class DoctorCommand extends GantryCommand {
   DoctorCommand(super.cli) {
     argParser
       ..addOption('workspace', help: 'Only check this workspace.')
-      ..addFlag('gates', negatable: false, help: 'Also run the static gate in a throwaway worktree.');
+      ..addFlag(
+        'gates',
+        negatable: false,
+        help:
+            'Also run every gate level of each stack except integration (static, unit, build) in a throwaway '
+            'worktree; a red unit gate is a WARN listing the failing tests, an environment failure is a FAIL.',
+      );
   }
 
   @override

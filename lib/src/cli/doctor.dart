@@ -9,6 +9,8 @@ import '../config/stack_profile.dart';
 import '../config/validation.dart';
 import '../config/workspace_config.dart';
 import '../config/yaml_loader.dart';
+import '../gates/diagnostics.dart';
+import '../runners/runner.dart' show RunnerStatus;
 import '../sandbox/git_client.dart';
 import '../sandbox/repo_cache.dart';
 import '../sandbox/toolchain_resolver.dart';
@@ -98,6 +100,18 @@ class ManifestProblem {
 
 const List<String> _pubspecDepKeys = ['dependencies', 'dev_dependencies', 'dependency_overrides'];
 const List<String> _packageJsonDepKeys = ['dependencies', 'devDependencies', 'peerDependencies'];
+
+/// Gate levels doctor --gates reports as INFO when a stack lacks them.
+const List<String> kDoctorExpectedGateLevels = ['static', 'unit'];
+
+/// Order in which doctor --gates runs the known gate levels (others follow sorted).
+const List<String> kDoctorGateOrder = ['static', 'unit', 'build'];
+
+/// Gate levels doctor --gates never runs (slow, need devices).
+const Set<String> kDoctorSkippedGateLevels = {'integration'};
+
+/// Max failing test names listed in one doctor row.
+const int kDoctorMaxListedFailures = 20;
 
 /// Structural checks of a pubspec.yaml (YAML syntax errors with line info).
 List<ManifestProblem> checkPubspec(String content) {
@@ -196,6 +210,16 @@ Map<String, StackProfile> loadStackProfiles(String configRoot, List<ValidationIs
   return stacks;
 }
 
+/// The gate levels doctor --gates runs for [stack]: every defined level
+/// except integration, known levels first (static, unit, build), then the
+/// rest sorted.
+List<String> doctorGateLevels(StackProfile stack) {
+  final defined = stack.gates.keys.where((l) => !kDoctorSkippedGateLevels.contains(l)).toSet();
+  final known = [for (final l in kDoctorGateOrder) if (defined.contains(l)) l];
+  final rest = defined.where((l) => !kDoctorGateOrder.contains(l)).toList()..sort();
+  return [...known, ...rest];
+}
+
 /// A project whose manifest is valid and whose throwaway worktree exists.
 class _PreparedProject {
   const _PreparedProject({
@@ -292,7 +316,8 @@ class Doctor {
   final List<ValidationIssue> stackIssues;
 
   /// Runs all checks; [workspace] limits to one workspace, [gates] also
-  /// runs the static gate in a throwaway worktree.
+  /// runs every gate level except integration in a throwaway worktree
+  /// (red unit gates are WARN with the failing test names, env is FAIL).
   Future<DoctorReport> run({String? workspace, bool gates = false}) async {
     final rows = <DoctorRow>[];
     void add(DoctorLevel level, String check, String detail) => rows.add(DoctorRow(level, check, detail));
@@ -522,7 +547,7 @@ class Doctor {
     );
   }
 
-  /// Toolchain version vs. manifest SDK, plus the optional static gate; runs
+  /// Toolchain version vs. manifest SDK, plus the optional gates; runs
   /// after ALL sibling worktrees of the workspace exist.
   Future<void> _checkToolchainAndGate(_PreparedProject r, bool gates, _Add add) async {
     final check = r.check;
@@ -560,23 +585,47 @@ class Doctor {
           add(DoctorLevel.ok, check, 'toolchain ${stack.toolchain}: ${version.version ?? 'version unknown'}');
         }
       }
-      if (gates) await _runStaticGate(check, stack, r.worktree, add);
+      if (gates) await _runGates(check, r.project.name, stack, r.worktree, add);
     } catch (error) {
       add(DoctorLevel.fail, check, 'toolchain/gate check failed: $error');
     }
   }
 
-  Future<void> _runStaticGate(String check, StackProfile stack, String wt, _Add add) async {
-    final template = stack.gates['static'];
-    if (template == null) {
-      add(DoctorLevel.info, check, 'stack ${stack.stack} has no static gate');
-      return;
+  /// INFO rows for missing expected levels, then every defined level
+  /// except integration in the throwaway worktree.
+  Future<void> _runGates(String check, String project, StackProfile stack, String wt, _Add add) async {
+    for (final level in kDoctorExpectedGateLevels) {
+      if (!stack.hasGate(level)) add(DoctorLevel.info, check, 'stack ${stack.stack} has no $level gate');
     }
+    for (final level in doctorGateLevels(stack)) {
+      await _runGate(check, project, stack, level, wt, add);
+    }
+  }
+
+  static String _signatureLine(Signature s) {
+    if (s.tool == 'test' && s.code == 'test_failure') return '${s.file}: ${s.message}';
+    if (s.tool == 'test' && s.code == 'load_error') return '${s.file}: ${s.message}';
+    final file = s.file.isEmpty ? '' : '${s.file} ';
+    return '$file[${s.code}] ${s.message}';
+  }
+
+  /// Runs one gate level and judges it with GateOutputParser + envReasonOf:
+  /// env is FAIL, a red unit gate is WARN with the failing tests, other red
+  /// levels are FAIL, a pass is OK.
+  Future<void> _runGate(
+    String check,
+    String project,
+    StackProfile stack,
+    String level,
+    String wt,
+    _Add add,
+  ) async {
+    final template = stack.gates[level]!;
     final String command;
     try {
       command = toolchains.resolveCommand(template, projectRoot: wt).command;
     } on UnknownToolchainException catch (error) {
-      add(DoctorLevel.fail, check, 'static gate: ${error.message}');
+      add(DoctorLevel.fail, check, '$level gate: ${error.message}');
       return;
     }
     final r = await shell.run(
@@ -585,12 +634,62 @@ class Doctor {
       environment: toolchains.buildEnvironment(),
       timeout: machine.limits.commandTimeout,
     );
+    final roots = <String>{wt};
+    try {
+      if (Directory(wt).existsSync()) roots.add(Directory(wt).resolveSymbolicLinksSync());
+    } catch (_) {
+      // Unresolvable roots are only a normalization aid.
+    }
+    final parsed = GateOutputParser.parse(r.output, exitCode: r.exitCode, project: project, roots: roots);
+    final status = r.timedOut
+        ? RunnerStatus.timeout
+        : r.cancelled
+        ? RunnerStatus.envFailure
+        : r.isSuccess
+        ? RunnerStatus.passed
+        : RunnerStatus.failed;
+    final envReason = envReasonOf(
+      status: status,
+      exitCode: r.exitCode,
+      output: r.output,
+      unparsed: parsed.unparsed,
+      envPatterns: stack.envPatterns,
+    );
+    if (envReason != null) {
+      add(
+        DoctorLevel.fail,
+        check,
+        '$level gate environment failure ($envReason, exit ${r.exitCode}): $command\n'
+        '${r.tail(lines: 15, chars: 2000)}',
+      );
+      return;
+    }
+    if (r.isSuccess) {
+      add(DoctorLevel.ok, check, '$level gate passed: $command');
+      return;
+    }
+    final sigs = parsed.signatures;
+    if (level == 'unit') {
+      final tests = sigs.where((s) => s.tool == 'test').toList();
+      final listed = tests.isEmpty ? sigs : tests;
+      final failing = tests.where((s) => s.code == 'test_failure' || s.code == 'load_error').length;
+      final sb = StringBuffer(
+        'unit gate red on the base commit (exit ${r.exitCode}, $failing failing test(s), not blocking): $command',
+      );
+      for (final s in listed.take(kDoctorMaxListedFailures)) {
+        sb.write('\n- ${_signatureLine(s)}');
+      }
+      if (listed.length > kDoctorMaxListedFailures) {
+        sb.write('\n- ... ${listed.length - kDoctorMaxListedFailures} more');
+      }
+      add(DoctorLevel.warn, check, sb.toString());
+      return;
+    }
     add(
-      r.isSuccess ? DoctorLevel.ok : DoctorLevel.fail,
+      DoctorLevel.fail,
       check,
-      r.isSuccess
-          ? 'static gate passed: $command'
-          : 'static gate failed (exit ${r.exitCode}): $command\n${r.tail(lines: 15, chars: 2000)}',
+      '$level gate failed (exit ${r.exitCode}, ${sigs.length} signature(s)): $command\n'
+      '${r.tail(lines: 15, chars: 2000)}',
     );
   }
 }

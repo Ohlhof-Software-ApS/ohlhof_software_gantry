@@ -66,6 +66,16 @@ Future<(String, String)> _remote(
 
 const _pubspec = 'name: pkg\nenvironment:\n  sdk: ^3.0.0\n';
 
+/// A fake unit gate: plain dart-test-shaped output with two failing tests.
+const _unitScript = '''
+echo "00:01 +3 -1: test/a_test.dart: greets 2 people [E]"
+echo "  Expected: 2"
+echo "00:01 +3 -2: test/a_test.dart: greets 3 people [E]"
+echo "  Expected: 3"
+echo "00:02 +3 -2: Some tests failed."
+exit 1
+''';
+
 void main() {
   late Directory tmp;
   late String root;
@@ -430,6 +440,107 @@ projects:
       );
       expect(report.rows.where((r) => r.check == 'w/bad' && r.detail.contains('toolchain')), isEmpty);
       expect(report.hasFail, isTrue);
+    });
+
+    test('--gates runs every level except integration: red unit is WARN with test names, missing unit is INFO',
+        () async {
+      final (redRepo, _) = await _remote(
+        root,
+        'redunit',
+        'main',
+        files: {'pubspec.yaml': _pubspec, 'lib/a.dart': '// a\n', 'tool/unit.sh': _unitScript},
+      );
+      final (plainRepo, _) = await _remote(
+        root,
+        'plain',
+        'main',
+        files: {'pubspec.yaml': _pubspec, 'lib/b.dart': '// b\n'},
+      );
+      final cfg = '$root/config';
+      _writeFiles(cfg, {
+        'workspaces/w/workspace.yaml':
+            '''
+gantry: 0
+workspace: w
+projects:
+  - name: redunit
+    repo: "$redRepo"
+    stack: fake
+    scopes:
+      write: [lib]
+  - name: plain
+    repo: "$plainRepo"
+    stack: nounit
+    scopes:
+      write: [lib]
+''',
+      });
+      const fake = StackProfile(
+        stack: 'fake',
+        toolchain: 'sh',
+        manifest: 'pubspec.yaml',
+        gates: {'static': 'true', 'unit': 'sh tool/unit.sh', 'integration': 'echo integration-ran; exit 1'},
+        sourceFile: 'test:fake',
+      );
+      const nounit = StackProfile(
+        stack: 'nounit',
+        toolchain: 'sh',
+        manifest: 'pubspec.yaml',
+        gates: {'static': 'true'},
+        sourceFile: 'test:nounit',
+      );
+      final machine = MachineConfig(
+        file: 'machine.yaml',
+        name: 't',
+        home: '$root/home',
+        pathDirs: const ['/opt/homebrew/bin'],
+        toolchains: const {'sh': ToolchainSpec(name: 'sh', cmd: 'sh')},
+      );
+      final doctor = Doctor(
+        configRoot: cfg,
+        machine: machine,
+        home: '$root/home',
+        environment: _homeEnv(root),
+        stacks: const {'fake': fake, 'nounit': nounit},
+      );
+      final report = await doctor.run(gates: true);
+      final reason = report.format();
+
+      expect(
+        report.rows.any(
+          (r) => r.check == 'w/redunit' && r.level == DoctorLevel.ok && r.detail.startsWith('static gate passed'),
+        ),
+        isTrue,
+        reason: reason,
+      );
+      final unit = report.rows.where((r) => r.check == 'w/redunit' && r.detail.contains('unit gate')).toList();
+      expect(unit, hasLength(1), reason: reason);
+      expect(unit.single.level, DoctorLevel.warn, reason: reason);
+      expect(unit.single.detail, contains('2 failing test(s)'));
+      expect(unit.single.detail, contains('redunit/test/a_test.dart: greets 2 people'));
+      expect(unit.single.detail, contains('redunit/test/a_test.dart: greets 3 people'));
+
+      expect(report.rows.where((r) => r.detail.contains('integration')), isEmpty, reason: reason);
+
+      expect(
+        report.rows.any(
+          (r) => r.check == 'w/plain' && r.level == DoctorLevel.info && r.detail == 'stack nounit has no unit gate',
+        ),
+        isTrue,
+        reason: reason,
+      );
+      expect(
+        report.rows.any(
+          (r) => r.check == 'w/plain' && r.level == DoctorLevel.ok && r.detail.startsWith('static gate passed'),
+        ),
+        isTrue,
+        reason: reason,
+      );
+      expect(
+        report.rows.where((r) => (r.check == 'w/redunit' || r.check == 'w/plain') && r.level == DoctorLevel.fail),
+        isEmpty,
+        reason: reason,
+      );
     });
   });
 }
