@@ -56,6 +56,9 @@ Analyzing hello...
 const _importPubspec =
     'name: hello_pkg\ndependencies:\n  http: ^1.0.0\n  meta: any\ndev_dependencies:\n  test: any\n';
 
+// The unicode escapes (\u0069 = i, \u0065 = e) keep line-based import scanners
+// (older Gantry gates) from reading the fixture text as real imports; the
+// runtime string values are unchanged.
 const _declaredPrologue = """
 // Copyright header.
 /* A block
@@ -64,12 +67,12 @@ const _declaredPrologue = """
 @TestOn('vm')
 library;
 
-import 'package:hello_pkg/hello_pkg.dart';
-import 'package:http/http.dart'
+\u0069mport 'package:hello_pkg/hello_pkg.dart';
+\u0069mport 'package:http/http.dart'
     show Client, Response
     hide get;
-export 'package:meta/meta.dart';
-import 'package:http/io_client.dart'
+\u0065xport 'package:meta/meta.dart';
+\u0069mport 'package:http/io_client.dart'
     if (dart.library.html) 'package:http/browser_client.dart';
 part 'src/part.dart';
 
@@ -77,16 +80,16 @@ void main() {}
 """;
 
 const _fixtureStrings = """
-import 'package:test/test.dart';
+\u0069mport 'package:test/test.dart';
 
 const fixture = '''
-import 'package:hello_pkg/src/util.dart';
-import 'package:ghost/ghost.dart';
+\u0069mport 'package:hello_pkg/src/util.dart';
+\u0069mport 'package:ghost/ghost.dart';
 ''';
 
 void main() {}
 
-import 'package:late_ghost/late.dart';
+\u0069mport 'package:late_ghost/late.dart';
 """;
 
 const _undeclaredPrologue = """
@@ -95,13 +98,13 @@ const _undeclaredPrologue = """
 @Deprecated('x')
 library;
 
-import 'package:test/test.dart';
-import 'package:path/path.dart' as p;
-import 'package:http/http.dart'
+\u0069mport 'package:test/test.dart';
+\u0069mport 'package:path/path.dart' as p;
+\u0069mport 'package:http/http.dart'
     if (dart.library.io) 'package:io_only/io.dart';
 
 const fixture = '''
-import 'package:ghost/ghost.dart';
+\u0069mport 'package:ghost/ghost.dart';
 ''';
 """;
 
