@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:ohlhof_software_gantry/gantry.dart';
@@ -48,7 +49,12 @@ steps:
   - report
 ''';
 
-String _run({String steps = _defaultSteps, bool withGantry = true, String route = 'claude:claude-opus-5-5'}) => '''
+String _run({
+  String steps = _defaultSteps,
+  bool withGantry = true,
+  String route = 'claude:claude-opus-5-5',
+  String extra = '',
+}) => '''
 ${withGantry ? 'gantry: 0' : ''}
 run: hello
 intent: Add a greet function.
@@ -56,7 +62,7 @@ workspace: hello
 plan: ../plans/hello.plan.json
 routing:
   default: "$route"
-$steps''';
+$extra$steps''';
 
 String _plan({String files = '"hello_pkg/lib/greet.dart", "hello_pkg/test/greet_test.dart"', bool withGantry = true}) => '''
 {
@@ -72,6 +78,12 @@ String _plan({String files = '"hello_pkg/lib/greet.dart", "hello_pkg/test/greet_
     }
   ]
 }
+''';
+
+const _decisionsYaml = '''
+decisions:
+  - {id: d1, text: Keep the API stable.}
+  - {id: d2, text: Tokens only.}
 ''';
 
 class _Fixture {
@@ -135,6 +147,7 @@ void main() {
   test('a valid bundle loads', () async {
     final result = await fx.validate();
     expect(result.hasErrors, isFalse, reason: result.format());
+    expect(result.issues.where((i) => i.message.contains('decision')), isEmpty, reason: result.format());
 
     final bundle = await fx.load();
     expect(bundle.workspace.projects.single.name, 'hello_pkg');
@@ -146,8 +159,12 @@ void main() {
     expect(bundle.run.routeFor('implement')!.providerId, 'claude');
     expect(bundle.run.routeFor('implement')!.model, 'claude-opus-5-5');
     expect(bundle.run.merge, 'manual');
-    expect(bundle.run.stopRules.costFuseMultiple, 3);
+    expect(bundle.run.stopRules.costFuseMultiple, 10);
+    expect(bundle.run.stopRules.costFuse, kDefaultCostFuse);
+    expect(bundle.run.decisions, isEmpty);
     expect(bundle.plan!.workPackages.single.title, 'Greet');
+    expect(bundle.plan!.workPackages.single.covers, isEmpty);
+    expect(bundle.plan!.decisions, isEmpty);
     expect(bundle.machine.limits.maxRunWallTime, const Duration(hours: 4));
     expect(bundle.machine.limits.commandTimeout, const Duration(minutes: 20));
     expect(bundle.machine.runners.keys, contains('local'));
@@ -321,5 +338,255 @@ gates:
     expect(parseDuration('abc'), isNull);
     expect(parseDuration('6 hours'), isNull);
     expect(formatDuration(const Duration(hours: 6)), '6h');
+  });
+
+  group('decisions', () {
+    test('run decisions parse', () async {
+      fx.writeRun(_run(extra: _decisionsYaml));
+      final result = await fx.validate();
+      expect(result.hasErrors, isFalse, reason: result.format());
+      final bundle = await fx.load();
+      expect(bundle.run.decisions.map((d) => d.id), ['d1', 'd2']);
+      expect(bundle.run.decisions.first.text, 'Keep the API stable.');
+      expect(bundle.run.decisionIds, {'d1', 'd2'});
+    });
+
+    test('duplicate and invalid run decision ids are errors', () async {
+      fx.writeRun(_run(extra: '''
+decisions:
+  - {id: d1, text: First.}
+  - {id: d1, text: Again.}
+  - {id: D3, text: Upper case.}
+'''));
+      final result = await fx.validate();
+      expect(
+        _find(result, fileSuffix: 'hello.run.yaml', keyPath: 'decisions[1].id', contains: 'duplicate'),
+        isNotNull,
+        reason: result.format(),
+      );
+      expect(_find(result, fileSuffix: 'hello.run.yaml', keyPath: 'decisions[2].id'), isNotNull, reason: result.format());
+    });
+
+    test('plan decisions and covers parse; duplicate plan ids are errors', () async {
+      fx.writeRun(_run(extra: _decisionsYaml));
+      fx.writePlan('''
+{
+  "gantry": 0,
+  "name": "Hello greet",
+  "decisions": [{"id": "p1", "text": "Plain functions."}],
+  "workPackages": [
+    {"index": 1, "title": "Greet", "files": ["hello_pkg/lib/greet.dart"], "covers": ["p1", "d1", "ghost"]}
+  ]
+}
+''');
+      final bundle = await fx.load();
+      final plan = bundle.plan!;
+      expect(plan.decisions.single.id, 'p1');
+      expect(plan.decisions.single.source, 'plan');
+      expect(plan.workPackages.single.covers, ['p1', 'd1', 'ghost']);
+      expect(plan.workPackages.single.withIndex(4).covers, ['p1', 'd1', 'ghost']);
+
+      final issues = <ValidationIssue>[];
+      PlanConfig.validateDecisionCoverage(plan, bundle.run.decisions, issues);
+      final coverage = ValidationResult(issues);
+      expect(
+        _find(coverage, fileSuffix: 'hello.plan.json', keyPath: 'workPackages[0].covers[2]', contains: 'ghost'),
+        isNotNull,
+        reason: coverage.format(),
+      );
+      expect(
+        _find(
+          coverage,
+          severity: IssueSeverity.warning,
+          fileSuffix: 'hello.plan.json',
+          keyPath: 'decisions',
+          contains: '"d2"',
+        ),
+        isNotNull,
+        reason: coverage.format(),
+      );
+      expect(coverage.errors, hasLength(1));
+      expect(coverage.warnings, hasLength(1));
+
+      fx.writePlan('''
+{
+  "gantry": 0,
+  "name": "Hello greet",
+  "decisions": [{"id": "p1", "text": "A."}, {"id": "p1", "text": "B."}],
+  "workPackages": [{"index": 1, "title": "Greet", "files": ["hello_pkg/lib/greet.dart"]}]
+}
+''');
+      final result = await fx.validate();
+      expect(_find(result, fileSuffix: 'hello.plan.json', keyPath: 'decisions[1].id'), isNotNull, reason: result.format());
+    });
+
+    test('full coverage produces no issue', () {
+      const plan = PlanConfig(
+        file: 'x.plan.json',
+        name: 'x',
+        workPackages: [PlanWorkPackage(index: 1, title: 'a', covers: ['d1'])],
+      );
+      final issues = <ValidationIssue>[];
+      PlanConfig.validateDecisionCoverage(plan, const [RunDecision(id: 'd1', text: 'x')], issues);
+      expect(issues, isEmpty);
+    });
+  });
+
+  group('review options', () {
+    test('failOn and fixRounds defaults and explicit values', () async {
+      fx.writeRun(_run(steps: '''
+steps:
+  - implement: {}
+  - review: {}
+  - review:
+      failOn: [blocker]
+      fixRounds: 0
+  - report
+'''));
+      final result = await fx.validate();
+      expect(result.hasErrors, isFalse, reason: result.format());
+      final bundle = await fx.load();
+      final reviews = bundle.run.stepsOf<ReviewSpec>().toList();
+      expect(reviews.first.failOn, ['blocker', 'major']);
+      expect(reviews.first.fixRounds, 1);
+      expect(reviews.first.failsOn('major'), isTrue);
+      expect(reviews.first.failsOn('minor'), isFalse);
+      expect(reviews.last.failOn, ['blocker']);
+      expect(reviews.last.fixRounds, 0);
+      expect(const ReviewSpec(0).failOn, kDefaultReviewFailOn);
+    });
+
+    test('unknown failOn severity and negative fixRounds are errors', () async {
+      fx.writeRun(_run(steps: '''
+steps:
+  - implement: {}
+  - review:
+      failOn: [nit]
+      fixRounds: -1
+  - report
+'''));
+      final result = await fx.validate();
+      expect(_find(result, fileSuffix: 'hello.run.yaml', keyPath: 'steps[1].review.failOn[0]'), isNotNull, reason: result.format());
+      expect(_find(result, fileSuffix: 'hello.run.yaml', keyPath: 'steps[1].review.fixRounds'), isNotNull, reason: result.format());
+    });
+  });
+
+  group('cost fuse', () {
+    test('10x_estimate is the default, 150usd an absolute cap', () async {
+      fx.writeRun(_run(extra: 'stopRules: {costFuse: 150usd}\n'));
+      final bundle = await fx.load();
+      final fuse = bundle.run.stopRules.costFuse;
+      expect(fuse.isUsd, isTrue);
+      expect(fuse.value, 150);
+      expect(fuse.label, '150usd');
+      expect(fuse.limitUsd(1), 150);
+      expect(bundle.run.stopRules.costFuseMultiple, kDefaultCostFuseMultiple);
+
+      fx.writeRun(_run(extra: 'stopRules: {costFuse: 3x_estimate}\n'));
+      final three = await fx.load();
+      expect(three.run.stopRules.costFuse, const CostFuse.multiple(3));
+      expect(three.run.stopRules.costFuseMultiple, 3);
+    });
+
+    test('parse forms and an invalid value', () async {
+      expect(CostFuse.tryParse('10x_estimate'), kDefaultCostFuse);
+      expect(CostFuse.tryParse('2.5x'), const CostFuse.multiple(2.5));
+      expect(CostFuse.tryParse(4), const CostFuse.multiple(4));
+      expect(CostFuse.tryParse('12.5USD'), const CostFuse.usd(12.5));
+      expect(CostFuse.tryParse('0usd'), isNull);
+      expect(CostFuse.tryParse('0.5x'), isNull);
+      expect(CostFuse.tryParse('lots'), isNull);
+      expect(kDefaultCostFuse.label, '10x_estimate');
+
+      fx.writeRun(_run(extra: 'stopRules: {costFuse: lots}\n'));
+      final result = await fx.validate();
+      expect(_find(result, fileSuffix: 'hello.run.yaml', keyPath: 'stopRules.costFuse'), isNotNull, reason: result.format());
+    });
+  });
+
+  group('run state', () {
+    test('answer decisions are appended, persisted and restored on resume', () {
+      final state = RunState.fresh(runId: 'r1', decisions: const [RunDecision(id: 'd1', text: 'Keep it.')]);
+      final question = 'Q' * 200;
+      final first = state.recordAnswerDecision(
+        escalationClass: EscalationClass.reviewRed,
+        escalationId: 'r1.e1',
+        question: question,
+        optionId: 'accept',
+        text: 'fine as is',
+      );
+      expect(first!.id, 'a1');
+      expect(first.text, 'review_red: ${'Q' * 160} -> accept: fine as is');
+      expect(first.source, 'r1.e1');
+      expect(
+        state.recordAnswerDecision(
+          escalationClass: EscalationClass.reviewRed,
+          escalationId: 'r1.e1',
+          question: question,
+          optionId: 'accept',
+          text: 'fine as is',
+        ),
+        same(first),
+      );
+      expect(
+        state.recordAnswerDecision(
+          escalationClass: EscalationClass.costFuse,
+          escalationId: 'r1.e2',
+          question: 'q',
+          optionId: 'continue',
+          text: '  ',
+        ),
+        isNull,
+      );
+      expect(state.decisions, hasLength(2));
+
+      final restored = RunState.fromJson(
+        Map<String, dynamic>.from(jsonDecode(jsonEncode(state.toJson())) as Map),
+      );
+      expect(restored.decisions.map((d) => d.id), ['d1', 'a1']);
+      expect(restored.decisions.last.source, 'r1.e1');
+      expect(restored.decisions.last.text, first.text);
+
+      final second = restored.recordAnswerDecision(
+        escalationClass: EscalationClass.callFailure,
+        escalationId: 'r1.e3',
+        question: 'The call failed.',
+        optionId: 'reroute',
+        text: 'claude:claude-opus-5-5',
+      );
+      expect(second!.id, 'a2');
+      expect(
+        restored.mergedDecisions(const [RunDecision(id: 'd1', text: 'Keep it.'), RunDecision(id: 'd2', text: 'New.')]).map(
+          (d) => d.id,
+        ),
+        ['d1', 'd2', 'a1', 'a2'],
+      );
+
+      final seeded = RunState.fresh(runId: 'r2');
+      seeded.recordAnswerDecision(
+        escalationClass: EscalationClass.other,
+        escalationId: 'r2.e1',
+        question: 'q',
+        text: 'free',
+      );
+      seeded.seedDecisions(const [RunDecision(id: 'd1', text: 'x')]);
+      expect(seeded.decisions.map((d) => d.id), ['d1', 'a1']);
+      expect(seeded.decisions.last.text, 'other: q -> (free text): free');
+    });
+
+    test('needs_changes is a terminal status with serialization', () {
+      expect(RunStatus.needsChanges.jsonName, 'needs_changes');
+      expect(RunStatus.fromJson('needs_changes'), RunStatus.needsChanges);
+      expect(RunStatus.needsChanges.isTerminal, isTrue);
+      expect(RunStatus.fromJson('bogus'), RunStatus.interrupted);
+      final state = RunState.fresh(runId: 'r3')..status = RunStatus.needsChanges;
+      expect(RunState.fromJson(state.toJson()).status, RunStatus.needsChanges);
+    });
+  });
+
+  test('call_failure and review_red escalation classes exist with their options', () {
+    expect(kEscalationClasses, containsAll(['call_failure', 'review_red', 'cost_fuse', 'other']));
+    expect(kCallFailureOptions.map((o) => o.id), ['retry', 'reroute', 'abort']);
+    expect(kReviewRedOptions.map((o) => o.id), ['fix', 'accept', 'stop']);
   });
 }

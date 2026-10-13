@@ -36,6 +36,12 @@ abstract final class EscalationClass {
   /// An all-or-nothing merge hit a conflict.
   static const String mergeConflict = 'merge_conflict';
 
+  /// An AI call failed for good (retry, reroute or abort).
+  static const String callFailure = 'call_failure';
+
+  /// A review left open findings it fails on (fix, accept or stop).
+  static const String reviewRed = 'review_red';
+
   /// Anything else.
   static const String other = 'other';
 }
@@ -52,6 +58,8 @@ const List<String> kEscalationClasses = [
   EscalationClass.captureApproval,
   EscalationClass.costFuse,
   EscalationClass.mergeConflict,
+  EscalationClass.callFailure,
+  EscalationClass.reviewRed,
   EscalationClass.other,
 ];
 
@@ -80,6 +88,32 @@ class EscalationOption {
   Map<String, Object?> toJson() => {'id': id, 'label': label, 'consequence': consequence};
 }
 
+/// The options of a call_failure escalation; reroute expects the new route as `--text 'providerId:model'`.
+const List<EscalationOption> kCallFailureOptions = [
+  EscalationOption(id: 'retry', label: 'Retry', consequence: 'the same call runs again on the same route'),
+  EscalationOption(
+    id: 'reroute',
+    label: 'Reroute',
+    consequence: "the call runs again on the route given with --text 'providerId:model'",
+  ),
+  EscalationOption(
+    id: 'abort',
+    label: 'Abort',
+    consequence: 'the step fails; remaining steps are skipped (a report step still runs)',
+  ),
+];
+
+/// The options of a review_red escalation.
+const List<EscalationOption> kReviewRedOptions = [
+  EscalationOption(id: 'fix', label: 'Fix', consequence: 'the follow-up work packages run, then the review runs again'),
+  EscalationOption(
+    id: 'accept',
+    label: 'Accept',
+    consequence: 'the findings stay open by choice; the run ends needs_changes',
+  ),
+  EscalationOption(id: 'stop', label: 'Stop', consequence: 'the review stays red and the run fails'),
+];
+
 /// A decision handed to a human.
 class Escalation {
   /// Creates an escalation; an empty [id] is assigned by the store.
@@ -95,7 +129,7 @@ class Escalation {
     this.createdAt,
   });
 
-  /// `<runId>.e<n>`.
+  /// `runId.eN`.
   final String id;
 
   /// One of [kEscalationClasses].
@@ -240,7 +274,7 @@ class EscalationAnswer {
 }
 
 /// Escalations and answers of one run folder. Answers arrive as files
-/// (`answers/<id>.json`), so any process can answer; there are no timeout
+/// (`answers/ID.json`), so any process can answer; there are no timeout
 /// auto-decisions.
 class EscalationStore {
   /// Creates a store for [folder].
@@ -315,7 +349,7 @@ class EscalationStore {
     return raw is Map ? Escalation.fromJson(Map<String, dynamic>.from(raw)) : null;
   }
 
-  /// Writes `answers/<id>.json`.
+  /// Writes `answers/ID.json`.
   void writeAnswer(EscalationAnswer answer) => folder.writeJson('answers/${answer.escalationId}.json', answer.toJson());
 
   /// The answer to [escalationId], or null.

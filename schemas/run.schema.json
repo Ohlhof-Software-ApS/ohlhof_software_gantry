@@ -2,12 +2,12 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/Ohlhof-Software-ApS/ohlhof_software_gantry/schemas/run.schema.json",
   "title": "Gantry run file (*.run.yaml)",
-  "description": "The human-authored contract of one run: intent, routing, the fixed step vocabulary, stop rules. Mirrors RunConfig.fromMap.",
+  "description": "The human-authored contract of one run: intent, routing, the fixed step vocabulary, stop rules, binding decisions. Mirrors RunConfig.fromMap.",
   "type": "object",
   "required": ["gantry", "run", "intent", "workspace", "routing", "steps"],
   "additionalProperties": false,
   "properties": {
-    "gantry": {"const": 0},
+    "gantry": {"const": 0, "description": "Format version; every Gantry config file declares gantry: 0."},
     "run": {"type": "string", "minLength": 1},
     "intent": {"type": "string", "minLength": 1},
     "workspace": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$"},
@@ -42,17 +42,32 @@
         "sameErrorTwice": {"enum": ["stop", "escalate"]},
         "envFailure": {"enum": ["escalate_once", "stop"]},
         "costFuse": {
+          "description": "A multiple of the estimate (10x_estimate, default) or an absolute USD cap (150usd).",
           "oneOf": [
             {"type": "number", "minimum": 1},
-            {"type": "string", "pattern": "^\\d+(\\.\\d+)?\\s*x(_estimate)?$"}
+            {"type": "string", "pattern": "^\\d+(\\.\\d+)?\\s*(x(_estimate)?|usd)$"}
           ]
         }
       }
     },
     "steps": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/step"}},
-    "commands": {"type": "array", "items": {"type": "string"}, "description": "Extra commands; need --accept-commands."}
+    "commands": {"type": "array", "items": {"type": "string"}, "description": "Extra commands; need --accept-commands."},
+    "decisions": {
+      "type": "array",
+      "description": "Binding numbered decisions every later call must honour; ids unique.",
+      "items": {"$ref": "#/$defs/decision"}
+    }
   },
   "$defs": {
+    "decision": {
+      "type": "object",
+      "required": ["id", "text"],
+      "additionalProperties": false,
+      "properties": {
+        "id": {"type": "string", "pattern": "^[a-z][a-z0-9_-]{0,15}$"},
+        "text": {"type": "string", "minLength": 1}
+      }
+    },
     "stepName": {"enum": ["investigate", "capture", "implement", "gate", "triage", "review", "report"]},
     "step": {
       "oneOf": [
@@ -131,7 +146,17 @@
     "review": {
       "type": ["object", "null"],
       "additionalProperties": false,
-      "properties": {"mode": {"enum": ["map_reduce"]}, "autoFix": {"type": "boolean"}}
+      "properties": {
+        "mode": {"enum": ["map_reduce"]},
+        "autoFix": {"type": "boolean"},
+        "failOn": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {"enum": ["blocker", "major", "minor"]},
+          "description": "Severities whose open findings make the review red (default [blocker, major])."
+        },
+        "fixRounds": {"type": "integer", "minimum": 0, "description": "Fix rounds a red review may offer (default 1, 0 disables the fix option)."}
+      }
     },
     "report": {"type": ["object", "null"], "additionalProperties": false, "properties": {}}
   }

@@ -53,6 +53,8 @@ steps:
   - report
 ''';
 
+const _runFuse3x = '${_run}stopRules: {costFuse: 3x_estimate}\n';
+
 class _Fixture {
   _Fixture(this.root);
 
@@ -342,6 +344,7 @@ void main() {
   });
 
   test('cost fuse escalates; continue raises the fuse to the next multiple', () async {
+    fx.write('workspaces/eng/runs/engine.run.yaml', _runFuse3x);
     final bundle = await fx.load();
     final provider = FakeProvider('claude', [
       {'summary': 'expensive'},
@@ -365,6 +368,7 @@ void main() {
   });
 
   test('cost fuse escalation answered with stop fails the run', () async {
+    fx.write('workspaces/eng/runs/engine.run.yaml', _runFuse3x);
     final bundle = await fx.load();
     final notifier = _RecordingNotifier();
     final provider = FakeProvider('claude', [

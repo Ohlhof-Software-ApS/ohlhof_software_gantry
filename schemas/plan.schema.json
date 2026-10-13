@@ -6,7 +6,7 @@
   "type": "object",
   "required": [],
   "properties": {
-    "gantry": {"const": 0},
+    "gantry": {"const": 0, "description": "Format version; optional for Mega Shaper plans (warning when missing)."},
     "name": {"type": "string"},
     "goal": {"type": "string"},
     "valueMoment": {"type": "string"},
@@ -24,9 +24,22 @@
         }
       }
     },
+    "decisions": {
+      "type": "array",
+      "description": "Binding numbered decisions of the plan; ids unique.",
+      "items": {"$ref": "#/$defs/decision"}
+    },
     "workPackages": {"type": "array", "items": {"$ref": "#/$defs/workPackage"}}
   },
   "$defs": {
+    "decision": {
+      "type": "object",
+      "required": ["id", "text"],
+      "properties": {
+        "id": {"type": "string", "pattern": "^[a-z][a-z0-9_-]{0,15}$"},
+        "text": {"type": "string", "minLength": 1}
+      }
+    },
     "workPackage": {
       "type": "object",
       "required": ["title"],
@@ -39,7 +52,12 @@
         "hubFiles": {"type": "array", "items": {"type": "string"}},
         "details": {"type": "string"},
         "manualTasks": {"type": "array", "items": {"type": "string"}},
-        "acceptance": {"type": "array", "items": {"$ref": "#/$defs/acceptance"}}
+        "acceptance": {"type": "array", "items": {"$ref": "#/$defs/acceptance"}},
+        "covers": {
+          "type": "array",
+          "items": {"type": "string", "pattern": "^[a-z][a-z0-9_-]{0,15}$"},
+          "description": "Decision ids (plan or run decisions) this work package covers."
+        }
       }
     },
     "acceptance": {

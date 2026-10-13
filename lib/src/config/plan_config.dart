@@ -109,6 +109,9 @@ class PlanWorkPackage {
   /// Position in the source file's `workPackages` list.
   final int sourcePosition;
 
+  /// Decision ids (plan or run decisions) this package covers.
+  final List<String> covers;
+
   /// Creates a work package.
   const PlanWorkPackage({
     required this.index,
@@ -121,6 +124,7 @@ class PlanWorkPackage {
     this.manualTasks = const [],
     this.acceptance = const [],
     this.sourcePosition = 0,
+    this.covers = const [],
   });
 
   /// `workPackages[i]` in the source file.
@@ -141,6 +145,7 @@ class PlanWorkPackage {
     manualTasks: manualTasks,
     acceptance: acceptance,
     sourcePosition: sourcePosition,
+    covers: covers,
   );
 
   /// Tolerant parse of `workPackages[position]`.
@@ -193,6 +198,7 @@ class PlanWorkPackage {
       manualTasks: List.unmodifiable(_sl(m['manualTasks'])),
       acceptance: List.unmodifiable(acceptance),
       sourcePosition: position,
+      covers: List.unmodifiable(_sl(m['covers'])),
     );
   }
 }
@@ -220,6 +226,9 @@ class PlanConfig {
   /// Work packages sorted by index.
   final List<PlanWorkPackage> workPackages;
 
+  /// Binding numbered decisions of the plan (optional, ids unique).
+  final List<RunDecision> decisions;
+
   /// Creates a plan.
   const PlanConfig({
     required this.file,
@@ -229,6 +238,7 @@ class PlanConfig {
     this.coreRisk = '',
     this.assumptions = const [],
     this.workPackages = const [],
+    this.decisions = const [],
   });
 
   /// The work package with [index], or null.
@@ -237,6 +247,42 @@ class PlanConfig {
       if (wp.index == index) return wp;
     }
     return null;
+  }
+
+  /// Checks the per-WP `covers` of [plan] against the plan decisions and
+  /// [runDecisions]: an id known in neither is an error, a decision no work
+  /// package covers is a warning.
+  static void validateDecisionCoverage(
+    PlanConfig plan,
+    List<RunDecision> runDecisions,
+    List<ValidationIssue> issues,
+  ) {
+    final all = <RunDecision>[];
+    final known = <String>{};
+    for (final d in [...plan.decisions, ...runDecisions]) {
+      if (known.add(d.id)) all.add(d);
+    }
+    final covered = <String>{};
+    for (final wp in plan.workPackages) {
+      for (var k = 0; k < wp.covers.length; k++) {
+        final id = wp.covers[k];
+        if (!known.contains(id)) {
+          issues.add(
+            ValidationIssue.error(
+              plan.file,
+              '${wp.keyPath}.covers[$k]',
+              'unknown decision id "$id" (known: ${known.isEmpty ? '(none)' : (known.toList()..sort()).join(', ')})',
+            ),
+          );
+          continue;
+        }
+        covered.add(id);
+      }
+    }
+    for (final d in all) {
+      if (covered.contains(d.id)) continue;
+      issues.add(ValidationIssue.warning(plan.file, 'decisions', 'decision "${d.id}" is covered by no work package'));
+    }
   }
 
   /// Tolerant parse: titleless work packages are dropped, duplicate or
@@ -256,6 +302,8 @@ class PlanConfig {
         if (a.text.isNotEmpty) assumptions.add(a);
       }
     }
+
+    final decisions = parseDecisionList(FieldReader(map, file, '', issues), 'decisions', source: 'plan');
 
     var wps = <PlanWorkPackage>[];
     final rawWps = map['workPackages'];
@@ -294,6 +342,7 @@ class PlanConfig {
       coreRisk: _s(map['coreRisk']),
       assumptions: List.unmodifiable(assumptions),
       workPackages: List.unmodifiable(wps),
+      decisions: List.unmodifiable(decisions),
     );
   }
 
