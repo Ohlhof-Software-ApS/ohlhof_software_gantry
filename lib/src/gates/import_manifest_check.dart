@@ -65,10 +65,7 @@ class ImportViolation {
 
 /// Checks that changed files only import declared packages.
 abstract final class ImportManifestCheck {
-  static final RegExp _dartPackageImport = RegExp(
-    r'''^\s*(?:import|export)\s+['"]package:([A-Za-z0-9_]+)/''',
-    multiLine: true,
-  );
+  static final RegExp _packageUri = RegExp(r'^package:([A-Za-z0-9_]+)/');
 
   /// The own package name plus dependencies/dev_dependencies keys of a
   /// pubspec; null when it does not parse.
@@ -128,12 +125,189 @@ abstract final class ImportManifestCheck {
     return pkg;
   }
 
+  /// The URIs of the import and export directives in the directive prologue
+  /// of Dart [content] (conditional import URIs included), in order. The scan
+  /// skips a script line, blank lines, line/block/doc comments, annotations,
+  /// library and part directives, and stops at the first other token - so
+  /// import text inside later string literals is never read.
+  static List<String> dartDirectiveUris(String content) {
+    final s = content;
+    final n = s.length;
+    var i = 0;
+    if (s.startsWith('#!')) {
+      final nl = s.indexOf('\n');
+      i = nl < 0 ? n : nl + 1;
+    }
+    final out = <String>[];
+    while (true) {
+      i = _skipTrivia(s, i);
+      if (i >= n) break;
+      if (s[i] == '@') {
+        final end = _skipAnnotation(s, i);
+        if (end < 0) break;
+        i = end;
+        continue;
+      }
+      final word = _identifierAt(s, i);
+      if (word != 'import' && word != 'export' && word != 'library' && word != 'part') break;
+      final directive = _readDirective(s, i + word.length);
+      if (directive == null) break;
+      if (word == 'import' || word == 'export') out.addAll(directive.strings);
+      i = directive.end;
+    }
+    return out;
+  }
+
+  static bool _isIdentChar(int c) =>
+      (c >= 0x30 && c <= 0x39) || (c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A) || c == 0x5F || c == 0x24;
+
+  static String _identifierAt(String s, int start) {
+    var i = start;
+    while (i < s.length && _isIdentChar(s.codeUnitAt(i))) {
+      i++;
+    }
+    return s.substring(start, i);
+  }
+
+  static int _skipTrivia(String s, int start) {
+    var i = start;
+    final n = s.length;
+    while (i < n) {
+      final c = s.codeUnitAt(i);
+      if (c == 0x20 || c == 0x09 || c == 0x0A || c == 0x0D || c == 0xFEFF) {
+        i++;
+        continue;
+      }
+      if (c == 0x2F && i + 1 < n) {
+        final d = s.codeUnitAt(i + 1);
+        if (d == 0x2F) {
+          final nl = s.indexOf('\n', i);
+          i = nl < 0 ? n : nl + 1;
+          continue;
+        }
+        if (d == 0x2A) {
+          i = _skipBlockComment(s, i);
+          continue;
+        }
+      }
+      break;
+    }
+    return i;
+  }
+
+  static int _skipBlockComment(String s, int start) {
+    var depth = 0;
+    var i = start;
+    final n = s.length;
+    while (i < n) {
+      if (s.startsWith('/*', i)) {
+        depth++;
+        i += 2;
+        continue;
+      }
+      if (s.startsWith('*/', i)) {
+        depth--;
+        i += 2;
+        if (depth == 0) return i;
+        continue;
+      }
+      i++;
+    }
+    return n;
+  }
+
+  static int _skipAnnotation(String s, int start) {
+    var i = start + 1;
+    final n = s.length;
+    final nameStart = i;
+    while (i < n && (_isIdentChar(s.codeUnitAt(i)) || s.codeUnitAt(i) == 0x2E)) {
+      i++;
+    }
+    if (i == nameStart) return -1;
+    final j = _skipTrivia(s, i);
+    if (j < n && s[j] == '(') return _skipParens(s, j);
+    return i;
+  }
+
+  static int _skipParens(String s, int start) {
+    var depth = 0;
+    var i = start;
+    final n = s.length;
+    while (i < n) {
+      final ch = s[i];
+      if (ch == "'" || ch == '"') {
+        i = _readString(s, i).end;
+        continue;
+      }
+      if (s.startsWith('//', i) || s.startsWith('/*', i)) {
+        i = _skipTrivia(s, i);
+        continue;
+      }
+      if (ch == '(') {
+        depth++;
+      } else if (ch == ')') {
+        depth--;
+        if (depth == 0) return i + 1;
+      }
+      i++;
+    }
+    return -1;
+  }
+
+  static ({String value, int end}) _readString(String s, int start) {
+    final q = s[start];
+    final n = s.length;
+    final fence = q * 3;
+    if (s.startsWith(fence, start)) {
+      final close = s.indexOf(fence, start + 3);
+      if (close < 0) return (value: s.substring(start + 3), end: n);
+      return (value: s.substring(start + 3, close), end: close + 3);
+    }
+    final sb = StringBuffer();
+    var i = start + 1;
+    while (i < n) {
+      final ch = s[i];
+      if (ch == '\\' && i + 1 < n) {
+        sb.write(s[i + 1]);
+        i += 2;
+        continue;
+      }
+      if (ch == q) return (value: sb.toString(), end: i + 1);
+      if (ch == '\n') break;
+      sb.write(ch);
+      i++;
+    }
+    return (value: sb.toString(), end: i);
+  }
+
+  static ({List<String> strings, int end})? _readDirective(String s, int start) {
+    final strings = <String>[];
+    var i = start;
+    final n = s.length;
+    while (i < n) {
+      final ch = s[i];
+      if (ch == "'" || ch == '"') {
+        final lit = _readString(s, i);
+        strings.add(lit.value);
+        i = lit.end;
+        continue;
+      }
+      if (s.startsWith('//', i) || s.startsWith('/*', i)) {
+        i = _skipTrivia(s, i);
+        continue;
+      }
+      if (ch == ';') return (strings: strings, end: i + 1);
+      i++;
+    }
+    return null;
+  }
+
   static List<MapEntry<String, String>> _sorted(Map<String, String> files) =>
       files.entries.toList()..sort((a, b) => a.key.compareTo(b.key));
 
-  /// Dart: every `package:x/` import of [files] (project-relative path ->
-  /// content) must be the own package, a declared dependency or (with
-  /// [flutter]) a Flutter SDK package.
+  /// Dart: every `package:x/` import or export in the directive prologue of
+  /// [files] (project-relative path -> content) must be the own package, a
+  /// declared dependency or (with [flutter]) a Flutter SDK package.
   static List<ImportViolation> checkDart({
     required String project,
     required String pubspecContent,
@@ -147,7 +321,9 @@ abstract final class ImportManifestCheck {
     final seen = <String>{};
     for (final e in _sorted(files)) {
       if (!e.key.endsWith('.dart')) continue;
-      for (final m in _dartPackageImport.allMatches(e.value)) {
+      for (final uri in dartDirectiveUris(e.value)) {
+        final m = _packageUri.firstMatch(uri.trim());
+        if (m == null) continue;
         final pkg = m.group(1)!;
         if (allowed.contains(pkg) || !seen.add('${e.key}|$pkg')) continue;
         out.add(ImportViolation(project: project, file: e.key, package: pkg, manifest: 'pubspec.yaml'));
