@@ -64,11 +64,11 @@ typedef _Candidates = ({List<PlanWorkPackage> wps, List<Map<String, Object?>> dr
 /// sees mapper outputs + seams + final gates (no code) and builds the
 /// decision coverage table, and the honest oracle: the tool verdict fails
 /// on a red final gate, the failOn severities and coverage gaps. A red
-/// verdict raises a review_red escalation: fix runs the blocker/major
-/// follow-ups as fix WPs, re-runs the final gates and reviews again (while
-/// fix rounds remain), accept succeeds with the findings listed as accepted,
-/// stop leaves the step red so the run ends needs_changes. Writes
-/// review.json/review.md.
+/// verdict raises a review_red escalation offering `kReviewRedOptions`: fix
+/// runs the blocker/major follow-ups as fix WPs, re-runs the final gates and
+/// reviews again (while fix rounds remain), accept succeeds with the
+/// findings listed as accepted, stop leaves the step red so the run ends
+/// needs_changes. Writes review.json/review.md.
 class ReviewStep implements RunStep {
   /// Creates the step; [diffOf] overrides the sandbox diff and
   /// [changedFilesOf] the changed files of the final gate re-run (tests).
@@ -86,27 +86,6 @@ class ReviewStep implements RunStep {
   /// First index of follow-up work packages executed as fix WPs.
   static const int followUpIndexBase = 200;
 
-  /// The fix option of a review_red escalation.
-  static const EscalationOption fixOption = EscalationOption(
-    id: 'fix',
-    label: 'Fix',
-    consequence: 'the follow-ups run as fix WPs, the final gates re-run and the review runs again',
-  );
-
-  /// The accept option of a review_red escalation.
-  static const EscalationOption acceptOption = EscalationOption(
-    id: 'accept',
-    label: 'Accept',
-    consequence: 'the review step succeeds; the open findings are listed as accepted',
-  );
-
-  /// The stop option of a review_red escalation.
-  static const EscalationOption stopOption = EscalationOption(
-    id: 'stop',
-    label: 'Stop',
-    consequence: 'the review stays red; with green final gates the run ends needs_changes',
-  );
-
   /// The step settings.
   final ReviewSpec spec;
 
@@ -115,6 +94,13 @@ class ReviewStep implements RunStep {
 
   /// Project -> changed files override for the final gate re-run (tests).
   final Future<List<ChangedFile>> Function(String project)? changedFilesOf;
+
+  /// The review_red options offered: the shared `kReviewRedOptions`, without
+  /// fix when [canFix] is false.
+  static List<EscalationOption> offeredOptions({required bool canFix}) => [
+    for (final o in kReviewRedOptions)
+      if (canFix || o.id != 'fix') o,
+  ];
 
   @override
   String get type => 'review';
@@ -350,7 +336,7 @@ class ReviewStep implements RunStep {
       ..writeln(verdict.isEmpty ? '(none)' : verdict)
       ..writeln()
       ..writeln('Details: review.md in the run folder.');
-    final options = [if (canFix) fixOption, acceptOption, stopOption];
+    final options = offeredOptions(canFix: canFix);
     final answer = await ctx.escalate(
       Escalation(
         escalationClass: EscalationClass.reviewRed,

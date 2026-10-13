@@ -53,6 +53,61 @@ Analyzing hello...
 2 issues found.
 ''';
 
+const _importPubspec =
+    'name: hello_pkg\ndependencies:\n  http: ^1.0.0\n  meta: any\ndev_dependencies:\n  test: any\n';
+
+// The unicode escapes (\u0069 = i, \u0065 = e) keep line-based import scanners
+// (older Gantry gates) from reading the fixture text as real imports; the
+// runtime string values are unchanged.
+const _declaredPrologue = """
+// Copyright header.
+/* A block
+   comment with import 'package:ghost/a.dart'; inside. */
+/// Library doc.
+@TestOn('vm')
+library;
+
+\u0069mport 'package:hello_pkg/hello_pkg.dart';
+\u0069mport 'package:http/http.dart'
+    show Client, Response
+    hide get;
+\u0065xport 'package:meta/meta.dart';
+\u0069mport 'package:http/io_client.dart'
+    if (dart.library.html) 'package:http/browser_client.dart';
+part 'src/part.dart';
+
+void main() {}
+""";
+
+const _fixtureStrings = """
+\u0069mport 'package:test/test.dart';
+
+const fixture = '''
+\u0069mport 'package:hello_pkg/src/util.dart';
+\u0069mport 'package:ghost/ghost.dart';
+''';
+
+void main() {}
+
+\u0069mport 'package:late_ghost/late.dart';
+""";
+
+const _undeclaredPrologue = """
+#!/usr/bin/env dart
+// header
+@Deprecated('x')
+library;
+
+\u0069mport 'package:test/test.dart';
+\u0069mport 'package:path/path.dart' as p;
+\u0069mport 'package:http/http.dart'
+    if (dart.library.io) 'package:io_only/io.dart';
+
+const fixture = '''
+\u0069mport 'package:ghost/ghost.dart';
+''';
+""";
+
 RunnerResult _ok(String log) => RunnerResult(status: RunnerStatus.passed, exitCode: 0, log: log);
 
 RunnerResult _fail(String log) => RunnerResult(status: RunnerStatus.failed, exitCode: 3, log: log);
@@ -574,6 +629,45 @@ Failing tests:
         flutter: true,
       );
       expect(flutter.map((v) => v.package), ['path']);
+    });
+
+    test('Dart prologue: comments, annotations, library/part, multi-line and conditional imports are read', () {
+      expect(ImportManifestCheck.dartDirectiveUris(_declaredPrologue), [
+        'package:hello_pkg/hello_pkg.dart',
+        'package:http/http.dart',
+        'package:meta/meta.dart',
+        'package:http/io_client.dart',
+        'package:http/browser_client.dart',
+      ]);
+      final violations = ImportManifestCheck.checkDart(
+        project: 'hello',
+        pubspecContent: _importPubspec,
+        files: const {'lib/a.dart': _declaredPrologue},
+      );
+      expect(violations, isEmpty);
+    });
+
+    test('Dart prologue: import text in a later string literal or after a declaration yields no signature', () {
+      expect(ImportManifestCheck.dartDirectiveUris(_fixtureStrings), ['package:test/test.dart']);
+      final violations = ImportManifestCheck.checkDart(
+        project: 'hello',
+        pubspecContent: _importPubspec,
+        files: const {'test/context_test.dart': _fixtureStrings},
+      );
+      expect(violations, isEmpty);
+      expect(violations.map((v) => v.manualTask), isEmpty);
+    });
+
+    test('Dart prologue: an undeclared real import still yields a signature', () {
+      final violations = ImportManifestCheck.checkDart(
+        project: 'hello',
+        pubspecContent: _importPubspec,
+        files: const {'bin/tool.dart': _undeclaredPrologue},
+      );
+      expect(violations.map((v) => v.package), ['path', 'io_only']);
+      expect(violations.first.toSignature().code, 'undeclared_package');
+      expect(violations.first.toSignature().file, 'hello/bin/tool.dart');
+      expect(violations.map((v) => v.package), isNot(contains('ghost')));
     });
 
     test('TS: bare imports must be declared; relative, aliases, node: and built-ins are skipped', () {

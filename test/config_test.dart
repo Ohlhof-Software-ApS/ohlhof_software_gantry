@@ -86,6 +86,16 @@ decisions:
   - {id: d2, text: Tokens only.}
 ''';
 
+String _coveringPlan(String covers) => '''
+{
+  "gantry": 0,
+  "name": "Hello greet",
+  "workPackages": [
+    {"index": 1, "title": "Greet", "files": ["hello_pkg/lib/greet.dart"], "covers": [$covers]}
+  ]
+}
+''';
+
 class _Fixture {
   final Directory root;
 
@@ -128,6 +138,9 @@ ValidationIssue? _find(
   }
   return null;
 }
+
+List<ValidationIssue> _decisionIssues(ValidationResult result) =>
+    [for (final i in result.issues) if (i.message.contains('decision')) i];
 
 void main() {
   late Directory tmp;
@@ -367,7 +380,7 @@ decisions:
       expect(_find(result, fileSuffix: 'hello.run.yaml', keyPath: 'decisions[2].id'), isNotNull, reason: result.format());
     });
 
-    test('plan decisions and covers parse; duplicate plan ids are errors', () async {
+    test('plan decisions and covers parse; a stale covers id blocks loading; duplicate plan ids are errors', () async {
       fx.writeRun(_run(extra: _decisionsYaml));
       fx.writePlan('''
 {
@@ -379,34 +392,45 @@ decisions:
   ]
 }
 ''');
-      final bundle = await fx.load();
-      final plan = bundle.plan!;
-      expect(plan.decisions.single.id, 'p1');
-      expect(plan.decisions.single.source, 'plan');
-      expect(plan.workPackages.single.covers, ['p1', 'd1', 'ghost']);
-      expect(plan.workPackages.single.withIndex(4).covers, ['p1', 'd1', 'ghost']);
-
-      final issues = <ValidationIssue>[];
-      PlanConfig.validateDecisionCoverage(plan, bundle.run.decisions, issues);
-      final coverage = ValidationResult(issues);
+      final result = await fx.validate();
       expect(
-        _find(coverage, fileSuffix: 'hello.plan.json', keyPath: 'workPackages[0].covers[2]', contains: 'ghost'),
+        _find(result, fileSuffix: 'hello.plan.json', keyPath: 'workPackages[0].covers[2]', contains: 'ghost'),
         isNotNull,
-        reason: coverage.format(),
+        reason: result.format(),
       );
       expect(
         _find(
-          coverage,
+          result,
           severity: IssueSeverity.warning,
           fileSuffix: 'hello.plan.json',
           keyPath: 'decisions',
           contains: '"d2"',
         ),
         isNotNull,
-        reason: coverage.format(),
+        reason: result.format(),
       );
-      expect(coverage.errors, hasLength(1));
-      expect(coverage.warnings, hasLength(1));
+      final decisionIssues = ValidationResult(_decisionIssues(result));
+      expect(decisionIssues.errors, hasLength(1), reason: result.format());
+      expect(decisionIssues.warnings, hasLength(1), reason: result.format());
+      await expectLater(fx.load(), throwsA(isA<ConfigException>()));
+
+      fx.writePlan('''
+{
+  "gantry": 0,
+  "name": "Hello greet",
+  "decisions": [{"id": "p1", "text": "Plain functions."}],
+  "workPackages": [
+    {"index": 1, "title": "Greet", "files": ["hello_pkg/lib/greet.dart"], "covers": ["p1", "d1", "d2"]}
+  ]
+}
+''');
+      final bundle = await fx.load();
+      final plan = bundle.plan!;
+      expect(plan.decisions.single.id, 'p1');
+      expect(plan.decisions.single.source, 'plan');
+      expect(plan.workPackages.single.covers, ['p1', 'd1', 'd2']);
+      expect(plan.workPackages.single.withIndex(4).covers, ['p1', 'd1', 'd2']);
+      expect(_decisionIssues(bundle.validation), isEmpty, reason: bundle.validation.format());
 
       fx.writePlan('''
 {
@@ -416,8 +440,8 @@ decisions:
   "workPackages": [{"index": 1, "title": "Greet", "files": ["hello_pkg/lib/greet.dart"]}]
 }
 ''');
-      final result = await fx.validate();
-      expect(_find(result, fileSuffix: 'hello.plan.json', keyPath: 'decisions[1].id'), isNotNull, reason: result.format());
+      final dup = await fx.validate();
+      expect(_find(dup, fileSuffix: 'hello.plan.json', keyPath: 'decisions[1].id'), isNotNull, reason: dup.format());
     });
 
     test('full coverage produces no issue', () {
@@ -429,6 +453,49 @@ decisions:
       final issues = <ValidationIssue>[];
       PlanConfig.validateDecisionCoverage(plan, const [RunDecision(id: 'd1', text: 'x')], issues);
       expect(issues, isEmpty);
+    });
+  });
+
+  group('validate checks decision coverage', () {
+    test('an unknown covers id is an error', () async {
+      fx.writeRun(_run(extra: _decisionsYaml));
+      fx.writePlan(_coveringPlan('"d1", "d2", "nope"'));
+      final result = await fx.validate();
+      expect(result.hasErrors, isTrue, reason: result.format());
+      final issue = _find(
+        result,
+        fileSuffix: 'hello.plan.json',
+        keyPath: 'workPackages[0].covers[2]',
+        contains: 'unknown decision id "nope"',
+      );
+      expect(issue, isNotNull, reason: result.format());
+      expect(result.errors, hasLength(1), reason: result.format());
+    });
+
+    test('an uncovered decision is a warning, not an error', () async {
+      fx.writeRun(_run(extra: _decisionsYaml));
+      fx.writePlan(_coveringPlan('"d1"'));
+      final result = await fx.validate();
+      expect(result.hasErrors, isFalse, reason: result.format());
+      expect(
+        _find(
+          result,
+          severity: IssueSeverity.warning,
+          fileSuffix: 'hello.plan.json',
+          keyPath: 'decisions',
+          contains: 'decision "d2" is covered by no work package',
+        ),
+        isNotNull,
+        reason: result.format(),
+      );
+      expect(_decisionIssues(result), hasLength(1), reason: result.format());
+    });
+
+    test('no decisions produce no coverage issue', () async {
+      fx.writePlan(_coveringPlan(''));
+      final result = await fx.validate();
+      expect(result.hasErrors, isFalse, reason: result.format());
+      expect(_decisionIssues(result), isEmpty, reason: result.format());
     });
   });
 
