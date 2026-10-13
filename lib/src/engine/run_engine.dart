@@ -10,6 +10,7 @@ import '../events/redaction.dart';
 import '../events/run_event.dart';
 import '../events/run_folder.dart';
 import '../notify/run_notifier.dart';
+import '../steps/review/review_step.dart' show ReviewStep;
 import '../steps/step_registry.dart';
 import 'ai_wiring.dart';
 import 'cancel_token.dart';
@@ -85,6 +86,34 @@ RunCostEstimate estimateRunCost(ConfigBundle bundle, {PriceTable? priceTable}) {
     }
   }
   return RunCostEstimate(usd: usd, notes: notes, warnings: warnings);
+}
+
+/// The final status of a run from its step results and blackboard, plus the
+/// stop reason it implies (null when none): cancelled first; aborted or any
+/// failed step is failed; red outcomes or a red final gate are failed,
+/// except when the only red step is a review a human stopped (blackboard
+/// `reviewNeedsChanges`) and no final gate is red - then needs_changes.
+({RunStatus status, String? reason}) computeRunStatus({
+  required bool cancelled,
+  required bool aborted,
+  required List<StepResult> results,
+  required Map<String, Object?> blackboard,
+}) {
+  if (cancelled) return (status: RunStatus.cancelled, reason: null);
+  if (aborted || results.any((r) => r.status == StepStatus.failed.name)) {
+    return (status: RunStatus.failed, reason: null);
+  }
+  final red = results.where((r) => r.status == StepStatus.red.name).toList();
+  final gatesRed = blackboard['finalGatesRed'] == true;
+  if (red.isNotEmpty || gatesRed) {
+    final reviewOnly =
+        !gatesRed && blackboard[ReviewStep.needsChangesKey] == true && red.every((r) => r.type == 'review');
+    if (reviewOnly) {
+      return (status: RunStatus.needsChanges, reason: 'review findings left open by human choice (stop)');
+    }
+    return (status: RunStatus.failed, reason: 'red outcomes remain');
+  }
+  return (status: RunStatus.succeeded, reason: null);
 }
 
 /// Executes a run: prepares the run folder, runs the fixed steps with the
@@ -408,18 +437,17 @@ class RunEngine {
       }
       ctx.currentStepSpec = null;
 
-      final results = state.stepResults;
-      final RunStatus finalStatus;
-      if (cancel.isCancelled) {
-        finalStatus = RunStatus.cancelled;
+      final computed = computeRunStatus(
+        cancelled: cancel.isCancelled,
+        aborted: aborted,
+        results: state.stepResults,
+        blackboard: blackboard,
+      );
+      final finalStatus = computed.status;
+      if (finalStatus == RunStatus.cancelled) {
         stopReason ??= 'cancelled: ${cancel.reason}';
-      } else if (aborted || results.any((r) => r.status == StepStatus.failed.name)) {
-        finalStatus = RunStatus.failed;
-      } else if (results.any((r) => r.status == StepStatus.red.name) || blackboard['finalGatesRed'] == true) {
-        finalStatus = RunStatus.failed;
-        stopReason ??= 'red outcomes remain';
-      } else {
-        finalStatus = RunStatus.succeeded;
+      } else if (computed.reason != null) {
+        stopReason ??= computed.reason;
       }
 
       clock.pause();
@@ -435,7 +463,7 @@ class RunEngine {
           ctx.emit(RunEventType.warning, {'message': 'afterRun hook failed: $error'});
         }
       }
-      if (finalStatus == RunStatus.succeeded) {
+      if (finalStatus == RunStatus.succeeded || finalStatus == RunStatus.needsChanges) {
         await ctx.notify(NotifyKind.done, summary);
       } else if (finalStatus == RunStatus.failed) {
         await ctx.notify(NotifyKind.failed, summary);

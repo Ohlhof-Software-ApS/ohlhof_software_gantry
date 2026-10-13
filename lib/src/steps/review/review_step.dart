@@ -2,11 +2,16 @@ import '../../config/plan_config.dart';
 import '../../config/run_config.dart';
 import '../../config/validation.dart';
 import '../../context/context_selector.dart';
+import '../../context/surface_map.dart';
 import '../../engine/cancel_token.dart';
+import '../../engine/escalation.dart';
+import '../../engine/run_state.dart';
 import '../../engine/step_context.dart';
 import '../../events/run_event.dart';
 import '../../gates/seam_check.dart';
+import '../../sandbox/git_client.dart' show ChangedFile;
 import '../../sandbox/workspace_sandbox.dart';
+import '../gate_step.dart';
 import '../implement/implement_parts.dart' show DecisionCoverage;
 import '../implement/implement_step.dart';
 import '../implement/wp_executor.dart';
@@ -16,30 +21,100 @@ import 'review_parts.dart';
 
 List<Object?> _list(Object? raw) => raw is List ? raw : const <Object?>[];
 
+class _ReviewPass {
+  _ReviewPass({
+    required this.maps,
+    required this.kept,
+    required this.review,
+    required this.gatesRed,
+    required this.coverDecisions,
+  });
+
+  final List<ReviewMapOutput> maps;
+  final List<ReviewFinding> kept;
+  final ReviewReduceOutput review;
+  final bool gatesRed;
+  final List<RunDecision> coverDecisions;
+
+  int get blockerOrMajor => kept.where((f) => f.isFollowUpWorthy).length;
+
+  int count(String severity) => kept.where((f) => f.severity == severity).length;
+
+  List<String> get uncovered => [
+    for (final r in review.coverage)
+      if (!r.isCovered) '${r.decisionId} (${r.status})',
+  ];
+}
+
+class _Loop {
+  _Loop(this.maxRounds);
+
+  final int maxRounds;
+  final List<Map<String, Object?>> fixes = [];
+  final List<Map<String, Object?>> history = [];
+  int round = 0;
+  bool autoUsed = false;
+  int nextIndex = ReviewStep.followUpIndexBase + 1;
+}
+
+typedef _Candidates = ({List<PlanWorkPackage> wps, List<Map<String, Object?>> dropped});
+
 /// The `review` step (mode map_reduce): one mapper per touched project with
 /// that project in full, citations validated by the tool, a reducer that
 /// sees mapper outputs + seams + final gates (no code) and builds the
 /// decision coverage table, and the honest oracle: the tool verdict fails
-/// on a red final gate, the failOn severities and coverage gaps; follow-ups
-/// only for blockers/majors/coverage gaps. Writes review.json/review.md.
+/// on a red final gate, the failOn severities and coverage gaps. A red
+/// verdict raises a review_red escalation: fix runs the blocker/major
+/// follow-ups as fix WPs, re-runs the final gates and reviews again (while
+/// fix rounds remain), accept succeeds with the findings listed as accepted,
+/// stop leaves the step red so the run ends needs_changes. Writes
+/// review.json/review.md.
 class ReviewStep implements RunStep {
-  /// Creates the step; [diffOf] overrides the sandbox diff (tests).
-  ReviewStep(this.spec, {this.diffOf});
+  /// Creates the step; [diffOf] overrides the sandbox diff and
+  /// [changedFilesOf] the changed files of the final gate re-run (tests).
+  ReviewStep(this.spec, {this.diffOf, this.changedFilesOf});
 
   /// Blackboard key of the review record.
   static const String reviewKey = 'review';
 
+  /// Blackboard key set to true when a human answered stop on a red review.
+  static const String needsChangesKey = 'reviewNeedsChanges';
+
   /// Diff cap per project.
   static const int diffCapChars = 60000;
 
-  /// First index of follow-up work packages executed by autoFix.
+  /// First index of follow-up work packages executed as fix WPs.
   static const int followUpIndexBase = 200;
+
+  /// The fix option of a review_red escalation.
+  static const EscalationOption fixOption = EscalationOption(
+    id: 'fix',
+    label: 'Fix',
+    consequence: 'the follow-ups run as fix WPs, the final gates re-run and the review runs again',
+  );
+
+  /// The accept option of a review_red escalation.
+  static const EscalationOption acceptOption = EscalationOption(
+    id: 'accept',
+    label: 'Accept',
+    consequence: 'the review step succeeds; the open findings are listed as accepted',
+  );
+
+  /// The stop option of a review_red escalation.
+  static const EscalationOption stopOption = EscalationOption(
+    id: 'stop',
+    label: 'Stop',
+    consequence: 'the review stays red; with green final gates the run ends needs_changes',
+  );
 
   /// The step settings.
   final ReviewSpec spec;
 
   /// Project -> diff override.
   final Future<String> Function(String project)? diffOf;
+
+  /// Project -> changed files override for the final gate re-run (tests).
+  final Future<List<ChangedFile>> Function(String project)? changedFilesOf;
 
   @override
   String get type => 'review';
@@ -50,15 +125,65 @@ class ReviewStep implements RunStep {
     if (executor == null) return const StepOutcome.failed('no wp executor registered');
     executor.attach(ctx);
     if (!executor.canResolveRoots) return const StepOutcome.failed('workspace sandbox is not prepared');
-    final touched = await _touched(ctx);
+    var touched = await _touched(ctx);
     if (touched.isEmpty) return const StepOutcome.skipped('nothing changed - nothing to review');
+    final plan = _plan(ctx);
+    final loop = _Loop(spec.fixRounds > 0 ? spec.fixRounds : (spec.autoFix ? 1 : 0));
 
+    while (true) {
+      ctx.cancel.throwIfCancelled();
+      final result = await _reviewOnce(ctx, executor, touched, plan, loop.round);
+      final failure = result.failure;
+      if (failure != null) return failure;
+      final pass = result.pass!;
+      _mergeLessons(ctx, pass);
+      if (pass.review.passed) {
+        loop.history.add(_roundJson(pass, loop.round, 'passed'));
+        return _finish(ctx, pass, loop, 'passed');
+      }
+      final _Candidates candidates = loop.round < loop.maxRounds
+          ? _fixWorkPackages(ctx, pass, loop.nextIndex, loop.round)
+          : (wps: const <PlanWorkPackage>[], dropped: const <Map<String, Object?>>[]);
+      final canFix = candidates.wps.isNotEmpty;
+      _persist(ctx, pass, loop, null);
+      final String choice;
+      if (canFix && spec.autoFix && !loop.autoUsed) {
+        loop.autoUsed = true;
+        choice = 'fix';
+        ctx.emit(RunEventType.info, {
+          'message': 'review: NOT PASSED - autoFix answers fix once (fix round ${loop.round + 1})',
+        });
+      } else {
+        choice = await _askReviewRed(ctx, pass, touched, candidates, loop);
+      }
+      loop.history.add(_roundJson(pass, loop.round, choice, dropped: candidates.dropped));
+      if (choice == 'fix' && canFix) {
+        loop.round++;
+        final failed = await _fixRound(ctx, executor, plan, candidates.wps, loop);
+        loop.nextIndex += candidates.wps.length;
+        if (failed != null) {
+          _persist(ctx, pass, loop, 'fix');
+          return failed;
+        }
+        touched = _union([touched, await _touched(ctx), _projectsOf(ctx, candidates.wps)]);
+        continue;
+      }
+      return _finish(ctx, pass, loop, choice == 'accept' ? 'accept' : 'stop');
+    }
+  }
+
+  Future<({_ReviewPass? pass, StepOutcome? failure})> _reviewOnce(
+    StepContext ctx,
+    WpExecutor executor,
+    List<String> touched,
+    PlanConfig? plan,
+    int round,
+  ) async {
     final finalGates = [
       for (final g in _list(ctx.blackboard['finalGates']))
         if (g is Map) g,
     ];
     final gatesRed = ctx.blackboard['finalGatesRed'] == true;
-    final plan = _plan(ctx);
     final overview = ReviewMapPart.planOverview(plan);
     final dossier = WpExecutor.dossierSummary(ctx.blackboard);
     final decisions = ctx.decisions;
@@ -91,14 +216,14 @@ class ReviewStep implements RunStep {
           input: input,
           files: selection.attachments,
           contextSections: selection.contextSections,
-          tags: {'project': p},
+          tags: {'project': p, 'reviewRound': round},
         );
         out = ReviewMapOutput.parse(result.json, project: p);
       } on RunCancelled {
         rethrow;
       } catch (error) {
         if (ctx.cancel.isCancelled) rethrow;
-        return StepOutcome.failed('review mapper for $p failed: $error');
+        return (pass: null, failure: StepOutcome.failed('review mapper for $p failed: $error'));
       }
       final counts = CitationValidator.lineCounts(selection.fullFiles);
       attachedAll.addAll(counts);
@@ -115,7 +240,6 @@ class ReviewStep implements RunStep {
     }
 
     final kept = [for (final m in maps) ...m.findings];
-    final blockerOrMajor = kept.where((f) => f.isFollowUpWorthy).length;
     ReviewReduceOutput reduced;
     try {
       final result = await ctx.stageRunner('review').execute(
@@ -131,14 +255,14 @@ class ReviewStep implements RunStep {
           decisions: decisions,
           coverDecisions: coverDecisions,
         ),
-        tags: const {'mode': 'reduce'},
+        tags: {'mode': 'reduce', 'reviewRound': round},
       );
       reduced = ReviewReduceOutput.parse(result.json);
     } on RunCancelled {
       rethrow;
     } catch (error) {
       if (ctx.cancel.isCancelled) rethrow;
-      return StepOutcome.failed('review reducer failed: $error');
+      return (pass: null, failure: StepOutcome.failed('review reducer failed: $error'));
     }
     if (coverDecisions.isNotEmpty) {
       final evidence = ReviewCoverageRow.validateEvidence(reduced.coverage, attachedAll);
@@ -154,12 +278,305 @@ class ReviewStep implements RunStep {
     for (final note in review.toolNotes) {
       ctx.emit(RunEventType.info, {'message': 'review: $note'});
     }
+    return (
+      pass: _ReviewPass(maps: maps, kept: kept, review: review, gatesRed: gatesRed, coverDecisions: coverDecisions),
+      failure: null,
+    );
+  }
 
-    for (final f in kept) {
+  Future<String> _askReviewRed(
+    StepContext ctx,
+    _ReviewPass pass,
+    List<String> touched,
+    _Candidates candidates,
+    _Loop loop,
+  ) async {
+    final review = pass.review;
+    final canFix = candidates.wps.isNotEmpty;
+    final counts =
+        'blocker ${pass.count('blocker')}, major ${pass.count('major')}, minor ${pass.count('minor')}, '
+        'seam conflicts ${review.seamConflicts.length}';
+    final uncovered = pass.uncovered;
+    final titles = [for (final wp in review.followUps) wp.title];
+    final String whyNoFix;
+    if (canFix) {
+      whyNoFix = '';
+    } else if (review.followUps.isEmpty) {
+      whyNoFix = 'no blocker/major follow-up work package exists';
+    } else if (loop.round >= loop.maxRounds) {
+      whyNoFix = 'no fix round left (fixRounds ${loop.maxRounds}, used ${loop.round})';
+    } else {
+      whyNoFix = 'no follow-up has a valid file inside the write scopes';
+    }
+    final question =
+        'The review of ${touched.join(', ')} is NOT PASSED ($counts)'
+        '${uncovered.isEmpty ? '' : '; uncovered decisions: ${uncovered.join(', ')}'}'
+        '${titles.isEmpty ? '' : '; follow-ups: ${titles.join('; ')}'}. '
+        '${canFix ? 'Fix, accept or stop?' : 'Accept or stop?'}';
+    final context = StringBuffer()
+      ..writeln('Why not passed:');
+    for (final r in review.verdictReasons) {
+      context.writeln('- $r');
+    }
+    context
+      ..writeln()
+      ..writeln('- Final gates: ${pass.gatesRed ? 'RED' : 'no red gate'}')
+      ..writeln('- Findings: $counts')
+      ..writeln('- Uncovered/partial decisions: ${uncovered.isEmpty ? 'none' : uncovered.join(', ')}')
+      ..writeln('- Fix rounds used: ${loop.round} of ${loop.maxRounds}')
+      ..writeln()
+      ..writeln('Follow-up work packages:');
+    if (review.followUps.isEmpty) context.writeln('- none');
+    for (final wp in review.followUps) {
+      context.writeln('- ${wp.title}${wp.files.isEmpty ? '' : ' (files: ${wp.files.join(', ')})'}');
+    }
+    if (candidates.dropped.isNotEmpty) {
+      context
+        ..writeln()
+        ..writeln('Dropped follow-up files (invalid, never written):');
+      for (final d in candidates.dropped) {
+        context.writeln('- ${d['title']}: ${d['file']} - ${d['reason']}');
+      }
+    }
+    if (!canFix) {
+      context
+        ..writeln()
+        ..writeln('Fix is not offered: $whyNoFix.');
+    }
+    final verdict = review.verdict.length > 3000 ? '${review.verdict.substring(0, 3000)} [...]' : review.verdict;
+    context
+      ..writeln()
+      ..writeln('Reducer verdict:')
+      ..writeln(verdict.isEmpty ? '(none)' : verdict)
+      ..writeln()
+      ..writeln('Details: review.md in the run folder.');
+    final options = [if (canFix) fixOption, acceptOption, stopOption];
+    final answer = await ctx.escalate(
+      Escalation(
+        escalationClass: EscalationClass.reviewRed,
+        question: question,
+        context: context.toString(),
+        options: options,
+        recommendation: canFix ? 'fix' : 'stop',
+      ),
+    );
+    final choice = (answer.optionId ?? answer.text).trim().toLowerCase();
+    if (options.any((o) => o.id == choice)) return choice;
+    ctx.emit(RunEventType.warning, {'message': 'review_red: answer "$choice" is not an offered option - treated as stop'});
+    return 'stop';
+  }
+
+  _Candidates _fixWorkPackages(StepContext ctx, _ReviewPass pass, int firstIndex, int round) {
+    final review = pass.review;
+    final wps = <PlanWorkPackage>[];
+    final dropped = <Map<String, Object?>>[];
+    var index = firstIndex;
+    for (final up in review.followUps) {
+      final files = <String>[];
+      final hubs = <String>[];
+      for (final (list, target) in [(up.files, files), (up.hubFiles, hubs)]) {
+        for (final raw in list) {
+          final path = normalizeRelPath(raw);
+          final problem = _fileProblem(ctx, path);
+          if (problem != null) {
+            dropped.add({'title': up.title, 'file': raw, 'reason': problem});
+            continue;
+          }
+          if (!files.contains(path) && !hubs.contains(path)) target.add(path);
+        }
+      }
+      if (files.isEmpty && hubs.isEmpty) {
+        dropped.add({
+          'title': up.title,
+          'file': '(work package)',
+          'reason': 'no valid file left - the follow-up is not executed',
+        });
+        continue;
+      }
+      final written = {...files, ...hubs};
+      var related = [
+        for (final f in pass.kept)
+          if (f.isFollowUpWorthy && written.contains(normalizeRelPath(f.path))) f,
+      ];
+      if (related.isEmpty) related = [for (final f in pass.kept) if (f.isFollowUpWorthy) f];
+      final text = '${up.title}\n${up.details}';
+      final gaps = [
+        for (final r in review.coverage)
+          if (!r.isCovered &&
+              (_mentions(text, r.decisionId) ||
+                  r.evidence.any((e) => written.contains(CitationValidator.parse(e)?.path ?? normalizeRelPath(e)))))
+            r,
+      ];
+      final sb = StringBuffer();
+      if (up.details.trim().isNotEmpty) {
+        sb
+          ..writeln(up.details.trim())
+          ..writeln();
+      }
+      sb.writeln('Review findings this package fixes (review round ${round + 1}; citations validated by Gantry):');
+      if (related.isEmpty) sb.writeln('- (no cited blocker/major finding - see the title)');
+      for (final f in related) {
+        sb.writeln(f.toPromptLine());
+      }
+      if (review.seamConflicts.isNotEmpty) {
+        sb.writeln('Seam conflicts:');
+        for (final s in review.seamConflicts) {
+          sb.writeln('- $s');
+        }
+      }
+      if (gaps.isNotEmpty) {
+        sb.writeln('Decision coverage gaps:');
+        for (final g in gaps) {
+          sb.writeln(
+            '- [${g.decisionId}] ${g.status}${g.note.isEmpty ? '' : ': ${g.note}'}'
+            '${g.evidence.isEmpty ? '' : ' (evidence: ${g.evidence.join(', ')})'}',
+          );
+        }
+      }
+      sb.writeln(
+        'Fix exactly these findings and keep everything else intact. Every public member you add or change gets a one-line doc comment.',
+      );
+      wps.add(
+        PlanWorkPackage(
+          index: index++,
+          title: up.title,
+          goal: up.goal.isEmpty ? 'Fix the review finding: ${up.title}' : up.goal,
+          deliverable: up.deliverable.isEmpty ? 'The review finding is fixed and the per-WP gates are green' : up.deliverable,
+          files: List.unmodifiable(files),
+          hubFiles: List.unmodifiable(hubs),
+          details: sb.toString().trim(),
+          manualTasks: up.manualTasks,
+          acceptance: up.acceptance,
+          covers: [for (final g in gaps) g.decisionId],
+        ),
+      );
+    }
+    for (final d in dropped) {
+      ctx.emit(RunEventType.warning, {
+        'message': 'review follow-up "${d['title']}": dropped ${d['file']} - ${d['reason']}',
+        ...d,
+      });
+    }
+    return (wps: wps, dropped: dropped);
+  }
+
+  static bool _mentions(String text, String id) {
+    final t = id.trim();
+    if (t.isEmpty) return false;
+    return RegExp('(?:^|[^A-Za-z0-9_-])${RegExp.escape(t)}(?:\$|[^A-Za-z0-9_-])').hasMatch(text);
+  }
+
+  static String? _fileProblem(StepContext ctx, String path) {
+    final ws = ctx.bundle.workspace;
+    final project = ws.project(firstPathSegment(path));
+    if (project == null || !path.contains('/')) return 'unknown project (paths start with a project folder)';
+    final rel = path.substring(project.name.length + 1);
+    if (rel.isEmpty) return 'no path inside the project';
+    if (!project.isWritable(rel)) {
+      return 'outside the write scopes of ${project.name} (${project.writeScopes.join(', ')})';
+    }
+    final stack = ctx.bundle.stackFor(project);
+    final name = rel.split('/').last;
+    if (ws.isManualFile(path) || (stack != null && name == stack.manifest)) {
+      return 'manual file (manifests and manual files are never written)';
+    }
+    if (stack != null &&
+        stack.writeExtensions.isNotEmpty &&
+        !stack.writeExtensions.any((e) => name.toLowerCase().endsWith(e.toLowerCase()))) {
+      return 'extension not allowed (${stack.writeExtensions.join(', ')})';
+    }
+    return null;
+  }
+
+  Future<StepOutcome?> _fixRound(
+    StepContext ctx,
+    WpExecutor executor,
+    PlanConfig? plan,
+    List<PlanWorkPackage> wps,
+    _Loop loop,
+  ) async {
+    final round = loop.round;
+    final perWp = ctx.bundle.run.stepsOf<ImplementSpec>().firstOrNull?.perWpGates ?? const <String>[];
+    ctx.emit(RunEventType.info, {
+      'message': 'review fix round $round: ${wps.length} fix WP(s): ${wps.map((w) => 'WP ${w.index} ${w.title}').join('; ')}',
+      'round': round,
+    });
+    for (final wp in wps) {
+      ctx.cancel.throwIfCancelled();
+      final r = await executor.execute(wp, perWpGates: perWp, fixAttempts: 1, plan: plan);
+      loop.fixes.add({
+        'round': round,
+        'wp': r.index,
+        'title': r.title,
+        'red': r.red,
+        'stopReason': r.stopReason,
+        'files': wp.writtenFiles,
+        'covers': wp.covers,
+      });
+    }
+    final gateSpec = ctx.bundle.run.stepsOf<GateSpec>().lastOrNull;
+    if (gateSpec == null) {
+      ctx.emit(RunEventType.info, {'message': 'review fix round $round: no gate step in the run - final gates not re-run'});
+      return null;
+    }
+    final override = changedFilesOf;
+    final outcome = await runFinalGates(
+      ctx,
+      gateSpec,
+      changedFilesOf: override,
+      projectRootOf: override == null ? null : executor.projectRootFor,
+    );
+    ctx.blackboard.addAll(outcome.artifacts);
+    ctx.folder.writeArtifacts(ctx.blackboard);
+    ctx.emit(RunEventType.info, {
+      'message': 'review fix round $round: final gates re-run - ${outcome.status.name}: ${outcome.note}',
+      'round': round,
+    });
+    if (outcome.status == StepStatus.failed) {
+      return StepOutcome.failed('final gate re-run after review fix round $round failed: ${outcome.note}');
+    }
+    if (outcome.status != StepStatus.red) _markGatesResolved(ctx, round);
+    return null;
+  }
+
+  static void _markGatesResolved(StepContext ctx, int round) {
+    var changed = false;
+    for (final r in List.of(ctx.state.stepResults)) {
+      if (r.type != 'gate' || r.status != StepStatus.red.name) continue;
+      ctx.state.putStepResult(StepResult(
+        index: r.index,
+        type: r.type,
+        status: StepStatus.succeeded.name,
+        startedAt: r.startedAt,
+        finishedAt: r.finishedAt,
+        note: '${r.note} - resolved by review fix round $round',
+      ));
+      changed = true;
+    }
+    if (changed) ctx.persistState();
+  }
+
+  void _mergeLessons(StepContext ctx, _ReviewPass pass) {
+    ctx.blackboard[InvestigateStep.proposalsKey] = InvestigateStep.mergeProposals(
+      ctx.blackboard[InvestigateStep.proposalsKey],
+      [
+        for (final l in pass.review.lessonCandidates) {'source': 'review', 'kind': 'lesson', 'text': l},
+      ],
+    );
+  }
+
+  void _recordFindings(StepContext ctx, _ReviewPass pass, {required bool accepted}) {
+    final suffix = accepted ? ' (accepted by a human)' : '';
+    for (final f in pass.kept) {
       if (f.isFollowUpWorthy) {
         recordFinding(
           ctx,
-          GateFinding(source: 'review', severity: f.severity, text: '${f.project}: ${f.text}', paths: [f.citation]),
+          GateFinding(
+            source: 'review',
+            severity: f.severity,
+            text: '${f.project}: ${f.text}$suffix',
+            paths: [f.citation],
+          ),
         );
       } else {
         ctx.emit(RunEventType.info, {
@@ -169,44 +586,64 @@ class ReviewStep implements RunStep {
         });
       }
     }
-    for (final s in review.seamConflicts) {
-      recordFinding(ctx, GateFinding(source: 'review', severity: 'major', text: 'seam conflict: $s'));
+    for (final s in pass.review.seamConflicts) {
+      recordFinding(ctx, GateFinding(source: 'review', severity: 'major', text: 'seam conflict: $s$suffix'));
     }
-    for (final r in review.coverage) {
+    for (final r in pass.review.coverage) {
       if (r.isCovered) continue;
       recordFinding(
         ctx,
         GateFinding(
           source: 'review',
           severity: 'major',
-          text: 'decision ${r.decisionId} ${r.status}${r.note.isEmpty ? '' : ': ${r.note}'}',
+          text: 'decision ${r.decisionId} ${r.status}${r.note.isEmpty ? '' : ': ${r.note}'}$suffix',
           paths: r.evidence,
         ),
       );
     }
-    ctx.blackboard[InvestigateStep.proposalsKey] = InvestigateStep.mergeProposals(
-      ctx.blackboard[InvestigateStep.proposalsKey],
-      [
-        for (final l in review.lessonCandidates) {'source': 'review', 'kind': 'lesson', 'text': l},
-      ],
-    );
+  }
 
-    final fixes = <Map<String, Object?>>[];
-    if (spec.autoFix && review.followUps.isNotEmpty) {
-      final perWp = ctx.bundle.run.stepsOf<ImplementSpec>().firstOrNull?.perWpGates ?? const <String>[];
-      for (var i = 0; i < review.followUps.length; i++) {
-        ctx.cancel.throwIfCancelled();
-        final wp = review.followUps[i].withIndex(followUpIndexBase + i + 1);
-        final r = await executor.execute(wp, perWpGates: perWp, fixAttempts: 1);
-        fixes.add({'wp': r.index, 'title': r.title, 'red': r.red, 'stopReason': r.stopReason});
-      }
-    }
-
+  StepOutcome _finish(StepContext ctx, _ReviewPass pass, _Loop loop, String decision) {
+    final review = pass.review;
+    final accepted = !review.passed && decision == 'accept';
+    final stopped = !review.passed && !accepted;
+    _recordFindings(ctx, pass, accepted: accepted);
+    final record = _persist(ctx, pass, loop, decision);
     final gaps = review.coverage.where((r) => !r.isCovered).length;
+    final note =
+        '${review.passed ? 'PASSED' : 'NOT PASSED'}: ${pass.maps.length} mapper(s), ${pass.blockerOrMajor} blocker/major, '
+        '${pass.kept.length - pass.blockerOrMajor} minor, ${review.followUps.length} follow-up(s)'
+        '${review.coverage.isEmpty ? '' : ', ${review.coverage.length - gaps}/${review.coverage.length} decision(s) covered'}'
+        '${loop.round == 0 ? '' : ', ${loop.round} fix round(s) with ${loop.fixes.length} fix WP(s)'}'
+        '${accepted ? ' - accepted by a human' : ''}'
+        '${stopped ? ' - stopped by a human (needs changes)' : ''}';
+    final artifacts = <String, Object?>{reviewKey: record, needsChangesKey: stopped};
+    if (stopped) return StepOutcome.red(note, artifacts: artifacts);
+    return StepOutcome.succeeded(note: note, artifacts: artifacts);
+  }
+
+  static Map<String, Object?> _roundJson(
+    _ReviewPass pass,
+    int round,
+    String decision, {
+    List<Map<String, Object?>> dropped = const [],
+  }) => {
+    'round': round,
+    'passed': pass.review.passed,
+    'verdictReasons': pass.review.verdictReasons,
+    'findings': {'blocker': pass.count('blocker'), 'major': pass.count('major'), 'minor': pass.count('minor')},
+    'followUps': [for (final wp in pass.review.followUps) wp.title],
+    'uncovered': pass.uncovered,
+    'decision': decision,
+    if (dropped.isNotEmpty) 'droppedFiles': dropped,
+  };
+
+  Map<String, Object?> _persist(StepContext ctx, _ReviewPass pass, _Loop loop, String? decision) {
+    final review = pass.review;
     final json = <String, Object?>{
       'passed': review.passed,
       'reducerPassed': review.reducerPassed,
-      'finalGatesRed': gatesRed,
+      'finalGatesRed': pass.gatesRed,
       'failOn': spec.failOn,
       'verdictReasons': review.verdictReasons,
       'verdict': review.verdict,
@@ -217,19 +654,25 @@ class ReviewStep implements RunStep {
       'droppedFollowUps': review.droppedFollowUps,
       'manualTasksToVerify': review.manualTasksToVerify,
       'lessonCandidates': review.lessonCandidates,
-      'mappers': [for (final m in maps) m.toJson()],
-      'autoFix': fixes,
+      'mappers': [for (final m in pass.maps) m.toJson()],
+      'humanDecision': decision,
+      'fixRounds': {'used': loop.round, 'max': loop.maxRounds},
+      'autoFixUsed': loop.autoUsed,
+      'fixes': loop.fixes,
+      'rounds': loop.history,
     };
     ctx.folder.writeJson('review.json', json);
-    ctx.folder.writeText('review.md', _markdown(ctx, review, maps, gatesRed, fixes, coverDecisions, spec.failOn));
-
+    ctx.folder.writeText('review.md', _markdown(ctx, pass, loop, decision, spec.failOn));
     final record = <String, Object?>{
       'passed': review.passed,
       'file': 'review.md',
       'followUps': review.followUps.length,
       'seamConflicts': review.seamConflicts.length,
-      'findings': kept.length,
-      'autoFixed': fixes.length,
+      'findings': pass.kept.length,
+      'fixRounds': loop.round,
+      'fixWps': loop.fixes.length,
+      'humanDecision': decision,
+      'accepted': !review.passed && decision == 'accept',
       'coverage': {
         'decisions': review.coverage.length,
         'uncovered': review.coverage.where((r) => r.isUncovered).length,
@@ -238,14 +681,26 @@ class ReviewStep implements RunStep {
     };
     ctx.blackboard[reviewKey] = record;
     ctx.folder.writeArtifacts(ctx.blackboard);
-    final note =
-        '${review.passed ? 'PASSED' : 'NOT PASSED'}: ${maps.length} mapper(s), $blockerOrMajor blocker/major, '
-        '${kept.length - blockerOrMajor} minor, ${review.followUps.length} follow-up(s)'
-        '${review.coverage.isEmpty ? '' : ', ${review.coverage.length - gaps}/${review.coverage.length} decision(s) covered'}'
-        '${fixes.isEmpty ? '' : ', ${fixes.length} auto-fixed (re-run review to verify)'}';
-    if (review.passed) return StepOutcome.succeeded(note: note, artifacts: {reviewKey: record});
-    return StepOutcome.red(note, artifacts: {reviewKey: record});
+    return record;
   }
+
+  static List<String> _union(List<Iterable<String>> lists) {
+    final out = <String>[];
+    for (final list in lists) {
+      for (final p in list) {
+        if (!out.contains(p)) out.add(p);
+      }
+    }
+    return out;
+  }
+
+  static List<String> _projectsOf(StepContext ctx, List<PlanWorkPackage> wps) => [
+    for (final p in {
+      for (final wp in wps)
+        for (final f in wp.writtenFiles) firstPathSegment(f),
+    })
+      if (ctx.bundle.workspace.project(p) != null) p,
+  ];
 
   Future<List<String>> _touched(StepContext ctx) async {
     final listed = [
@@ -313,22 +768,27 @@ class ReviewStep implements RunStep {
     return sb.toString();
   }
 
-  static String _markdown(
-    StepContext ctx,
-    ReviewReduceOutput review,
-    List<ReviewMapOutput> maps,
-    bool gatesRed,
-    List<Map<String, Object?>> fixes,
-    List<RunDecision> coverDecisions,
-    List<String> failOn,
-  ) {
+  static String _markdown(StepContext ctx, _ReviewPass pass, _Loop loop, String? decision, List<String> failOn) {
+    final review = pass.review;
+    final maps = pass.maps;
+    final coverDecisions = pass.coverDecisions;
     final sb = StringBuffer()
       ..writeln('# Review — ${ctx.folder.runId}')
       ..writeln()
       ..writeln('- Result: ${review.passed ? 'PASSED' : 'NOT PASSED'}')
-      ..writeln('- Final gates: ${gatesRed ? 'red' : 'no red gate'}')
+      ..writeln('- Final gates: ${pass.gatesRed ? 'red' : 'no red gate'}')
       ..writeln('- Fails on: ${failOn.isEmpty ? '(no severity)' : failOn.join(', ')}; uncovered decisions always, partial ones count as major')
-      ..writeln('- Mappers: ${maps.map((m) => m.project).join(', ')}');
+      ..writeln('- Mappers: ${maps.map((m) => m.project).join(', ')}')
+      ..writeln('- Fix rounds: ${loop.round} of ${loop.maxRounds}${loop.autoUsed ? ' (one answered by autoFix)' : ''}');
+    if (!review.passed) {
+      final label = switch (decision) {
+        'accept' => 'accept - the open findings are accepted',
+        'stop' => 'stop - needs changes',
+        'fix' => 'fix - the fix round did not complete',
+        _ => 'pending (review_red escalation)',
+      };
+      sb.writeln('- Human decision: $label');
+    }
     if (review.verdictReasons.isNotEmpty) {
       sb
         ..writeln()
@@ -387,6 +847,23 @@ class ReviewStep implements RunStep {
         }
       }
     }
+    if (!review.passed && decision == 'accept') {
+      sb
+        ..writeln()
+        ..writeln('## Accepted by a human');
+      for (final f in pass.kept.where((f) => f.isFollowUpWorthy)) {
+        sb.writeln(f.toPromptLine());
+      }
+      for (final s in review.seamConflicts) {
+        sb.writeln('- [major] seam conflict: $s');
+      }
+      for (final r in review.coverage.where((r) => !r.isCovered)) {
+        sb.writeln('- [decision] ${r.decisionId} ${r.status}${r.note.isEmpty ? '' : ': ${r.note}'}');
+      }
+      for (final r in review.verdictReasons) {
+        sb.writeln('- reason: $r');
+      }
+    }
     sb
       ..writeln()
       ..writeln('## Follow-up work packages');
@@ -394,12 +871,25 @@ class ReviewStep implements RunStep {
     for (final wp in review.followUps) {
       sb.writeln('- ${wp.title}${wp.files.isEmpty ? '' : ' (files: ${wp.files.join(', ')})'}');
     }
-    if (fixes.isNotEmpty) {
+    if (loop.fixes.isNotEmpty) {
       sb
         ..writeln()
-        ..writeln('## Auto-fix');
-      for (final f in fixes) {
-        sb.writeln('- WP ${f['wp']} ${f['title']}: ${f['red'] == true ? 'RED' : 'green'}');
+        ..writeln('## Fix rounds');
+      for (final f in loop.fixes) {
+        final stop = f['stopReason'] == null ? '' : ' - ${f['stopReason']}';
+        sb.writeln('- round ${f['round']}: WP ${f['wp']} ${f['title']}: ${f['red'] == true ? 'RED' : 'green'}$stop');
+      }
+    }
+    if (loop.history.isNotEmpty) {
+      sb
+        ..writeln()
+        ..writeln('## Review rounds');
+      for (final h in loop.history) {
+        final reasons = _list(h['verdictReasons']);
+        sb.writeln(
+          '- round ${h['round']}: ${h['passed'] == true ? 'PASSED' : 'NOT PASSED'} -> ${h['decision']}'
+          '${reasons.isEmpty ? '' : ' (${reasons.join('; ')})'}',
+        );
       }
     }
     sb

@@ -151,6 +151,9 @@ class WpExecutor extends RunHook {
     return sandbox != null && sandbox.isPrepared;
   }
 
+  /// The worktree root of [project] (override or prepared sandbox).
+  String projectRootFor(String project) => _rootFn(context)(project);
+
   String Function(String) _rootFn(StepContext ctx) {
     final explicit = projectRootOf;
     if (explicit != null) return explicit;
