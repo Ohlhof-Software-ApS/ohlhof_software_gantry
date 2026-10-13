@@ -5,3 +5,4 @@
 pubspec_overrides.yaml
 **/.DS_Store
 .env
+build/
