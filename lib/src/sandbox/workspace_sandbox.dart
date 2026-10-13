@@ -197,4 +197,9 @@ class WorkspaceSandbox extends RunHook {
     final p = _require(name);
     return git.diff(p.root, p.baseCommit, maxChars: maxChars);
   }
+
+  /// Commits exactly [paths] (project-relative) in the worktree of [name];
+  /// every other change stays uncommitted and is reported.
+  Future<CommitResult> commitPaths(String name, String message, Iterable<String> paths) =>
+      git.commitPaths(_require(name).root, message, paths);
 }

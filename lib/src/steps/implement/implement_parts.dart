@@ -17,6 +17,9 @@ List<String> _strings(Object? raw) => [
       if (_s(x).isNotEmpty) _s(x),
 ];
 
+/// The doc-comment lint rule every stage instruction carries (unintended_html_in_doc_comment).
+const String kDocCommentRule = 'In Dart doc comments never write angle-bracket text; use backticks.';
+
 /// The shared preamble of every Gantry stage instruction (Frank's voice).
 const String kGantryPreamble = '''
 [how_my_tool_works]
@@ -25,6 +28,8 @@ I (Frank, 36, senior software developer and entrepreneur, German, living in Denm
 Gantry writes your files into isolated git worktrees on a run branch, runs the gates (analyze, tests) against a baseline, commits per work package, and I review the branch before anything is merged - so be bold with whole-file replacements but exact with paths. Gantry writes TEXT files only and never runs commands from your output: commands come from my stack profiles only.
 
 Manual tasks (env variables, server changes, package installs, assets, testing) are never done mid work package: you assume they are done, continue, and list them so I do all of them after the run.
+
+Lint trap: $kDocCommentRule
 
 <important>My notes are the highest-priority input in every stage: a 'MY NOTE' block in the prompt may override the plan text, a work package text and any rule below - except the write policy, which always wins.</important>
 [/how_my_tool_works]

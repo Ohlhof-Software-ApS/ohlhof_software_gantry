@@ -20,6 +20,17 @@ List<String> _lines(String text) => [
     if (l.trim().isNotEmpty) l.trim(),
 ];
 
+String _cleanRel(String raw) {
+  var s = raw.replaceAll('\\', '/').trim();
+  while (s.startsWith('./')) {
+    s = s.substring(2);
+  }
+  while (s.startsWith('/')) {
+    s = s.substring(1);
+  }
+  return s;
+}
+
 /// A git command that exited non-zero.
 class GitException implements Exception {
   /// Creates the exception.
@@ -61,6 +72,24 @@ class ChangedFile {
 
   @override
   String toString() => '$status $path';
+}
+
+/// The outcome of [GitClient.commitPaths]: what was committed and what stayed uncommitted.
+class CommitResult {
+  /// Creates a commit result.
+  const CommitResult({required this.committed, this.staged = const [], this.otherChanges = const []});
+
+  /// True when a commit was made.
+  final bool committed;
+
+  /// Repository-relative paths that went into the commit.
+  final List<String> staged;
+
+  /// Repository-relative paths with changes that were NOT staged (e.g. lock drift, generated files).
+  final List<String> otherChanges;
+
+  /// JSON representation.
+  Map<String, Object?> toJson() => {'committed': committed, 'staged': staged, 'otherChanges': otherChanges};
 }
 
 /// The outcome of [GitClient.mergeDryRun]; no ref is ever moved.
@@ -259,6 +288,58 @@ class GitClient {
     if (status.trim().isEmpty) return false;
     await run([...kGantryGitIdentity, 'commit', '--no-verify', '-q', '-m', message], cwd: worktree);
     return true;
+  }
+
+  /// Stages exactly [paths] (repository-relative; an existing file is added,
+  /// a missing one is staged as deleted), commits when something is staged
+  /// and reports every other change that stays uncommitted.
+  Future<CommitResult> commitPaths(String worktree, String message, Iterable<String> paths) async {
+    final unique = <String>{
+      for (final p in paths)
+        if (_cleanRel(p).isNotEmpty) _cleanRel(p),
+    };
+    final present = <String>[];
+    final gone = <String>[];
+    for (final p in (unique.toList()..sort())) {
+      final type = FileSystemEntity.typeSync('$worktree/$p', followLinks: false);
+      (type == FileSystemEntityType.notFound ? gone : present).add(p);
+    }
+    if (present.isNotEmpty) await run(['add', '--', ...present], cwd: worktree);
+    if (gone.isNotEmpty) {
+      await run(['rm', '--cached', '--ignore-unmatch', '-q', '--', ...gone], cwd: worktree);
+    }
+    final staged = _lines(
+      await run(['-c', 'core.quotepath=off', 'diff', '--cached', '--name-only'], cwd: worktree),
+    );
+    var committed = false;
+    if (staged.isNotEmpty) {
+      await run([...kGantryGitIdentity, 'commit', '--no-verify', '-q', '-m', message], cwd: worktree);
+      committed = true;
+    }
+    final others = await uncommittedPaths(worktree);
+    return CommitResult(
+      committed: committed,
+      staged: List.unmodifiable(staged),
+      otherChanges: List.unmodifiable(others),
+    );
+  }
+
+  /// Repository-relative paths with uncommitted changes (modified, staged,
+  /// deleted or untracked, not ignored), sorted.
+  Future<List<String>> uncommittedPaths(String worktree) async {
+    final args = ['-c', 'core.quotepath=off', 'status', '--porcelain', '--untracked-files=all'];
+    final r = await raw(args, cwd: worktree);
+    if (!r.isSuccess) throw GitException(args, r.exitCode, r.output, cwd: worktree);
+    final out = <String>{};
+    for (final line in r.output.split('\n')) {
+      if (line.trim().isEmpty || line.length < 4) continue;
+      var p = line.substring(3).trim();
+      final arrow = p.indexOf(' -> ');
+      if (arrow >= 0) p = p.substring(arrow + 4).trim();
+      if (p.length >= 2 && p.startsWith('"') && p.endsWith('"')) p = p.substring(1, p.length - 1);
+      if (p.isNotEmpty) out.add(p);
+    }
+    return out.toList()..sort();
   }
 
   /// Files added/modified/deleted relative to [baseRef], including

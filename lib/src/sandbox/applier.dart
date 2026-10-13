@@ -71,33 +71,75 @@ class SkippedFile {
   Map<String, Object?> toJson() => {'path': path, 'reason': reason};
 }
 
-/// What one apply pass wrote and skipped.
+/// What one apply pass wrote, deleted and skipped.
 class ApplyReport {
   /// Creates a report.
-  const ApplyReport({this.applied = const [], this.skipped = const []});
+  const ApplyReport({
+    this.applied = const [],
+    this.skipped = const [],
+    this.deleted = const [],
+    this.missingDeletes = const [],
+  });
 
   /// Written files.
   final List<AppliedFile> applied;
 
-  /// Refused files.
+  /// Refused files (writes and deletions).
   final List<SkippedFile> skipped;
+
+  /// Project-prefixed paths of the files that were deleted.
+  final List<String> deleted;
+
+  /// Project-prefixed paths requested for deletion that did not exist (a warning).
+  final List<String> missingDeletes;
 
   /// True when at least one file was written.
   bool get wroteAnything => applied.isNotEmpty;
 
-  /// Projects that received at least one file.
-  Set<String> get touchedProjects => {for (final a in applied) a.path.split('/').first};
+  /// True when at least one file was written or deleted.
+  bool get changedAnything => applied.isNotEmpty || deleted.isNotEmpty;
+
+  /// Projects that received at least one written or deleted file.
+  Set<String> get touchedProjects => {
+    for (final a in applied) a.path.split('/').first,
+    for (final d in deleted) d.split('/').first,
+  };
+
+  /// Project to project-relative paths written or deleted (the paths a commit stages).
+  Map<String, List<String>> get pathsByProject {
+    final out = <String, List<String>>{};
+    for (final p in [for (final a in applied) a.path, ...deleted]) {
+      final i = p.indexOf('/');
+      if (i <= 0) continue;
+      final list = out.putIfAbsent(p.substring(0, i), () => <String>[]);
+      final rel = p.substring(i + 1);
+      if (!list.contains(rel)) list.add(rel);
+    }
+    return out;
+  }
 
   /// JSON representation.
   Map<String, Object?> toJson() => {
     'applied': [for (final a in applied) a.toJson()],
     'skipped': [for (final s in skipped) s.toJson()],
+    'deleted': deleted,
+    'missingDeletes': missingDeletes,
   };
 }
 
+class _Target {
+  const _Target(this.project, this.guard, this.rel);
+
+  final ProjectSpec project;
+  final ScopedPathGuard guard;
+  final String rel;
+
+  String get path => '${project.name}/$rel';
+}
+
 /// The only path from model output to disk: `<project>/<rel>` file names
-/// are resolved to the project's worktree and written through a core
-/// ScopedPathGuard (write scopes, manual files and the stack manifest
+/// are resolved to the project's worktree and written (or deleted) through a
+/// core ScopedPathGuard (write scopes, manual files and the stack manifest
 /// read-only, stack write extensions). Skips are reported, never fatal.
 class Applier {
   /// Creates an applier; [projectRootOf] maps a project to its worktree.
@@ -136,65 +178,116 @@ class Applier {
     );
   }
 
-  /// Writes every allowed file of [files]; with [ctx] a files_applied event
-  /// (plus [eventData]) is emitted.
+  (_Target?, String) _resolve(String fileName) {
+    final known = (workspace.projectNames.toList()..sort()).join(', ');
+    var raw = fileName.replaceAll('\\', '/').trim();
+    while (raw.startsWith('./')) {
+      raw = raw.substring(2);
+    }
+    if (raw.isEmpty) return (null, 'empty file name');
+    if (raw.startsWith('/')) {
+      return (null, 'absolute paths are never written - use "<project>/<path inside the project>"');
+    }
+    final idx = raw.indexOf('/');
+    final projectName = idx <= 0 ? raw : raw.substring(0, idx);
+    final project = workspace.project(projectName);
+    if (project == null || idx <= 0) {
+      return (null, 'unknown project "$projectName" - paths start with a project folder (projects: $known)');
+    }
+    final guard = guardFor(project);
+    if (guard == null) return (null, 'unknown stack "${project.stack}" of project ${project.name}');
+    final decision = guard.inspect(raw.substring(idx + 1));
+    if (!decision.isAllowed) return (null, decision.reason);
+    return (_Target(project, guard, decision.normalizedRelativePath), '');
+  }
+
+  /// Writes every allowed file of [files], then deletes every allowed path of
+  /// [deleteFiles] (same guard checks; a missing file is a warning); with
+  /// [ctx] a files_applied event (plus [eventData]) is emitted.
   Future<ApplyReport> apply(
     List<GeneratedFile> files, {
+    List<String> deleteFiles = const <String>[],
     StepContext? ctx,
     Map<String, Object?> eventData = const <String, Object?>{},
   }) async {
     final applied = <AppliedFile>[];
     final skipped = <SkippedFile>[];
+    final deleted = <String>[];
+    final missing = <String>[];
     void skip(String path, String reason) => skipped.add(SkippedFile(path: path, reason: reason));
-    final known = (workspace.projectNames.toList()..sort()).join(', ');
 
     for (final f in files) {
-      var raw = f.fileName.replaceAll('\\', '/').trim();
-      while (raw.startsWith('./')) {
-        raw = raw.substring(2);
-      }
-      if (raw.isEmpty) {
-        skip(f.fileName, 'empty file name');
+      final (target, reason) = _resolve(f.fileName);
+      if (target == null) {
+        skip(f.fileName, reason);
         continue;
       }
-      if (raw.startsWith('/')) {
-        skip(f.fileName, 'absolute paths are never written - use "<project>/<path inside the project>"');
-        continue;
-      }
-      final idx = raw.indexOf('/');
-      final projectName = idx <= 0 ? raw : raw.substring(0, idx);
-      final project = workspace.project(projectName);
-      if (project == null || idx <= 0) {
-        skip(f.fileName, 'unknown project "$projectName" - paths start with a project folder (projects: $known)');
-        continue;
-      }
-      final guard = guardFor(project);
-      if (guard == null) {
-        skip(f.fileName, 'unknown stack "${project.stack}" of project ${project.name}');
-        continue;
-      }
-      final decision = guard.inspect(raw.substring(idx + 1));
-      if (!decision.isAllowed) {
-        skip(f.fileName, decision.reason);
-        continue;
-      }
-      final rel = decision.normalizedRelativePath;
-      final created = !File('${guard.root}/$rel').existsSync();
+      final created = !File('${target.guard.root}/${target.rel}').existsSync();
       try {
-        await guard.write(rel, f.code);
-        applied.add(AppliedFile(path: '${project.name}/$rel', created: created, lines: f.lineCount));
+        await target.guard.write(target.rel, f.code);
+        applied.add(AppliedFile(path: target.path, created: created, lines: f.lineCount));
       } catch (error) {
         skip(f.fileName, 'write failed: $error');
       }
     }
 
-    final report = ApplyReport(applied: List.unmodifiable(applied), skipped: List.unmodifiable(skipped));
-    ctx?.emit(RunEventType.filesApplied, {
-      ...eventData,
-      'message': '${applied.length} file(s) written, ${skipped.length} skipped',
-      'applied': [for (final a in applied) a.toJson()],
-      'skipped': [for (final s in skipped) s.toJson()],
-    });
+    final written = {for (final a in applied) a.path};
+    final seen = <String>{};
+    for (final raw in deleteFiles) {
+      final (target, reason) = _resolve(raw);
+      if (target == null) {
+        skip(raw, 'delete refused: $reason');
+        continue;
+      }
+      final path = target.path;
+      if (!seen.add(path)) continue;
+      if (written.contains(path)) {
+        skip(raw, 'delete refused: the same output also writes this file');
+        continue;
+      }
+      final abs = '${target.guard.root}/${target.rel}';
+      final type = FileSystemEntity.typeSync(abs, followLinks: false);
+      if (type == FileSystemEntityType.notFound) {
+        missing.add(path);
+        continue;
+      }
+      if (type != FileSystemEntityType.file) {
+        skip(raw, 'delete refused: not a regular file');
+        continue;
+      }
+      try {
+        File(abs).deleteSync();
+        deleted.add(path);
+      } catch (error) {
+        skip(raw, 'delete failed: $error');
+      }
+    }
+
+    final report = ApplyReport(
+      applied: List.unmodifiable(applied),
+      skipped: List.unmodifiable(skipped),
+      deleted: List.unmodifiable(deleted),
+      missingDeletes: List.unmodifiable(missing),
+    );
+    if (ctx != null) {
+      for (final m in missing) {
+        ctx.emit(RunEventType.warning, {
+          ...eventData,
+          'message': 'deletion of $m requested, but the file does not exist',
+          'path': m,
+        });
+      }
+      ctx.emit(RunEventType.filesApplied, {
+        ...eventData,
+        'message':
+            '${applied.length} file(s) written, ${deleted.length} deleted, ${skipped.length} skipped'
+            '${missing.isEmpty ? '' : ', ${missing.length} deletion(s) of missing files'}',
+        'applied': [for (final a in applied) a.toJson()],
+        'skipped': [for (final s in skipped) s.toJson()],
+        'deleted': deleted,
+        'missingDeletes': missing,
+      });
+    }
     return report;
   }
 }
