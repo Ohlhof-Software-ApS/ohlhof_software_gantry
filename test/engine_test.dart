@@ -374,6 +374,71 @@ void main() {
     expect(folder.readState()!.waitingEscalationId, isNull);
   });
 
+  test('an answer with text becomes decision a1 in later prompts and the report, once across a resume', () async {
+    final bundle = await fx.load();
+    const answerText = 'keep the public API stable';
+    Escalation question() => const Escalation(
+      escalationClass: EscalationClass.contractChange,
+      question: 'May the public API change?',
+      options: [
+        EscalationOption(id: 'yes', label: 'Yes', consequence: 'the API changes'),
+        EscalationOption(id: 'no', label: 'No', consequence: 'the WP is re-scoped'),
+      ],
+      recommendation: 'no',
+      signature: 'contract:public-api',
+    );
+    _FnStep escalating() => _FnStep('investigate', (ctx) async {
+      await ctx.escalate(question());
+      return const StepOutcome.succeeded();
+    });
+    _FnStep prompting() => _FnStep('triage', (ctx) async {
+      final input = 'Decide what to do.\n${renderDecisionBlock(ctx.decisions)}';
+      await ctx.stageRunner('triage').execute(stage: 'triage', part: _Part(), input: input);
+      return const StepOutcome.succeeded();
+    });
+
+    final provider = FakeProvider('claude', [
+      {'summary': 'ok'},
+    ]);
+    final engine = _engine(bundle, [escalating(), prompting()], provider: provider);
+    final folder = await engine.prepare(fx.home);
+    final running = engine.execute(folder);
+    final escalation = await _answerNext(folder, EscalationClass.contractChange, 'yes', text: answerText);
+    expect(await running, RunStatus.succeeded);
+
+    final input = provider.requests.single.input;
+    expect(input, contains('[a1]'));
+    expect(input, contains(answerText));
+
+    final state = folder.readState()!;
+    final recorded = state.decisions.where((d) => d.fromAnswer).toList();
+    expect(recorded, hasLength(1));
+    expect(recorded.single.id, 'a1');
+    expect(recorded.single.source, escalation.id);
+    expect(recorded.single.text, contains(answerText));
+    expect(File(folder.reportPath).readAsStringSync(), contains(answerText));
+
+    state.currentStepIndex = 0;
+    state.stepResults.clear();
+    state.status = RunStatus.interrupted;
+    folder.writeState(state);
+
+    final reopened = await RunFolder.open(fx.home, folder.runId);
+    final provider2 = FakeProvider('claude', [
+      {'summary': 'again'},
+    ]);
+    final resumed = _engine(bundle, [escalating(), prompting()], provider: provider2);
+    expect(await resumed.execute(reopened), RunStatus.succeeded);
+
+    final resumedInput = provider2.requests.single.input;
+    expect('[a1]'.allMatches(resumedInput), hasLength(1));
+    expect(resumedInput, isNot(contains('[a2]')));
+    expect(resumedInput, contains(answerText));
+    final after = reopened.readState()!.decisions.where((d) => d.fromAnswer).toList();
+    expect(after.map((d) => d.id), ['a1']);
+    expect(EscalationStore(reopened).list(), hasLength(1));
+  });
+
   test('cost fuse escalates; continue raises the fuse to the next multiple', () async {
     fx.write('workspaces/eng/runs/engine.run.yaml', _runFuse3x);
     final bundle = await fx.load();

@@ -187,7 +187,9 @@ class StepContext {
   /// Hands [escalation] to a human and waits for the answer: status
   /// waiting_human (active time paused), needs_you notification, polling
   /// answers/, then running again. A known signature returns its stored
-  /// answer without asking. Throws [RunCancelled] when cancelled while waiting.
+  /// answer without asking. Every answer with text (fresh or reused) is
+  /// recorded once per escalation id as an answer decision `aN` and the
+  /// state is persisted. Throws [RunCancelled] when cancelled while waiting.
   Future<EscalationAnswer> escalate(Escalation escalation) async {
     cancel.throwIfCancelled();
     final signature = escalation.signature.trim();
@@ -202,6 +204,8 @@ class StepContext {
           'signature': signature,
           'reused': true,
         });
+        final id = known.escalationId.trim().isNotEmpty ? known.escalationId.trim() : 'signature:$signature';
+        _recordAnswerDecision(escalation, id, known);
         return known;
       }
     }
@@ -243,7 +247,29 @@ class StepContext {
       'signature': signature,
       'reused': false,
     });
+    _recordAnswerDecision(stored, stored.id, answer);
     return answer;
+  }
+
+  /// Records [answer] to [escalation] as an answer decision (deduped by
+  /// [escalationId], nothing for an empty text) and persists the state when
+  /// a new decision was added.
+  void _recordAnswerDecision(Escalation escalation, String escalationId, EscalationAnswer answer) {
+    final before = state.decisions.length;
+    final decision = state.recordAnswerDecision(
+      escalationClass: escalation.escalationClass,
+      escalationId: escalationId,
+      question: escalation.question,
+      optionId: answer.optionId,
+      text: answer.text,
+    );
+    if (decision == null || state.decisions.length == before) return;
+    emit(RunEventType.info, {
+      'message': 'recorded answer decision ${decision.id} from $escalationId',
+      'decisionId': decision.id,
+      'escalationId': escalationId,
+    });
+    persistState();
   }
 
   /// Escalates while the cost fuse is tripped: `continue` raises the fuse to
