@@ -32,8 +32,11 @@ class _FakeGit extends GitClient {
 }
 
 class _Api {
-  _Api(this.log, List<String> statuses, {this.result = const {'status': 'passed', 'exitCode': 0, 'logTail': 'All tests passed!'}})
-    : statuses = List.of(statuses);
+  _Api(
+    this.log,
+    List<String> statuses, {
+    this.result = const {'status': 'passed', 'exitCode': 0, 'logTail': 'All tests passed!'},
+  }) : statuses = List.of(statuses);
 
   final List<String> log;
   final List<String> statuses;
@@ -65,7 +68,10 @@ class _Api {
             'status': status,
             'artefacts': status == 'finished'
                 ? [
-                    {'name': 'gantry-result.json', 'url': 'https://api.codemagic.io/artifacts/b1/gantry-result.json'},
+                    {
+                      'name': 'gantry-result.json',
+                      'url': 'https://api.codemagic.io/artifacts/b1/gantry-result.json',
+                    },
                   ]
                 : <Object?>[],
           },
@@ -191,67 +197,83 @@ void main() {
       log: (_) {},
     );
 
-    test('polling fallback: run branch pushed before the trigger, artifacts downloaded, branch deleted after', () async {
-      final api = _Api(log, ['building', 'finished']);
-      final runner = make(api, _FakeGit(log));
-      final result = await runner.run(_job, CancelToken());
+    test(
+      'polling fallback: run branch pushed before the trigger, artifacts downloaded, branch deleted after',
+      () async {
+        final api = _Api(log, ['building', 'finished']);
+        final runner = make(api, _FakeGit(log));
+        final result = await runner.run(_job, CancelToken());
 
-      expect(result.status, RunnerStatus.passed, reason: result.log);
-      expect(result.exitCode, 0);
-      expect(log, [
-        'push /repos/app gantry/r1:refs/heads/gantry/r1',
-        'trigger',
-        'poll',
-        'poll',
-        'download',
-        'delete /repos/app gantry/r1',
-      ]);
-      expect(clock.difference(start), const Duration(minutes: 2));
-      expect(api.headers.first[CodemagicApi.authHeader], 'cm-token-123');
+        expect(result.status, RunnerStatus.passed, reason: result.log);
+        expect(result.exitCode, 0);
+        expect(log, [
+          'push /repos/app gantry/r1:refs/heads/gantry/r1',
+          'trigger',
+          'poll',
+          'poll',
+          'download',
+          'delete /repos/app gantry/r1',
+        ]);
+        expect(clock.difference(start), const Duration(minutes: 2));
+        expect(api.headers.first[CodemagicApi.authHeader], 'cm-token-123');
 
-      final body = api.triggers.single;
-      expect(body['appId'], 'app-1');
-      expect(body['workflowId'], 'gantry-gate');
-      expect(body['branch'], 'gantry/r1');
-      final vars = (body['environment'] as Map)['variables'] as Map;
-      expect(vars.keys, unorderedEquals(['GANTRY_RUN_ID', 'GANTRY_JOB']));
-      expect(vars['GANTRY_RUN_ID'], 'r1');
-      final job = CodemagicRunner.decodeJob(vars['GANTRY_JOB'] as String);
-      expect(job['jobId'], 'gate_3_app_unit');
-      expect(job['project'], 'app');
-      expect(job['commands'], ['fvm flutter test']);
-      expect(job['artifacts'], ['build/**']);
+        final body = api.triggers.single;
+        expect(body['appId'], 'app-1');
+        expect(body['workflowId'], 'gantry-gate');
+        expect(body['branch'], 'gantry/r1');
+        final vars = (body['environment'] as Map)['variables'] as Map;
+        expect(vars.keys, unorderedEquals(['GANTRY_RUN_ID', 'GANTRY_JOB']));
+        expect(vars['GANTRY_RUN_ID'], 'r1');
+        final job = CodemagicRunner.decodeJob(vars['GANTRY_JOB'] as String);
+        expect(job['jobId'], 'gate_3_app_unit');
+        expect(job['project'], 'app');
+        expect(job['commands'], ['fvm flutter test']);
+        expect(job['artifacts'], ['build/**']);
 
-      expect(result.artifacts, ['gates/gate_3_app_unit/gantry-result.json']);
-      expect(File('$home/runs/r1/gates/gate_3_app_unit/gantry-result.json').existsSync(), isTrue);
-      expect(result.log, contains('All tests passed!'));
-    });
+        expect(result.artifacts, ['gates/gate_3_app_unit/gantry-result.json']);
+        expect(File('$home/runs/r1/gates/gate_3_app_unit/gantry-result.json').existsSync(), isTrue);
+        expect(result.log, contains('All tests passed!'));
+      },
+    );
 
-    test('callback fast path: callback variables sent, the callback file ends the wait without a poll delay', () async {
-      File('$home/runs/r1/callback_token').writeAsStringSync('tok-abc');
-      File('$home/runs/r1/callbacks/gate_3_app_unit.json')
-        ..parent.createSync(recursive: true)
-        ..writeAsStringSync(
-          jsonEncode({
-            'jobId': 'gate_3_app_unit',
-            'receivedAt': '2030-01-01T00:00:00Z',
-            'body': {'runId': 'r1', 'jobId': 'gate_3_app_unit', 'status': 'failed', 'exitCode': 1, 'logTail': 'boom'},
-          }),
+    test(
+      'callback fast path: callback variables sent, the callback file ends the wait without a poll delay',
+      () async {
+        File('$home/runs/r1/callback_token').writeAsStringSync('tok-abc');
+        File('$home/runs/r1/callbacks/gate_3_app_unit.json')
+          ..parent.createSync(recursive: true)
+          ..writeAsStringSync(
+            jsonEncode({
+              'jobId': 'gate_3_app_unit',
+              'receivedAt': '2030-01-01T00:00:00Z',
+              'body': {
+                'runId': 'r1',
+                'jobId': 'gate_3_app_unit',
+                'status': 'failed',
+                'exitCode': 1,
+                'logTail': 'boom',
+              },
+            }),
+          );
+        final api = _Api(
+          log,
+          ['finished'],
+          result: {'status': 'failed', 'exitCode': 1, 'logTail': 'test failed: boom'},
         );
-      final api = _Api(log, ['finished'], result: {'status': 'failed', 'exitCode': 1, 'logTail': 'test failed: boom'});
-      final runner = make(api, _FakeGit(log), publicUrl: 'https://gantry.example.dk/');
-      final result = await runner.run(_job, CancelToken());
+        final runner = make(api, _FakeGit(log), publicUrl: 'https://gantry.example.dk/');
+        final result = await runner.run(_job, CancelToken());
 
-      final vars = (api.triggers.single['environment'] as Map)['variables'] as Map;
-      expect(vars['GANTRY_CALLBACK_URL'], 'https://gantry.example.dk/callbacks/codemagic/gate_3_app_unit');
-      expect(vars['GANTRY_CALLBACK_TOKEN'], 'tok-abc');
-      expect(result.status, RunnerStatus.failed);
-      expect(result.exitCode, 1);
-      expect(result.log, contains('test failed: boom'));
-      expect(api.polls, 1);
-      expect(clock, start);
-      expect(log.last, 'delete /repos/app gantry/r1');
-    });
+        final vars = (api.triggers.single['environment'] as Map)['variables'] as Map;
+        expect(vars['GANTRY_CALLBACK_URL'], 'https://gantry.example.dk/callbacks/codemagic/gate_3_app_unit');
+        expect(vars['GANTRY_CALLBACK_TOKEN'], 'tok-abc');
+        expect(result.status, RunnerStatus.failed);
+        expect(result.exitCode, 1);
+        expect(result.log, contains('test failed: boom'));
+        expect(api.polls, 1);
+        expect(clock, start);
+        expect(log.last, 'delete /repos/app gantry/r1');
+      },
+    );
 
     test('timeout is an env_failure; the build is cancelled and the remote branch deleted', () async {
       final api = _Api(log, ['building']);
@@ -286,12 +308,20 @@ void main() {
       );
       final result = await runner.run(_job, cancel);
       expect(result.status, RunnerStatus.cancelled);
-      expect(log, ['push /repos/app gantry/r1:refs/heads/gantry/r1', 'trigger', 'cancel', 'delete /repos/app gantry/r1']);
+      expect(log, [
+        'push /repos/app gantry/r1:refs/heads/gantry/r1',
+        'trigger',
+        'cancel',
+        'delete /repos/app gantry/r1',
+      ]);
     });
 
     test('a push failure is an env_failure and nothing is triggered', () async {
       final api = _Api(log, ['finished']);
-      final result = await make(api, _FakeGit(log, pushError: StateError('rejected'))).run(_job, CancelToken());
+      final result = await make(
+        api,
+        _FakeGit(log, pushError: StateError('rejected')),
+      ).run(_job, CancelToken());
       expect(result.status, RunnerStatus.envFailure);
       expect(result.log, contains('no build triggered'));
       expect(api.triggers, isEmpty);
@@ -306,7 +336,9 @@ void main() {
       final result = await runner.run(_job, CancelToken());
       expect(result.status, RunnerStatus.passed);
       expect(
-        events.any((e) => e.$1 == RunEventType.warning && '${e.$2['message']}'.contains('deleting the remote branch')),
+        events.any(
+          (e) => e.$1 == RunEventType.warning && '${e.$2['message']}'.contains('deleting the remote branch'),
+        ),
         isTrue,
       );
     });
@@ -352,7 +384,7 @@ void main() {
       test('$name.schema.json: draft 2020-12, gantry const 0, required keys match the parser', () {
         final schema = _schema(name);
         expect(schema[r'$schema'], 'https://json-schema.org/draft/2020-12/schema');
-        expect((schema['properties'] as Map)['gantry'], {'const': 0});
+        expect((schema['properties'] as Map)['gantry'], containsPair('const', 0));
         final required = List<String>.from((schema['required'] as List?) ?? const []);
         expect(required, unorderedEquals(_requiredKeys[name]!));
 
