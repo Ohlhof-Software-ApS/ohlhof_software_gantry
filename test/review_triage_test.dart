@@ -54,6 +54,10 @@ steps:
   - report
 ''';
 
+final _runNoFix = _run.replaceFirst('  - review: {}', '  - review: {fixRounds: 0}');
+
+final _runAutoFix = _run.replaceFirst('  - review: {}', '  - review: {autoFix: true}');
+
 const _plan = '''
 {
   "gantry": 0,
@@ -149,10 +153,10 @@ class _Fx {
     f.writeAsStringSync(content);
   }
 
-  Future<ConfigBundle> load() {
+  Future<ConfigBundle> load({String? run}) {
     write('config/machine/machine.yaml', _machine(home));
     write('config/workspaces/hello/workspace.yaml', _workspace);
-    write('config/workspaces/hello/runs/rt.run.yaml', _run);
+    write('config/workspaces/hello/runs/rt.run.yaml', run ?? _run);
     write('config/workspaces/hello/plans/hello.plan.json', _plan);
     return ConfigBundle.load(
       configRoot: '$root/config',
@@ -221,6 +225,59 @@ Map<String, Object?> _wp(String title) => {
   'manualTasks': <Object?>[],
 };
 
+const Map<String, Object?> _blankFinding = {
+  'severity': 'major',
+  'text': 'greeting ignores blank names',
+  'path': 'hello_pkg/lib/src/greeting.dart',
+  'citation': 'hello_pkg/lib/src/greeting.dart:2',
+};
+
+Map<String, Object?> _mapper(List<Map<String, Object?>> findings) => {
+  'findings': findings,
+  'assumptionsAboutOtherModules': <Object?>[],
+  'summary': 'reviewed',
+};
+
+Map<String, Object?> _reducer({required bool passed, List<Map<String, Object?>> followUps = const []}) => {
+  'verdict': passed ? 'all good' : 'one major gap',
+  'passed': passed ? 1 : 0,
+  'seamConflicts': <Object?>[],
+  'followUpWorkPackages': followUps,
+  'manualTasksToVerify': <Object?>[],
+  'lessonCandidates': <Object?>[],
+};
+
+const Map<String, Object?> _implementFix = {
+  'files': [
+    {'fileName': 'hello_pkg/lib/src/greeting.dart', 'code': _greeting},
+  ],
+  'manualTasks': <Object?>[],
+  'newDependencies': <Object?>[],
+  'summary': 'fixed',
+};
+
+List<Object> _fixPathResponses() => [
+  _mapper([_blankFinding]),
+  _reducer(passed: false, followUps: [_wp('[major] handle blank names')]),
+  _implementFix,
+  _mapper(const []),
+  _reducer(passed: true),
+];
+
+void _answer(StepContext ctx, int n, String option) => ctx.escalations.writeAnswer(
+  EscalationAnswer(escalationId: '${ctx.folder.runId}.e$n', optionId: option, at: DateTime.now()),
+);
+
+void _redReviewSetup(StepContext ctx, {bool gatesRed = false}) {
+  ctx.blackboard
+    ..['touchedProjects'] = ['hello_pkg']
+    ..['finalGates'] = [(gatesRed ? _red : _green).toJson(includeTail: false)]
+    ..['finalGatesRed'] = gatesRed;
+}
+
+Future<List<ChangedFile>> _changed(String project) async =>
+    project == 'hello_pkg' ? const [ChangedFile(path: 'lib/src/greeting.dart', status: 'modified')] : const <ChangedFile>[];
+
 void main() {
   late Directory tmp;
   late String root;
@@ -286,10 +343,8 @@ void main() {
       },
     ]);
     final ctx = await fx.context(bundle, provider);
-    ctx.blackboard
-      ..['touchedProjects'] = ['hello_pkg']
-      ..['finalGates'] = [_red.toJson(includeTail: false)]
-      ..['finalGatesRed'] = true;
+    _redReviewSetup(ctx, gatesRed: true);
+    _answer(ctx, 1, 'stop');
     final step = ReviewStep(bundle.run.stepsOf<ReviewSpec>().single, diffOf: (p) async => 'diff --git a/x b/x\n+greeting');
     final outcome = await step.run(ctx);
 
@@ -300,9 +355,14 @@ void main() {
     expect(provider.requests.last.files, isEmpty);
     expect(provider.requests.last.input, contains('RED'));
 
+    final escalation = ctx.escalations.list().single;
+    expect(escalation.escalationClass, EscalationClass.reviewRed);
+    expect(escalation.options.map((o) => o.id), ['accept', 'stop']);
+
     final review = ctx.folder.readJson('review.json') as Map;
     expect(review['passed'], isFalse);
     expect(review['followUpWorkPackages'] as List, isEmpty);
+    expect(review['humanDecision'], 'stop');
     expect((review['toolNotes'] as List).join(' '), contains('NOT PASSED'));
     expect(File('${ctx.folder.path}/review.md').readAsStringSync(), contains('NOT PASSED'));
 
@@ -324,32 +384,12 @@ void main() {
   test('review: follow-ups survive only for blocker/major findings with a severity prefix', () async {
     final bundle = await fx.load();
     final provider = FakeProvider('claude', [
-      {
-        'findings': [
-          {
-            'severity': 'major',
-            'text': 'greeting ignores blank names',
-            'path': 'hello_pkg/lib/src/greeting.dart',
-            'citation': 'hello_pkg/lib/src/greeting.dart:2',
-          },
-        ],
-        'assumptionsAboutOtherModules': <Object?>[],
-        'summary': 'one gap',
-      },
-      {
-        'verdict': 'one major gap',
-        'passed': 0,
-        'seamConflicts': <Object?>[],
-        'followUpWorkPackages': [_wp('[major] handle blank names'), _wp('polish wording')],
-        'manualTasksToVerify': <Object?>[],
-        'lessonCandidates': <Object?>[],
-      },
+      _mapper([_blankFinding]),
+      _reducer(passed: false, followUps: [_wp('[major] handle blank names'), _wp('polish wording')]),
     ]);
     final ctx = await fx.context(bundle, provider);
-    ctx.blackboard
-      ..['touchedProjects'] = ['hello_pkg']
-      ..['finalGates'] = [_green.toJson(includeTail: false)]
-      ..['finalGatesRed'] = false;
+    _redReviewSetup(ctx);
+    _answer(ctx, 1, 'stop');
     final outcome = await ReviewStep(bundle.run.stepsOf<ReviewSpec>().single, diffOf: (p) async => 'diff').run(ctx);
 
     expect(outcome.status, StepStatus.red);
@@ -361,6 +401,178 @@ void main() {
     final findings = ctx.blackboard['findings'] as List;
     expect((findings.single as Map)['source'], 'review');
     expect((findings.single as Map)['severity'], 'major');
+    expect(ctx.escalations.list().single.options.map((o) => o.id), ['fix', 'accept', 'stop']);
+  });
+
+  test('review_red fix: follow-ups run as fix WPs, the final gates re-run and the review runs again', () async {
+    final bundle = await fx.load();
+    final provider = FakeProvider('claude', _fixPathResponses());
+    final gates = _FakeGates(bundle.machine, const [_green, _green]);
+    final commits = <String>[];
+    final ctx = await fx.context(bundle, provider, gates: gates, commits: commits);
+    _redReviewSetup(ctx);
+    _answer(ctx, 1, 'fix');
+    final step = ReviewStep(
+      bundle.run.stepsOf<ReviewSpec>().single,
+      diffOf: (p) async => 'diff',
+      changedFilesOf: _changed,
+    );
+    final outcome = await step.run(ctx);
+
+    expect(outcome.status, StepStatus.succeeded, reason: outcome.note);
+    expect(outcome.note, contains('PASSED'));
+    expect(outcome.note, contains('1 fix round(s)'));
+    expect(provider.requests, hasLength(5));
+    expect(provider.requests[2].input, contains('[major] handle blank names'));
+    expect(provider.requests[2].input, contains('greeting ignores blank names'));
+    expect(gates.calls, ['hello_pkg/static', 'hello_pkg/static']);
+    expect(commits.single, contains('WP 201'));
+    final escalation = ctx.escalations.list().single;
+    expect(escalation.escalationClass, EscalationClass.reviewRed);
+    expect(escalation.options.map((o) => o.id), ['fix', 'accept', 'stop']);
+    expect(escalation.recommendation, 'fix');
+    expect(ctx.blackboard['finalGatesRed'], isFalse);
+    expect(outcome.artifacts[ReviewStep.needsChangesKey], isFalse);
+    final review = ctx.folder.readJson('review.json') as Map;
+    expect(review['passed'], isTrue);
+    expect((review['fixRounds'] as Map)['used'], 1);
+    expect((review['fixes'] as List).single, containsPair('wp', 201));
+    expect((review['rounds'] as List).map((r) => (r as Map)['decision']), ['fix', 'passed']);
+  });
+
+  test('review autoFix answers fix once without an escalation', () async {
+    final bundle = await fx.load(run: _runAutoFix);
+    final provider = FakeProvider('claude', _fixPathResponses());
+    final gates = _FakeGates(bundle.machine, const [_green, _green]);
+    final ctx = await fx.context(bundle, provider, gates: gates, commits: <String>[]);
+    _redReviewSetup(ctx);
+    final outcome = await ReviewStep(
+      bundle.run.stepsOf<ReviewSpec>().single,
+      diffOf: (p) async => 'diff',
+      changedFilesOf: _changed,
+    ).run(ctx);
+
+    expect(outcome.status, StepStatus.succeeded, reason: outcome.note);
+    expect(ctx.escalations.list(), isEmpty);
+    expect((ctx.folder.readJson('review.json') as Map)['autoFixUsed'], isTrue);
+  });
+
+  test('review_red accept: the step succeeds and the findings are listed as accepted', () async {
+    final bundle = await fx.load();
+    final provider = FakeProvider('claude', [
+      _mapper([_blankFinding]),
+      _reducer(passed: false, followUps: [_wp('[major] handle blank names')]),
+    ]);
+    final ctx = await fx.context(bundle, provider);
+    _redReviewSetup(ctx);
+    _answer(ctx, 1, 'accept');
+    final outcome = await ReviewStep(bundle.run.stepsOf<ReviewSpec>().single, diffOf: (p) async => 'diff').run(ctx);
+
+    expect(outcome.status, StepStatus.succeeded, reason: outcome.note);
+    expect(outcome.note, contains('accepted by a human'));
+    expect(outcome.artifacts[ReviewStep.needsChangesKey], isFalse);
+    expect(provider.requests, hasLength(2));
+    final review = ctx.folder.readJson('review.json') as Map;
+    expect(review['passed'], isFalse);
+    expect(review['humanDecision'], 'accept');
+    final finding = (ctx.blackboard['findings'] as List).single as Map;
+    expect(finding['text'], contains('accepted by a human'));
+    expect(File('${ctx.folder.path}/review.md').readAsStringSync(), contains('## Accepted by a human'));
+  });
+
+  test('review_red stop: the step stays red and the run ends needs_changes when nothing else is red', () async {
+    final bundle = await fx.load();
+    final provider = FakeProvider('claude', [
+      _mapper([_blankFinding]),
+      _reducer(passed: false, followUps: [_wp('[major] handle blank names')]),
+    ]);
+    final ctx = await fx.context(bundle, provider);
+    _redReviewSetup(ctx);
+    _answer(ctx, 1, 'stop');
+    final outcome = await ReviewStep(bundle.run.stepsOf<ReviewSpec>().single, diffOf: (p) async => 'diff').run(ctx);
+
+    expect(outcome.status, StepStatus.red);
+    expect(outcome.artifacts[ReviewStep.needsChangesKey], isTrue);
+    final reviewRed = StepResult(index: 4, type: 'review', status: 'red', note: outcome.note);
+
+    final needs = computeRunStatus(
+      cancelled: false,
+      aborted: false,
+      results: [reviewRed],
+      blackboard: {...outcome.artifacts, 'finalGatesRed': false},
+    );
+    expect(needs.status, RunStatus.needsChanges);
+    expect(needs.reason, contains('stop'));
+
+    final gatesRed = computeRunStatus(
+      cancelled: false,
+      aborted: false,
+      results: [reviewRed],
+      blackboard: {...outcome.artifacts, 'finalGatesRed': true},
+    );
+    expect(gatesRed.status, RunStatus.failed);
+
+    final otherRed = computeRunStatus(
+      cancelled: false,
+      aborted: false,
+      results: [const StepResult(index: 1, type: 'implement', status: 'red'), reviewRed],
+      blackboard: {...outcome.artifacts},
+    );
+    expect(otherRed.status, RunStatus.failed);
+
+    final plainRed = computeRunStatus(
+      cancelled: false,
+      aborted: false,
+      results: [reviewRed],
+      blackboard: const <String, Object?>{},
+    );
+    expect(plainRed.status, RunStatus.failed);
+    expect(plainRed.reason, 'red outcomes remain');
+  });
+
+  test('review fixRounds 0: no fix option is offered', () async {
+    final bundle = await fx.load(run: _runNoFix);
+    expect(bundle.run.stepsOf<ReviewSpec>().single.fixRounds, 0);
+    final provider = FakeProvider('claude', [
+      _mapper([_blankFinding]),
+      _reducer(passed: false, followUps: [_wp('[major] handle blank names')]),
+    ]);
+    final ctx = await fx.context(bundle, provider);
+    _redReviewSetup(ctx);
+    _answer(ctx, 1, 'stop');
+    final outcome = await ReviewStep(bundle.run.stepsOf<ReviewSpec>().single, diffOf: (p) async => 'diff').run(ctx);
+
+    expect(outcome.status, StepStatus.red);
+    expect(provider.requests, hasLength(2));
+    final escalation = ctx.escalations.list().single;
+    expect(escalation.options.map((o) => o.id), ['accept', 'stop']);
+    expect(escalation.recommendation, 'stop');
+    expect(escalation.context, contains('no fix round left'));
+  });
+
+  test('gate: GateStep behaviour is unchanged and the extracted final gate logic is reusable', () async {
+    final bundle = await fx.load();
+    final spec = bundle.run.stepsOf<GateSpec>().single;
+    final gates = _FakeGates(bundle.machine, const [_red]);
+    final ctx = await fx.context(bundle, FakeProvider('claude', const []), gates: gates);
+
+    final noSandbox = await GateStep(spec).run(ctx);
+    expect(noSandbox.status, StepStatus.failed);
+    expect(noSandbox.note, 'workspace sandbox is not prepared');
+    expect(gates.calls, isEmpty);
+
+    final outcome = await runFinalGates(ctx, spec, changedFilesOf: _changed, projectRootOf: (p) => '$root/ws/$p');
+    expect(outcome.status, StepStatus.red, reason: outcome.note);
+    expect(outcome.note, contains('new signatures in hello_pkg/static'));
+    expect(outcome.artifacts['finalGatesRed'], isTrue);
+    expect(outcome.artifacts['touchedProjects'], ['hello_pkg']);
+    expect(outcome.artifacts['finalGates'] as List, hasLength(1));
+    expect(gates.calls, ['hello_pkg/static']);
+
+    final ctx2 = await fx.context(bundle, FakeProvider('claude', const []));
+    final noRunner = await runFinalGates(ctx2, spec, changedFilesOf: _changed, projectRootOf: (p) => '$root/ws/$p');
+    expect(noRunner.status, StepStatus.failed);
+    expect(noRunner.note, 'no gate runner registered');
   });
 
   test('triage: a mechanical finding executes a fix WP via WpExecutor and re-evaluates the red gate', () async {

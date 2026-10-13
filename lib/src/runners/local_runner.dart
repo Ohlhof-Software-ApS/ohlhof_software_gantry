@@ -64,7 +64,8 @@ List<String> collectArtifacts(String root, List<String> globs, {int limit = 500}
 }
 
 /// Runs job commands sequentially on this machine, stopping at the first
-/// failure. Commands must pass the allowlist (else env_failure).
+/// failure. Commands must pass the allowlist (else env_failure). The result
+/// carries the log tail plus the full output (capped at 2 MB) for parsers.
 class LocalRunner implements Runner {
   /// Creates a local runner.
   const LocalRunner({this.id = 'local', this.shell = const ShellRunner(), required this.allowlist});
@@ -83,12 +84,15 @@ class LocalRunner implements Runner {
     final sw = Stopwatch()..start();
     RunnerResult done(RunnerStatus status, int exitCode, String log) {
       sw.stop();
+      final full = capFullOutput(log);
       return RunnerResult(
         status: status,
         exitCode: exitCode,
         log: tailLog(log),
         artifacts: collectArtifacts(job.workingDirectory, job.artifacts),
         durationMs: sw.elapsedMilliseconds,
+        fullOutput: full.text,
+        outputCapped: full.capped,
       );
     }
 

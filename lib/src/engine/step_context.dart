@@ -2,6 +2,7 @@ import 'package:ohlhof_software_ai_core/routing.dart' show StageRunner;
 
 import '../config/config_bundle.dart';
 import '../config/run_config.dart';
+import '../config/validation.dart' show RunDecision;
 import '../events/run_event.dart';
 import '../events/run_folder.dart';
 import '../notify/run_notifier.dart';
@@ -152,6 +153,10 @@ class StepContext {
   /// The step being executed (null outside steps).
   StepSpec? currentStepSpec;
 
+  /// The binding decisions of the run: run file decisions first, then the
+  /// decisions recorded from human answers (duplicate ids dropped).
+  List<RunDecision> get decisions => state.mergedDecisions(bundle.run.decisions);
+
   /// A StageRunner routed for [role]; every call lands in events.jsonl and calls/.
   StageRunner stageRunner(String role) => _runnerFactory(role, currentStepSpec?.type);
 
@@ -242,24 +247,31 @@ class StepContext {
   }
 
   /// Escalates while the cost fuse is tripped: `continue` raises the fuse to
-  /// the next multiple, anything else stops. Returns false when the run
-  /// must stop. Throws [RunCancelled] when cancelled while waiting.
+  /// the next multiple (of the estimate, or of the USD cap), anything else
+  /// stops. Returns false when the run must stop. Throws [RunCancelled] when
+  /// cancelled while waiting.
   Future<bool> checkCostFuse() async {
     while (cost.isFuseTripped) {
       final multiple = cost.multiplier.toStringAsFixed(1);
+      final usdCap = cost.isUsdCap;
+      final limitLabel = usdCap ? 'the cap of ${formatUsd(cost.fuseLimitUsd)}' : '${multiple}x estimate';
       emit(RunEventType.stopRule, {
-        'message': 'cost fuse tripped: ${formatUsd(cost.spentUsd)} > ${multiple}x estimate',
+        'message': 'cost fuse tripped: ${formatUsd(cost.spentUsd)} > $limitLabel',
         'rule': 'cost_fuse',
         'decision': 'escalate',
         'spentUsd': cost.spentUsd,
         'estimateUsd': cost.estimateUsd,
         'multiplier': cost.multiplier,
         'limitUsd': cost.fuseLimitUsd,
+        'capUsd': cost.capUsd,
       });
       final context = StringBuffer()
         ..writeln(
-          'Spent ${formatUsd(cost.spentUsd)} against an estimate of ${formatUsd(cost.estimateUsd)} '
-          '(fuse at ${multiple}x = ${formatUsd(cost.fuseLimitUsd)}).',
+          usdCap
+              ? 'Spent ${formatUsd(cost.spentUsd)} against an absolute cap of ${formatUsd(cost.fuseLimitUsd)} '
+                    '(estimate ${formatUsd(cost.estimateUsd)}).'
+              : 'Spent ${formatUsd(cost.spentUsd)} against an estimate of ${formatUsd(cost.estimateUsd)} '
+                    '(fuse at ${multiple}x = ${formatUsd(cost.fuseLimitUsd)}).',
         )
         ..writeln()
         ..writeln('Estimate heuristic:');
@@ -269,24 +281,28 @@ class StepContext {
       final answer = await escalate(
         Escalation(
           escalationClass: EscalationClass.costFuse,
-          question:
-              'The run spent ${formatUsd(cost.spentUsd)}, more than ${multiple}x the estimate. '
-              'Continue to the next multiple or stop the run?',
+          question: usdCap
+              ? 'The run spent ${formatUsd(cost.spentUsd)}, more than its cost cap of ${formatUsd(cost.fuseLimitUsd)}. '
+                    'Continue to the next multiple of the cap or stop the run?'
+              : 'The run spent ${formatUsd(cost.spentUsd)}, more than ${multiple}x the estimate. '
+                    'Continue to the next multiple or stop the run?',
           context: context.toString(),
-          options: const [
+          options: [
             EscalationOption(
               id: 'continue',
               label: 'Continue',
-              consequence: 'the fuse moves to the next multiple of the estimate',
+              consequence: usdCap
+                  ? 'the cap moves to the next multiple of the configured USD cap'
+                  : 'the fuse moves to the next multiple of the estimate',
             ),
-            EscalationOption(
+            const EscalationOption(
               id: 'stop',
               label: 'Stop',
               consequence: 'remaining steps are skipped (a report step still runs)',
             ),
           ],
           recommendation: 'stop',
-          signature: 'cost_fuse:$multiple',
+          signature: usdCap ? 'cost_fuse_usd:${cost.fuseLimitUsd.toStringAsFixed(2)}' : 'cost_fuse:$multiple',
         ),
       );
       final choice = (answer.optionId ?? answer.text).trim().toLowerCase();
@@ -301,7 +317,9 @@ class StepContext {
       }
       final raised = cost.raiseFuse();
       emit(RunEventType.stopRule, {
-        'message': 'cost fuse raised to ${raised.toStringAsFixed(1)}x',
+        'message': usdCap
+            ? 'cost fuse raised to ${formatUsd(cost.fuseLimitUsd)} (${raised.toStringAsFixed(1)}x the cap)'
+            : 'cost fuse raised to ${raised.toStringAsFixed(1)}x',
         'rule': 'cost_fuse',
         'decision': 'continue',
         'multiplier': raised,

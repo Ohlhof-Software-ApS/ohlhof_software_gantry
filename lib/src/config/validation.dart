@@ -1,7 +1,8 @@
 /// Shared validation primitives of the Gantry config layer: file-anchored
 /// issues, the result and exception wrappers, a tolerant typed field reader
-/// that records issues instead of throwing, and the duration and
-/// format-version helpers.
+/// that records issues instead of throwing, the duration and
+/// format-version helpers and the binding decisions shared by run files,
+/// plans and run state.
 library;
 
 /// The format version every Gantry config file declares as `gantry: 0`.
@@ -12,6 +13,9 @@ final RegExp kSimpleNamePattern = RegExp(r'^[A-Za-z0-9][A-Za-z0-9_.-]*$');
 
 /// Pattern for environment variable names.
 final RegExp kEnvNamePattern = RegExp(r'^[A-Za-z_][A-Za-z0-9_]*$');
+
+/// Pattern for decision ids (`d1`, `auth-mode`, `a3`).
+final RegExp kDecisionIdPattern = RegExp(r'^[a-z][a-z0-9_-]{0,15}$');
 
 /// How bad a [ValidationIssue] is.
 enum IssueSeverity {
@@ -100,6 +104,61 @@ class ConfigException implements Exception {
     final errs = errors;
     return 'ConfigException: ${errs.length} error(s)\n${errs.map((i) => '  $i').join('\n')}';
   }
+}
+
+/// One binding decision: from the run file, the plan or a human answer.
+class RunDecision {
+  /// Creates a decision.
+  const RunDecision({required this.id, required this.text, this.source = ''});
+
+  /// Parses a stored decision.
+  factory RunDecision.fromJson(Map<String, dynamic> json) => RunDecision(
+    id: '${json['id'] ?? ''}',
+    text: '${json['text'] ?? ''}',
+    source: '${json['source'] ?? ''}',
+  );
+
+  /// The decision id (see [kDecisionIdPattern]).
+  final String id;
+
+  /// What was decided.
+  final String text;
+
+  /// Where it came from: '' for the run file, `plan`, or the escalation id of a human answer.
+  final String source;
+
+  /// True when the decision was recorded from an escalation answer.
+  bool get fromAnswer => source.isNotEmpty && source != 'plan';
+
+  /// `- id: text`.
+  String toLine() => '- $id: $text';
+
+  /// JSON representation.
+  Map<String, Object?> toJson() => {'id': id, 'text': text, 'source': source};
+}
+
+/// Parses the optional decision list at [key] of [r] (items `{id, text}`);
+/// invalid or duplicate ids are errors and the item is dropped.
+List<RunDecision> parseDecisionList(FieldReader r, String key, {String source = ''}) {
+  final out = <RunDecision>[];
+  final seen = <String>{};
+  for (final dr in r.mapItems(key)) {
+    dr.warnUnknownKeys(const ['id', 'text']);
+    final id = dr.str('id', required: true);
+    final text = dr.str('text', required: true);
+    if (id == null) continue;
+    if (!kDecisionIdPattern.hasMatch(id)) {
+      dr.error('id', '"$id" is not a valid decision id (lower-case letter first, then up to 15 of a-z 0-9 _ -)');
+      continue;
+    }
+    if (!seen.add(id)) {
+      dr.error('id', 'duplicate decision id "$id"');
+      continue;
+    }
+    if (text == null) continue;
+    out.add(RunDecision(id: id, text: text, source: source));
+  }
+  return out;
 }
 
 /// Short type label for messages.

@@ -3,7 +3,19 @@ import '../../context/surface_map.dart' show normalizeRelPath;
 /// Relevance levels of a dossier file.
 const List<String> kRelevanceLevels = ['high', 'medium', 'low'];
 
+/// How an unmeasured behaviour can be covered without measuring it.
+const List<String> kUnmeasuredCoverage = ['design', 'decision', 'none'];
+
 String _s(Object? v) => v == null || v is Map || v is List ? '' : '$v'.trim();
+
+bool _bool(Object? v, {required bool fallback}) {
+  if (v is bool) return v;
+  if (v is num) return v != 0;
+  final s = _s(v).toLowerCase();
+  if (const ['true', '1', 'yes', 'y'].contains(s)) return true;
+  if (const ['false', '0', 'no', 'n'].contains(s)) return false;
+  return fallback;
+}
 
 List<Map<String, dynamic>> _maps(Object? raw) => [
   if (raw is List)
@@ -76,17 +88,33 @@ class DossierFact {
   Map<String, Object?> toJson() => {'text': text, 'source': source, 'grade': grade};
 }
 
-/// External behaviour nothing in the run has measured.
+/// External behaviour nothing in the run has measured, classified by whether
+/// the code depends on the answer and what covers it.
 class UnmeasuredBehaviour {
-  /// Creates the record.
-  const UnmeasuredBehaviour({required this.behaviour, this.system = '', this.suggestedCapture = ''});
+  /// Creates the record; missing classification defaults to dependent and uncovered.
+  const UnmeasuredBehaviour({
+    required this.behaviour,
+    this.system = '',
+    this.suggestedCapture = '',
+    this.dependsOnAnswer = true,
+    this.coveredBy = 'none',
+    this.reason = '',
+    this.proceeded = false,
+  });
 
-  /// Parses one `unmeasured` entry.
-  factory UnmeasuredBehaviour.fromJson(Map<String, dynamic> json) => UnmeasuredBehaviour(
-    behaviour: _s(json['behaviour']),
-    system: _s(json['system']),
-    suggestedCapture: _s(json['suggestedCapture']),
-  );
+  /// Parses one `unmeasured` entry; missing or unknown fields default to true and none.
+  factory UnmeasuredBehaviour.fromJson(Map<String, dynamic> json) {
+    final covered = _s(json['coveredBy']).toLowerCase();
+    return UnmeasuredBehaviour(
+      behaviour: _s(json['behaviour']),
+      system: _s(json['system']),
+      suggestedCapture: _s(json['suggestedCapture']),
+      dependsOnAnswer: _bool(json['dependsOnAnswer'], fallback: true),
+      coveredBy: kUnmeasuredCoverage.contains(covered) ? covered : 'none',
+      reason: _s(json['reason']),
+      proceeded: json['proceeded'] == true,
+    );
+  }
 
   /// The behaviour.
   final String behaviour;
@@ -97,13 +125,71 @@ class UnmeasuredBehaviour {
   /// How a human could measure it.
   final String suggestedCapture;
 
+  /// True when a different answer would change the code.
+  final bool dependsOnAnswer;
+
+  /// design | decision | none.
+  final String coveredBy;
+
+  /// Why the model classified it this way.
+  final String reason;
+
+  /// True when a human chose to proceed with it as an assumption.
+  final bool proceeded;
+
+  /// True when this item needs a human: the code depends on it, nothing covers it, nobody proceeded.
+  bool get escalates => dependsOnAnswer && coveredBy == 'none' && !proceeded;
+
+  /// True when this item is recorded as an assumption instead of escalated.
+  bool get isAssumption => !escalates;
+
+  /// A copy marked as proceeded by a human.
+  UnmeasuredBehaviour asProceeded() => UnmeasuredBehaviour(
+    behaviour: behaviour,
+    system: system,
+    suggestedCapture: suggestedCapture,
+    dependsOnAnswer: dependsOnAnswer,
+    coveredBy: coveredBy,
+    reason: reason,
+    proceeded: true,
+  );
+
+  /// Why it is not escalated, in words.
+  String get coverageLabel {
+    if (proceeded) return 'proceeded as an assumption by a human';
+    if (coveredBy == 'none') return 'no code depends on the answer (covered by none)';
+    return 'covered by $coveredBy';
+  }
+
   /// One markdown line.
   String toLine() =>
       '- $behaviour${system.isEmpty ? '' : ' ($system)'}'
       '${suggestedCapture.isEmpty ? '' : ' — suggested capture: $suggestedCapture'}';
 
+  /// One markdown line of the assumptions section.
+  String assumptionLine() =>
+      '- $behaviour${system.isEmpty ? '' : ' ($system)'} — $coverageLabel${reason.isEmpty ? '' : ': $reason'}';
+
   /// JSON representation.
-  Map<String, Object?> toJson() => {'behaviour': behaviour, 'system': system, 'suggestedCapture': suggestedCapture};
+  Map<String, Object?> toJson() => {
+    'behaviour': behaviour,
+    'system': system,
+    'suggestedCapture': suggestedCapture,
+    'dependsOnAnswer': dependsOnAnswer,
+    'coveredBy': coveredBy,
+    'reason': reason,
+    'proceeded': proceeded,
+  };
+
+  /// JSON of the assumptions list entry.
+  Map<String, Object?> assumptionJson() => {
+    'behaviour': behaviour,
+    'system': system,
+    'dependsOnAnswer': dependsOnAnswer,
+    'coveredBy': coveredBy,
+    'reason': reason,
+    'proceeded': proceeded,
+  };
 }
 
 /// The result of an investigation: what the implement step can rely on.
@@ -157,7 +243,7 @@ class Dossier {
   /// What can break.
   final List<String> risks;
 
-  /// Unmeasured external behaviour.
+  /// Every unmeasured external behaviour (escalating ones and assumptions).
   final List<UnmeasuredBehaviour> unmeasured;
 
   /// Engine and model notes.
@@ -175,6 +261,18 @@ class Dossier {
   /// True when a human chose to proceed with unmeasured behaviour as assumptions.
   final bool proceededAsAssumed;
 
+  /// Unmeasured items the code depends on and nothing covers.
+  List<UnmeasuredBehaviour> get escalating => [
+    for (final u in unmeasured)
+      if (u.escalates) u,
+  ];
+
+  /// Unmeasured items recorded as assumptions (not escalated).
+  List<UnmeasuredBehaviour> get assumptions => [
+    for (final u in unmeasured)
+      if (u.isAssumption) u,
+  ];
+
   /// True when the dossier carries no content at all.
   bool get isEmpty =>
       files.isEmpty && facts.isEmpty && openQuestions.isEmpty && risks.isEmpty && unmeasured.isEmpty;
@@ -183,6 +281,7 @@ class Dossier {
   Dossier copyWith({
     List<DossierFile>? files,
     List<DossierFact>? facts,
+    List<UnmeasuredBehaviour>? unmeasured,
     List<String>? notes,
     int? rounds,
     String? stopReason,
@@ -194,7 +293,7 @@ class Dossier {
     facts: facts ?? this.facts,
     openQuestions: openQuestions,
     risks: risks,
-    unmeasured: unmeasured,
+    unmeasured: unmeasured ?? this.unmeasured,
     notes: notes ?? this.notes,
     rounds: rounds ?? this.rounds,
     stopReason: stopReason ?? this.stopReason,
@@ -205,13 +304,15 @@ class Dossier {
   /// A copy with [note] appended.
   Dossier withNote(String note) => copyWith(notes: [...notes, note]);
 
-  /// A copy where every unmeasured behaviour is an explicit assumption.
+  /// A copy where every escalating unmeasured behaviour becomes an explicit assumption.
   Dossier proceedAsAssumed() => copyWith(
     facts: [
       ...facts,
       for (final u in unmeasured)
-        DossierFact(text: 'ASSUMED, never measured: ${u.behaviour}', source: u.system, grade: 'assumed'),
+        if (u.escalates)
+          DossierFact(text: 'ASSUMED, never measured: ${u.behaviour}', source: u.system, grade: 'assumed'),
     ],
+    unmeasured: [for (final u in unmeasured) u.escalates ? u.asProceeded() : u],
     proceededAsAssumed: true,
     notes: [...notes, 'A human chose proceed: the unmeasured behaviour is treated as assumptions.'],
   );
@@ -237,10 +338,18 @@ class Dossier {
         sb.writeln('- [${f.grade}] ${f.text}${f.source.isEmpty ? '' : ' (source: ${f.source})'}');
       }
     }
-    if (unmeasured.isNotEmpty) {
-      sb.writeln('Unmeasured external behaviour (never guess it${proceededAsAssumed ? '; proceeding as assumptions' : ''}):');
-      for (final u in unmeasured) {
+    final open = escalating;
+    if (open.isNotEmpty) {
+      sb.writeln('Unmeasured external behaviour the code depends on (never guess it):');
+      for (final u in open) {
         sb.writeln(u.toLine());
+      }
+    }
+    final assumed = assumptions;
+    if (assumed.isNotEmpty) {
+      sb.writeln('Assumptions (not escalated):');
+      for (final u in assumed) {
+        sb.writeln(u.assumptionLine());
       }
     }
     if (openQuestions.isNotEmpty) {
@@ -264,6 +373,7 @@ class Dossier {
     'files': [for (final f in files) f.path],
     'facts': [for (final f in facts) f.toJson()],
     'unmeasured': [for (final u in unmeasured) u.toJson()],
+    'assumptions': [for (final u in assumptions) u.assumptionJson()],
     'openQuestions': openQuestions,
     'risks': risks,
     'summary': summary(),
@@ -278,6 +388,7 @@ class Dossier {
     'openQuestions': openQuestions,
     'risks': risks,
     'unmeasured': [for (final u in unmeasured) u.toJson()],
+    'assumptions': [for (final u in assumptions) u.assumptionJson()],
     'notes': notes,
     'rounds': rounds,
     'stopReason': stopReason,
@@ -315,7 +426,8 @@ class Dossier {
     section('Facts relied on', [
       for (final f in facts) '- [${f.grade}] ${f.text}${f.source.isEmpty ? '' : ' — source: ${f.source}'}',
     ]);
-    section('Unmeasured external behaviour', [for (final u in unmeasured) u.toLine()]);
+    section('Unmeasured external behaviour', [for (final u in escalating) u.toLine()]);
+    section('Assumptions (not escalated)', [for (final u in assumptions) u.assumptionLine()]);
     section('Open questions', [for (final q in openQuestions) '- $q']);
     section('Risks', [for (final r in risks) '- $r']);
     section('Notes', [for (final n in notes) '- $n']);

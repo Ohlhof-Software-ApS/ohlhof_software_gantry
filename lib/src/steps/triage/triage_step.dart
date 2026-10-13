@@ -147,6 +147,7 @@ class TriageStep implements RunStep {
         contextExplanation: slice.explanation,
         dossierSummary: WpExecutor.dossierSummary(ctx.blackboard),
         escalate: spec.escalate,
+        decisions: ctx.decisions,
       );
 
       TriageOutput output;

@@ -3,6 +3,8 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:ohlhof_software_ai_core/call.dart';
+import 'package:ohlhof_software_ai_core/failures.dart';
+import 'package:ohlhof_software_ai_core/providers.dart' show StructuredProvider;
 import 'package:ohlhof_software_ai_core/schema.dart';
 import 'package:ohlhof_software_gantry/gantry.dart';
 import 'package:test/test.dart';
@@ -20,6 +22,9 @@ providers:
   claude:
     kind: anthropic
     keyEnv: GANTRY_TEST_CLAUDE_KEY
+  backup:
+    kind: openai
+    keyEnv: GANTRY_TEST_BACKUP_KEY
 toolchains:
   dart: fvm dart
 prices:
@@ -51,6 +56,21 @@ steps:
       maxRounds: 1
   - triage: {}
   - report
+''';
+
+const _runFuse3x = '${_run}stopRules: {costFuse: 3x_estimate}\n';
+
+const _runFuseUsd = '${_run}stopRules: {costFuse: 2usd}\n';
+
+const _runReview = '''
+gantry: 0
+run: engine review test
+intent: Exercise the review wiring.
+workspace: eng
+routing:
+  default: "claude:claude-opus-5-5"
+steps:
+  - review: {}
 ''';
 
 class _Fixture {
@@ -118,11 +138,19 @@ class _RecordingNotifier implements RunNotifier {
   Future<void> notify(String kind, RunState state, String summary) async => kinds.add(kind);
 }
 
-RunEngine _engine(ConfigBundle bundle, List<RunStep> steps, {FakeProvider? provider, RunNotifier? notifier}) {
+RunEngine _engine(
+  ConfigBundle bundle,
+  List<RunStep> steps, {
+  FakeProvider? provider,
+  RunNotifier? notifier,
+  Map<String, StructuredProvider> extraProviders = const {},
+  ServiceRegistry? services,
+}) {
   return RunEngine(
     bundle: bundle,
     registry: _TestRegistry({for (final s in steps) s.type: s}),
-    providers: {'claude': provider ?? FakeProvider('claude', const [])},
+    services: services,
+    providers: {'claude': provider ?? FakeProvider('claude', const []), ...extraProviders},
     env: _env,
     notifier: notifier,
     escalationPollInterval: const Duration(milliseconds: 20),
@@ -153,7 +181,12 @@ Future<T> _eventually<T extends Object>(T? Function() probe, {Duration timeout =
   }
 }
 
-Future<Escalation> _answerNext(RunFolder folder, String escalationClass, String optionId) async {
+Future<Escalation> _answerNext(
+  RunFolder folder,
+  String escalationClass,
+  String optionId, {
+  String text = 'test answer',
+}) async {
   final store = EscalationStore(folder);
   final escalation = await _eventually(() {
     for (final e in store.list()) {
@@ -161,7 +194,7 @@ Future<Escalation> _answerNext(RunFolder folder, String escalationClass, String 
     }
     return null;
   });
-  store.writeAnswer(EscalationAnswer(escalationId: escalation.id, optionId: optionId, text: 'test answer', at: DateTime.now()));
+  store.writeAnswer(EscalationAnswer(escalationId: escalation.id, optionId: optionId, text: text, at: DateTime.now()));
   return escalation;
 }
 
@@ -342,6 +375,7 @@ void main() {
   });
 
   test('cost fuse escalates; continue raises the fuse to the next multiple', () async {
+    fx.write('workspaces/eng/runs/engine.run.yaml', _runFuse3x);
     final bundle = await fx.load();
     final provider = FakeProvider('claude', [
       {'summary': 'expensive'},
@@ -365,6 +399,7 @@ void main() {
   });
 
   test('cost fuse escalation answered with stop fails the run', () async {
+    fx.write('workspaces/eng/runs/engine.run.yaml', _runFuse3x);
     final bundle = await fx.load();
     final notifier = _RecordingNotifier();
     final provider = FakeProvider('claude', [
@@ -385,6 +420,193 @@ void main() {
     expect(decisions, ['escalate', 'stop']);
     expect(File(folder.reportPath).readAsStringSync(), contains('Status: failed'));
     expect(notifier.kinds, ['needs_you', 'failed']);
+  });
+
+  test('an absolute USD cost fuse trips independent of the estimate', () async {
+    fx.write('workspaces/eng/runs/engine.run.yaml', _runFuseUsd);
+    final bundle = await fx.load();
+    expect(bundle.run.stopRules.costFuse, const CostFuse.usd(2));
+    final provider = FakeProvider('claude', [
+      {'summary': 'expensive'},
+    ], inputTokens: 1000000, outputTokens: 0);
+    final triage = _okStep('triage');
+    final engine = _engine(bundle, [_aiStep('investigate'), triage], provider: provider);
+    final folder = await engine.prepare(fx.home);
+    expect(folder.readState()!.fuseMultiplier, 1);
+    final running = engine.execute(folder);
+
+    final escalation = await _answerNext(folder, EscalationClass.costFuse, 'stop');
+    expect(escalation.signature, 'cost_fuse_usd:2.00');
+    expect(escalation.question, contains('cost cap'));
+    expect(await running, RunStatus.failed);
+    expect(triage.runs, 0);
+    final tripped = folder.readEvents().firstWhere((e) => e.type == RunEventType.stopRule);
+    expect(tripped.data['limitUsd'], 2.0);
+  });
+
+  test('a truncated call is recorded as FAILED and escalates; abort fails the step as before', () async {
+    final bundle = await fx.load();
+    final raw = '${'x' * 5000}{"stop_reason":"max_tokens"}';
+    final provider = FakeProvider('claude', [
+      AiApiException(
+        200,
+        'output truncated at max_tokens',
+        rawResponse: raw,
+        failureCategory: AiFailureCategory.parseFailure,
+        phase: 'response_parse',
+        detailsCode: 'OUTPUT_TRUNCATED',
+      ),
+    ]);
+    final triage = _okStep('triage');
+    final engine = _engine(bundle, [_aiStep('investigate'), triage], provider: provider);
+    final folder = await engine.prepare(fx.home);
+    final running = engine.execute(folder);
+
+    final escalation = await _answerNext(folder, EscalationClass.callFailure, 'abort');
+    expect(escalation.recommendation, 'reroute');
+    expect(escalation.options.map((o) => o.id), ['retry', 'reroute', 'abort']);
+    expect(escalation.step, 'investigate');
+    expect(await running, RunStatus.failed);
+    expect(triage.runs, 0);
+    expect(provider.requests, hasLength(1));
+    expect(folder.readState()!.stepResults.first.status, 'failed');
+
+    final failedEvent = folder.readEvents().firstWhere(
+      (e) => e.type == RunEventType.callFinished && e.data['ok'] == false,
+    );
+    final file = failedEvent.data['file'] as String;
+    expect(file, 'calls/${failedEvent.seq.toString().padLeft(4, '0')}_investigate_investigate_FAILED.json');
+    expect(escalation.question, contains(file));
+    expect(escalation.context, contains('OUTPUT_TRUNCATED'));
+
+    final record = jsonDecode(File('${folder.path}/$file').readAsStringSync()) as Map<String, dynamic>;
+    expect(record['step'], 'investigate');
+    expect(record['role'], 'investigate');
+    expect(record['provider'], 'claude');
+    expect(record['model'], 'claude-opus-5-5');
+    expect(record['attempts'], 1);
+    final error = record['error'] as Map<String, dynamic>;
+    expect(error['class'], 'AiApiException');
+    expect(error['detailsCode'], 'OUTPUT_TRUNCATED');
+    expect(error['phase'], 'response_parse');
+    expect(error['retryable'], isFalse);
+    expect(error['failureCategory'], 'parseFailure');
+    expect(error['message'], 'output truncated at max_tokens');
+    final request = record['request'] as Map<String, dynamic>;
+    expect(request['schemaName'], 'engine_test');
+    expect(request['maxOutputTokens'], 128000);
+    expect(request['inputChars'], 'What exists?'.length);
+    expect(request['systemChars'], 'Answer briefly.'.length);
+    expect(request['userTokensEstimate'], greaterThan(0));
+    expect((record['rawResponseTail'] as String).length, 4000);
+    expect(record['rawResponseTail'], endsWith('"max_tokens"}'));
+    expect(record['usage'], isNull);
+    expect(record['usageNote'], 'not exposed by core v0.1.2');
+    expect(folder.readState()!.spentUsd, 0);
+  });
+
+  test('retry repeats the same call after a final 5xx failure', () async {
+    final bundle = await fx.load();
+    final provider = FakeProvider('claude', [
+      UnexpectedResponseException(503, 'overloaded', retryable: false),
+      {'summary': 'second time'},
+    ]);
+    final engine = _engine(bundle, [_aiStep('investigate'), _okStep('triage')], provider: provider);
+    final folder = await engine.prepare(fx.home);
+    final running = engine.execute(folder);
+
+    final escalation = await _answerNext(folder, EscalationClass.callFailure, 'retry');
+    expect(escalation.recommendation, 'retry');
+    expect(await running, RunStatus.succeeded);
+    expect(provider.requests, hasLength(2));
+    expect(folder.readArtifacts()['dossier'], 'second time');
+    final calls = Directory(folder.callsDir).listSync().map((f) => f.uri.pathSegments.last).toList();
+    expect(calls.where((n) => n.endsWith('_FAILED.json')), hasLength(1));
+    expect(calls, hasLength(2));
+  });
+
+  test('reroute validates the provider, switches the role for the run and survives a resume', () async {
+    final bundle = await fx.load();
+    final claude = FakeProvider('claude', [
+      BadRequestException('prompt is too long: context length exceeded'),
+    ]);
+    final backup = FakeProvider('backup', [
+      {'summary': 'rerouted'},
+    ]);
+    final engine = _engine(
+      bundle,
+      [_aiStep('investigate'), _okStep('triage')],
+      provider: claude,
+      extraProviders: {'backup': backup},
+    );
+    final folder = await engine.prepare(fx.home);
+    final running = engine.execute(folder);
+
+    final first = await _answerNext(folder, EscalationClass.callFailure, 'reroute', text: 'nope:some-model');
+    expect(first.recommendation, 'reroute');
+    final second = await _answerNext(folder, EscalationClass.callFailure, 'reroute', text: 'backup:gpt-5');
+    expect(second.context, contains('nope'));
+    expect(await running, RunStatus.succeeded);
+
+    expect(claude.requests, hasLength(1));
+    expect(backup.requests.single.model, 'gpt-5');
+    expect(backup.requests.single.maxTokens, 128000);
+    expect(folder.readArtifacts()['dossier'], 'rerouted');
+    expect(folder.readRoutingOverrides(), {'investigate': 'backup:gpt-5'});
+
+    final state = folder.readState()!;
+    state.currentStepIndex = 0;
+    state.stepResults.clear();
+    state.status = RunStatus.interrupted;
+    folder.writeState(state);
+
+    final reopened = await RunFolder.open(fx.home, folder.runId);
+    final claude2 = FakeProvider('claude', const []);
+    final backup2 = FakeProvider('backup', [
+      {'summary': 'again'},
+    ]);
+    final resumedEngine = _engine(
+      bundle,
+      [_aiStep('investigate'), _okStep('triage')],
+      provider: claude2,
+      extraProviders: {'backup': backup2},
+    );
+    expect(await resumedEngine.execute(reopened), RunStatus.succeeded);
+    expect(claude2.requests, isEmpty);
+    expect(backup2.requests.single.model, 'gpt-5');
+    expect(reopened.readArtifacts()['dossier'], 'again');
+  });
+
+  test('a failing review-mapper call escalates call_failure instead of failing directly', () async {
+    fx.write('workspaces/eng/runs/engine.run.yaml', _runReview);
+    final root = tmp.resolveSymbolicLinksSync();
+    fx
+      ..write('ws/pkg/pubspec.yaml', 'name: pkg\n')
+      ..write('ws/pkg/lib/pkg.dart', '/// The answer.\nint answer = 42;\n');
+    final bundle = await fx.load();
+    final provider = FakeProvider('claude', [BadRequestException('invalid request')]);
+    final services = ServiceRegistry()..register<WpExecutor>(WpExecutor(projectRootOf: (p) => '$root/ws/$p'));
+    final engine = _engine(bundle, const [], provider: provider, services: services);
+    final folder = await engine.prepare(fx.home);
+    folder.writeArtifacts({
+      'touchedProjects': ['pkg'],
+    });
+    final running = engine.execute(folder);
+
+    final escalation = await _answerNext(folder, EscalationClass.callFailure, 'abort');
+    expect(escalation.step, 'review');
+    expect(escalation.recommendation, 'abort');
+    expect(await running, RunStatus.failed);
+
+    final result = folder.readState()!.stepResults.single;
+    expect(result.status, 'failed');
+    expect(result.note, contains('review mapper for pkg failed'));
+    expect(provider.requests, hasLength(1));
+    final failedEvent = folder.readEvents().firstWhere(
+      (e) => e.type == RunEventType.callFinished && e.data['ok'] == false,
+    );
+    expect(failedEvent.data['file'], endsWith('_review_review_FAILED.json'));
+    expect(File('${folder.path}/${failedEvent.data['file']}').existsSync(), isTrue);
   });
 
   test('secrets and auth header values never reach the run folder', () async {
@@ -465,5 +687,23 @@ void main() {
     expect(cost.isFuseTripped, isFalse);
     final unknown = CostTracker(estimateUsd: 0, multiplier: 3)..add(100);
     expect(unknown.isFuseTripped, isFalse);
+  });
+
+  test('CostTracker with a USD cap trips on the cap and raises in multiples of it', () {
+    final cost = CostTracker.forFuse(const CostFuse.usd(5), estimateUsd: 100);
+    expect(cost.isUsdCap, isTrue);
+    expect(cost.fuseLimitUsd, 5);
+    cost.add(4);
+    expect(cost.isFuseTripped, isFalse);
+    cost.add(2);
+    expect(cost.isFuseTripped, isTrue);
+    expect(cost.raiseFuse(), 2);
+    expect(cost.fuseLimitUsd, 10);
+    expect(cost.isFuseTripped, isFalse);
+    final noEstimate = CostTracker.forFuse(const CostFuse.usd(1), estimateUsd: 0)..add(2);
+    expect(noEstimate.isFuseTripped, isTrue);
+    final multiple = CostTracker.forFuse(const CostFuse.multiple(10), estimateUsd: 1);
+    expect(multiple.fuseLimitUsd, 10);
+    expect(multiple.isUsdCap, isFalse);
   });
 }

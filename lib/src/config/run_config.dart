@@ -9,6 +9,15 @@ const List<String> kRoutingRoles = ['default', 'investigate', 'implement', 'tria
 /// Events a run can notify about.
 const List<String> kNotifyEvents = ['done', 'failed', 'needs_you'];
 
+/// Review severities a review step may fail on.
+const List<String> kReviewFailOnLevels = ['blocker', 'major', 'minor'];
+
+/// The default `failOn` of a review step.
+const List<String> kDefaultReviewFailOn = ['blocker', 'major'];
+
+/// The default cost fuse multiple of the estimate.
+const double kDefaultCostFuseMultiple = 10;
+
 /// One routing entry: role -> `providerId:model`.
 class RouteSpec {
   /// The routed role.
@@ -55,6 +64,71 @@ class KnowledgeRef {
   const KnowledgeRef({required this.file, this.sections = const [], this.keyPath = ''});
 }
 
+/// The two shapes of a cost fuse.
+enum CostFuseKind {
+  /// A multiple of the cost estimate (`10x_estimate`).
+  multiple,
+
+  /// An absolute cap in USD (`150usd`).
+  usd,
+}
+
+/// The typed `stopRules.costFuse`: a multiple of the estimate or an absolute USD cap.
+class CostFuse {
+  /// A fuse at [value] times the estimate.
+  const CostFuse.multiple(this.value) : kind = CostFuseKind.multiple;
+
+  /// A fuse at an absolute [value] in USD.
+  const CostFuse.usd(this.value) : kind = CostFuseKind.usd;
+
+  /// multiple | usd.
+  final CostFuseKind kind;
+
+  /// The multiple or the USD amount.
+  final double value;
+
+  /// True for an absolute USD cap.
+  bool get isUsd => kind == CostFuseKind.usd;
+
+  /// True for a multiple of the estimate.
+  bool get isMultiple => kind == CostFuseKind.multiple;
+
+  /// The spend limit for [estimateUsd].
+  double limitUsd(double estimateUsd) => isUsd ? value : estimateUsd * value;
+
+  static String _num(double v) => v == v.roundToDouble() ? v.toInt().toString() : v.toString();
+
+  /// The run-file notation (`10x_estimate`, `150usd`).
+  String get label => isUsd ? '${_num(value)}usd' : '${_num(value)}x_estimate';
+
+  static final RegExp _pattern = RegExp(r'^(\d+(?:\.\d+)?)\s*(x(?:_estimate)?|usd)$');
+
+  /// Parses a number (multiple), `Nx`, `Nx_estimate` or `Nusd`; null when invalid
+  /// (a multiple must be at least 1, a USD cap above 0).
+  static CostFuse? tryParse(Object? raw) {
+    if (raw == null || raw is bool) return null;
+    if (raw is num) return raw >= 1 ? CostFuse.multiple(raw.toDouble()) : null;
+    final m = _pattern.firstMatch('$raw'.trim().toLowerCase());
+    if (m == null) return null;
+    final value = double.tryParse(m.group(1)!);
+    if (value == null) return null;
+    if (m.group(2) == 'usd') return value > 0 ? CostFuse.usd(value) : null;
+    return value >= 1 ? CostFuse.multiple(value) : null;
+  }
+
+  @override
+  bool operator ==(Object other) => other is CostFuse && other.kind == kind && other.value == value;
+
+  @override
+  int get hashCode => Object.hash(kind, value);
+
+  @override
+  String toString() => label;
+}
+
+/// The default cost fuse (10x the estimate).
+const CostFuse kDefaultCostFuse = CostFuse.multiple(kDefaultCostFuseMultiple);
+
 /// When loops stop or escalate.
 class StopRules {
   /// Rounds without progress before stopping a loop.
@@ -66,16 +140,20 @@ class StopRules {
   /// escalate_once | stop on an environment failure.
   final String envFailure;
 
-  /// Escalate when cost exceeds this multiple of the estimate.
-  final double costFuseMultiple;
+  /// The cost fuse (default 10x the estimate).
+  final CostFuse costFuse;
 
   /// Creates stop rules.
   const StopRules({
     this.noProgressRounds = 2,
     this.sameErrorTwice = 'stop',
     this.envFailure = 'escalate_once',
-    this.costFuseMultiple = 3,
+    this.costFuse = kDefaultCostFuse,
   });
+
+  /// The fuse multiple the engine uses; an absolute USD cap falls back to the
+  /// default multiple until the engine reads [costFuse] directly.
+  double get costFuseMultiple => costFuse.isMultiple ? costFuse.value : kDefaultCostFuseMultiple;
 
   /// Parses `stopRules` (defaults when [r] is null).
   static StopRules fromReader(FieldReader? r) {
@@ -85,21 +163,23 @@ class StopRules {
       noProgressRounds: r.intOr('noProgressRounds', 2, min: 1),
       sameErrorTwice: r.oneOf('sameErrorTwice', const ['stop', 'escalate'], fallback: 'stop') ?? 'stop',
       envFailure: r.oneOf('envFailure', const ['escalate_once', 'stop'], fallback: 'escalate_once') ?? 'escalate_once',
-      costFuseMultiple: _costFuse(r),
+      costFuse: _costFuse(r),
     );
   }
 
-  static double _costFuse(FieldReader r) {
+  static CostFuse _costFuse(FieldReader r) {
     final raw = r.data['costFuse'];
-    if (raw == null) return 3;
-    if (raw is num && raw >= 1) return raw.toDouble();
-    final m = RegExp(r'^(\d+(?:\.\d+)?)\s*x(?:_estimate)?$').firstMatch('$raw'.trim().toLowerCase());
-    final value = m == null ? null : double.tryParse(m.group(1)!);
-    if (value == null || value < 1) {
-      r.error('costFuse', 'must look like "3x_estimate" (a multiple >= 1 of the cost estimate), got ${describeType(raw)}');
-      return 3;
+    if (raw == null) return kDefaultCostFuse;
+    final parsed = CostFuse.tryParse(raw);
+    if (parsed == null) {
+      r.error(
+        'costFuse',
+        'must look like "10x_estimate" (a multiple >= 1 of the cost estimate) or "150usd" '
+        '(an absolute cap in USD > 0), got ${describeType(raw)}',
+      );
+      return kDefaultCostFuse;
     }
-    return value;
+    return parsed;
   }
 }
 
@@ -114,7 +194,7 @@ sealed class StepSpec {
   /// The step type name.
   String get type;
 
-  /// `steps[i].<type>`.
+  /// `steps[i].type`.
   String get keyPath => 'steps[$index].$type';
 }
 
@@ -234,8 +314,23 @@ final class ReviewSpec extends StepSpec {
   /// Whether review findings are fixed automatically.
   final bool autoFix;
 
+  /// Severities whose open findings make the review red (default blocker, major).
+  final List<String> failOn;
+
+  /// Fix rounds a red review may offer (0 disables the fix option).
+  final int fixRounds;
+
   /// Creates a review step.
-  const ReviewSpec(super.index, {this.mode = 'map_reduce', this.autoFix = false});
+  const ReviewSpec(
+    super.index, {
+    this.mode = 'map_reduce',
+    this.autoFix = false,
+    this.failOn = kDefaultReviewFailOn,
+    this.fixRounds = 1,
+  });
+
+  /// True when an open finding of [severity] makes the review red.
+  bool failsOn(String severity) => failOn.contains(severity.trim().toLowerCase());
 
   @override
   String get type => 'review';
@@ -261,7 +356,7 @@ class RunConfig {
   /// What the run should achieve.
   final String intent;
 
-  /// Workspace name (`workspaces/<name>/workspace.yaml`).
+  /// Workspace name (`workspaces/NAME/workspace.yaml`).
   final String workspace;
 
   /// Plan path relative to the run file (optional).
@@ -288,6 +383,9 @@ class RunConfig {
   /// Extra commands the run may execute (consented via --accept-commands).
   final List<String> commands;
 
+  /// Binding numbered decisions of the run file (optional, ids unique).
+  final List<RunDecision> decisions;
+
   /// Creates a run config.
   const RunConfig({
     required this.file,
@@ -302,6 +400,7 @@ class RunConfig {
     this.stopRules = const StopRules(),
     this.steps = const [],
     this.commands = const [],
+    this.decisions = const [],
   });
 
   /// The route of [role], falling back to `default`.
@@ -309,6 +408,9 @@ class RunConfig {
 
   /// All steps of type [T].
   Iterable<T> stepsOf<T extends StepSpec>() => steps.whereType<T>();
+
+  /// The ids of [decisions].
+  Set<String> get decisionIds => {for (final d in decisions) d.id};
 
   /// Parses a run file; null when unusable (issues recorded).
   static RunConfig? fromMap(Map<String, dynamic> map, String file, List<ValidationIssue> issues) {
@@ -327,6 +429,7 @@ class RunConfig {
       'stopRules',
       'steps',
       'commands',
+      'decisions',
     ]);
     final name = r.str('run', required: true);
     final intent = r.str('intent', required: true);
@@ -376,6 +479,7 @@ class RunConfig {
     final stopRules = StopRules.fromReader(r.child('stopRules'));
     final steps = _parseSteps(r, planPath != null);
     final commands = r.stringList('commands');
+    final decisions = parseDecisionList(r, 'decisions');
 
     if (name == null || intent == null || !validWorkspace) return null;
     return RunConfig(
@@ -391,6 +495,7 @@ class RunConfig {
       stopRules: stopRules,
       steps: List.unmodifiable(steps),
       commands: List.unmodifiable(commands),
+      decisions: List.unmodifiable(decisions),
     );
   }
 
@@ -508,11 +613,33 @@ class RunConfig {
   }
 
   static ReviewSpec _review(int i, FieldReader r) {
-    r.warnUnknownKeys(const ['mode', 'autoFix']);
+    r.warnUnknownKeys(const ['mode', 'autoFix', 'failOn', 'fixRounds']);
+    var failOn = kDefaultReviewFailOn;
+    if (r.has('failOn')) {
+      final raw = r.stringList('failOn');
+      final parsed = <String>[];
+      for (var k = 0; k < raw.length; k++) {
+        final level = raw[k].toLowerCase();
+        if (!kReviewFailOnLevels.contains(level)) {
+          r.issues.add(
+            ValidationIssue.error(
+              r.file,
+              '${r.path('failOn')}[$k]',
+              'unknown severity "${raw[k]}" (one of ${kReviewFailOnLevels.join(' | ')})',
+            ),
+          );
+          continue;
+        }
+        if (!parsed.contains(level)) parsed.add(level);
+      }
+      failOn = List.unmodifiable(parsed);
+    }
     return ReviewSpec(
       i,
       mode: r.oneOf('mode', const ['map_reduce'], fallback: 'map_reduce') ?? 'map_reduce',
       autoFix: r.boolOr('autoFix', false),
+      failOn: failOn,
+      fixRounds: r.intOr('fixRounds', 1, min: 0),
     );
   }
 

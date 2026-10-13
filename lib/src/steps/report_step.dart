@@ -1,6 +1,9 @@
 import '../config/plan_config.dart';
 import '../config/run_config.dart';
 import '../config/validation.dart';
+import '../context/decision_block.dart';
+import '../engine/escalation.dart';
+import '../engine/run_engine.dart' show computeRunStatus;
 import '../engine/run_state.dart';
 import '../engine/step_context.dart';
 import '../events/run_event.dart';
@@ -44,25 +47,34 @@ String _oneLine(String s, {int max = 300}) {
   return t.length <= max ? t : '${t.substring(0, max)}...';
 }
 
-/// Builds REPORT.md: intent, outcome, steps, files, gates, findings,
-/// escalations, manual tasks, cost, knowledge proposals, pointers.
+/// Builds REPORT.md: intent, outcome, decisions, steps, files, gates,
+/// findings, assumptions, escalations, manual tasks, cost (with failed
+/// calls), lessons, pointers.
 abstract final class ReportBuilder {
   /// Upper bound of the report size.
   static const int maxChars = 60000;
 
+  static final RegExp _workspaceCitation = RegExp(r'(^|[\s,;(])[A-Za-z0-9_.-]+/[^\s,;:]+:\d+');
+
   /// The status the run will end with as far as known while the report
   /// step runs (the merge hook rewrites it with the final status).
-  static String provisionalStatus(StepContext ctx) {
-    if (ctx.cancel.isCancelled) return RunStatus.cancelled.jsonName;
+  static String provisionalStatus(StepContext ctx) => provisional(ctx).status.jsonName;
+
+  /// The provisional status and its reason, computed exactly like the engine:
+  /// only engine-skipped steps (no start time) count as an abort.
+  static ({RunStatus status, String? reason}) provisional(StepContext ctx) {
     final results = ctx.state.stepResults.where((r) => r.status != 'running').toList();
-    if (results.any((r) => r.status == StepStatus.failed.name || r.status == StepStatus.skipped.name)) {
-      return RunStatus.failed.jsonName;
-    }
-    if (results.any((r) => r.status == StepStatus.red.name) || ctx.blackboard['finalGatesRed'] == true) {
-      return RunStatus.failed.jsonName;
-    }
-    return RunStatus.succeeded.jsonName;
+    final aborted = results.any((r) => r.status == StepStatus.skipped.name && r.startedAt == null);
+    return computeRunStatus(
+      cancelled: ctx.cancel.isCancelled,
+      aborted: aborted,
+      results: results,
+      blackboard: ctx.blackboard,
+    );
   }
+
+  /// True when [source] looks like a workspace code citation (`project/path:line`).
+  static bool looksLikeWorkspacePath(String source) => _workspaceCitation.hasMatch(source.trim());
 
   static PlanConfig? _planOf(StepContext ctx) {
     final bundled = ctx.bundle.plan;
@@ -72,11 +84,59 @@ abstract final class ReportBuilder {
     return PlanConfig.fromMap(Map<String, dynamic>.from(derived), 'derived.plan.json', <ValidationIssue>[]);
   }
 
+  static String _sourceLabel(RunDecision d) {
+    if (d.source.isEmpty) return 'run.yaml';
+    if (d.source == 'plan') return 'plan';
+    return 'answer ${d.source}';
+  }
+
+  static List<({String text, String line})> _dossierAssumptions(StepContext ctx) {
+    Object? raw = ctx.blackboard['dossier'];
+    if (raw is! Map) raw = ctx.folder.readJson('dossier.json');
+    if (raw is! Map) return const <({String text, String line})>[];
+    final out = <({String text, String line})>[];
+    final seen = <String>{};
+    void add(Object? item, {required bool fromAssumptions}) {
+      if (item is! Map) return;
+      final text = _oneLine('${item['behaviour'] ?? item['text'] ?? item['assumption'] ?? ''}');
+      if (text.isEmpty || seen.contains(text)) return;
+      final coveredBy = '${item['coveredBy'] ?? ''}'.trim();
+      final covered = coveredBy.isNotEmpty && coveredBy != 'none';
+      final proceeded = item['proceeded'] == true;
+      final independent = item['dependsOnAnswer'] == false;
+      if (!fromAssumptions && !proceeded && !independent && !covered) return;
+      seen.add(text);
+      final reason = _oneLine('${item['reason'] ?? ''}');
+      final String how;
+      if (proceeded) {
+        how = 'proceeded by a human as an assumption';
+      } else if (covered) {
+        how = 'covered by $coveredBy';
+      } else if (independent) {
+        how = 'the code does not depend on the answer';
+      } else {
+        how = 'recorded as an assumption';
+      }
+      out.add((text: text, line: '- $text — $how${reason.isEmpty ? '' : ': $reason'}'));
+    }
+
+    for (final a in _list(raw['assumptions'])) {
+      add(a, fromAssumptions: true);
+    }
+    for (final u in _list(raw['unmeasured'])) {
+      add(u, fromAssumptions: false);
+    }
+    return out;
+  }
+
   /// The report markdown (capped at [maxChars]).
   static Future<String> build(StepContext ctx) async {
     final run = ctx.bundle.run;
     final bb = ctx.blackboard;
     final plan = _planOf(ctx);
+    final escalations = ctx.escalations.list();
+    final reviewRaw = ctx.folder.readJson('review.json');
+    final review = reviewRaw is Map ? reviewRaw : null;
     final sb = StringBuffer()
       ..writeln('# Gantry report — ${ctx.folder.runId}')
       ..writeln()
@@ -101,16 +161,38 @@ abstract final class ReportBuilder {
     // 2. Outcome
     final targets = _stringMap(bb['targetBranches']);
     final runBranch = '${bb['runBranch'] ?? WorkspaceSandbox.branchFor(ctx.folder.runId)}';
+    final status = provisional(ctx);
+    final String mergeLine;
+    if (status.status == RunStatus.needsChanges) {
+      mergeLine =
+          'not merged - the run needs changes (review findings left open by a human); '
+          'the run branches are pushed for review';
+    } else if (status.status == RunStatus.failed || status.status == RunStatus.cancelled) {
+      mergeLine = 'not merged - the run did not succeed (${status.status.jsonName}); the run branches are pushed for review';
+    } else {
+      mergeLine = run.merge == 'auto' ? 'pending — see the Merge section appended after the run' : 'manual';
+    }
     sb
       ..writeln()
       ..writeln('## 2. Outcome')
       ..writeln()
-      ..writeln('- Status: ${provisionalStatus(ctx)}')
+      ..writeln('- Status: ${status.status.jsonName}');
+    if (status.reason != null) sb.writeln('- Status reason: ${status.reason}');
+    sb
       ..writeln('- Run id: ${ctx.folder.runId}')
       ..writeln('- Run branch: $runBranch')
-      ..writeln(
-        '- Merge: ${run.merge == 'auto' ? 'pending — see the Merge section appended after the run' : 'manual'}',
-      );
+      ..writeln('- Merge: $mergeLine');
+    for (final e in escalations.where((e) => e.escalationClass == EscalationClass.reviewRed)) {
+      final answer = ctx.escalations.readAnswer(e.id);
+      final choice = answer == null ? '' : (answer.optionId ?? answer.text).trim().toLowerCase();
+      final meaning = switch (choice) {
+        'fix' => ' (fix rounds ran)',
+        'accept' => ' (open findings accepted - the review step succeeds)',
+        'stop' => ' (review stays red - with green gates the run ends needs_changes)',
+        _ => '',
+      };
+      sb.writeln('- Review red escalation `${e.id}`: ${answer == null ? 'unanswered' : 'answered $choice'}$meaning');
+    }
     if (targets.isEmpty) {
       sb.writeln('- Target branches: (workspace sandbox not prepared)');
     } else {
@@ -123,6 +205,62 @@ abstract final class ReportBuilder {
       }
     }
 
+    // 2a. Decisions
+    final decisions = orderDecisions([...run.decisions, ...?plan?.decisions, ...ctx.decisions]);
+    final coveredBy = <String, List<String>>{};
+    for (final wp in plan?.workPackages ?? const <PlanWorkPackage>[]) {
+      for (final id in wp.covers) {
+        coveredBy.putIfAbsent(id.trim(), () => <String>[]).add('WP ${wp.index}');
+      }
+    }
+    for (final f in _list(review?['fixes'])) {
+      if (f is! Map) continue;
+      for (final id in _list(f['covers'])) {
+        final list = coveredBy.putIfAbsent('$id'.trim(), () => <String>[]);
+        final label = 'WP ${f['wp']} (review fix)';
+        if (!list.contains(label)) list.add(label);
+      }
+    }
+    final coverage = <String, Map<dynamic, dynamic>>{
+      for (final r in _list(review?['coverage']))
+        if (r is Map && '${r['decisionId'] ?? ''}'.isNotEmpty) '${r['decisionId']}'.trim(): r,
+    };
+    sb
+      ..writeln()
+      ..writeln('## 2a. Decisions')
+      ..writeln();
+    if (decisions.isEmpty) {
+      sb.writeln('none');
+    } else {
+      sb
+        ..writeln('| decision | text | source | covering WPs | review coverage |')
+        ..writeln('|---|---|---|---|---|');
+      for (final d in decisions) {
+        final id = d.id.trim();
+        final wps = coveredBy[id] ?? const <String>[];
+        final wpCell = wps.isNotEmpty ? wps.join(', ') : (d.fromAnswer ? '-' : 'NONE');
+        final row = coverage[id];
+        String reviewCell;
+        if (review == null) {
+          reviewCell = 'no review';
+        } else if (row == null) {
+          reviewCell = 'not checked';
+        } else {
+          final st = '${row['status'] ?? 'uncovered'}';
+          final evidence = [for (final e in _list(row['evidence'])) '$e'];
+          final note = '${row['note'] ?? ''}'.trim();
+          reviewCell =
+              '${st == 'covered' ? 'covered' : st.toUpperCase()}'
+              '${evidence.isEmpty ? '' : ': ${evidence.join(', ')}'}'
+              '${note.isEmpty ? '' : ' (${_oneLine(note, max: 120)})'}';
+        }
+        sb.writeln(
+          '| $id | ${_cell(_oneLine(d.text, max: 120))} | ${_cell(_sourceLabel(d))} | ${_cell(wpCell)} | '
+          '${_cell(reviewCell)} |',
+        );
+      }
+    }
+
     // 3. Per-step summary
     sb
       ..writeln()
@@ -131,8 +269,8 @@ abstract final class ReportBuilder {
       ..writeln('| # | step | status | note |')
       ..writeln('|---|---|---|---|');
     for (final r in ctx.state.stepResults) {
-      final status = r.status == 'running' ? 'running (this report)' : r.status;
-      sb.writeln('| ${r.index + 1} | ${r.type} | $status | ${_cell(r.note)} |');
+      final stepStatus = r.status == 'running' ? 'running (this report)' : r.status;
+      sb.writeln('| ${r.index + 1} | ${r.type} | $stepStatus | ${_cell(r.note)} |');
     }
     final wps = _list(bb['wpResults']);
     if (wps.isNotEmpty) {
@@ -237,14 +375,23 @@ abstract final class ReportBuilder {
       }
     }
 
-    // 6. Findings
+    // 6. Findings (investigate assumptions live in 6a)
+    final assumptions = _dossierAssumptions(ctx);
+    final assumptionTexts = [for (final a in assumptions) a.text];
+    bool isAssumptionFinding(Map<dynamic, dynamic> f) {
+      if ('${f['source'] ?? ''}' != 'investigate') return false;
+      if (f['kind'] == 'assumption') return true;
+      final text = '${f['text'] ?? ''}';
+      return assumptionTexts.any((t) => t.isNotEmpty && text.contains(t));
+    }
+
     sb
       ..writeln()
       ..writeln('## 6. Findings')
       ..writeln();
     final findings = [
       for (final f in _list(bb['findings']))
-        if (f is Map) f,
+        if (f is Map && !isAssumptionFinding(f)) f,
     ];
     if (findings.isEmpty) {
       sb.writeln('none');
@@ -263,12 +410,33 @@ abstract final class ReportBuilder {
       }
     }
 
+    // 6a. Assumptions
+    final proceededEscalations = [
+      for (final e in escalations)
+        if (e.escalationClass == EscalationClass.unmeasuredExternalBehaviour &&
+            (ctx.escalations.readAnswer(e.id)?.optionId ?? '').trim().toLowerCase() == 'proceed')
+          e,
+    ];
+    sb
+      ..writeln()
+      ..writeln('## 6a. Assumptions')
+      ..writeln();
+    if (assumptions.isEmpty && proceededEscalations.isEmpty) {
+      sb.writeln('none');
+    } else {
+      for (final a in assumptions) {
+        sb.writeln(a.line);
+      }
+      for (final e in proceededEscalations) {
+        sb.writeln('- `${e.id}` (${e.escalationClass}): ${_oneLine(e.question)} → proceed (human-proceeded assumption)');
+      }
+    }
+
     // 7. Escalations
     sb
       ..writeln()
       ..writeln('## 7. Escalations and answers')
       ..writeln();
-    final escalations = ctx.escalations.list();
     if (escalations.isEmpty) {
       sb.writeln('none');
     } else {
@@ -306,10 +474,16 @@ abstract final class ReportBuilder {
 
     // 9. Cost and duration
     final byKey = <String, List<num>>{};
+    final failedCalls = <Map<String, Object?>>[];
     var calls = 0;
     var unpriced = 0;
     for (final e in ctx.folder.readEvents()) {
-      if (e.type != RunEventType.callFinished || e.data['ok'] != true) continue;
+      if (e.type != RunEventType.callFinished) continue;
+      if (e.data['ok'] == false) {
+        failedCalls.add(e.data);
+        continue;
+      }
+      if (e.data['ok'] != true) continue;
       calls++;
       final key = '${e.data['role'] ?? '-'}|${e.data['model'] ?? '-'}';
       final agg = byKey.putIfAbsent(key, () => <num>[0, 0, 0, 0]);
@@ -328,7 +502,10 @@ abstract final class ReportBuilder {
         '(cost fuse at ${ctx.cost.multiplier.toStringAsFixed(1)}x)',
       )
       ..writeln('- Active wall time: ${(ctx.clock.activeMillis / 60000).toStringAsFixed(1)} min (waiting for humans excluded)')
-      ..writeln('- AI calls: $calls${unpriced == 0 ? '' : ' ($unpriced without a known price, counted as \$0)'}');
+      ..writeln(
+        '- AI calls: $calls${unpriced == 0 ? '' : ' ($unpriced without a known price, counted as \$0)'}'
+        '${failedCalls.isEmpty ? '' : '; ${failedCalls.length} failed (no usage known, counted as \$0)'}',
+      );
     if (byKey.isNotEmpty) {
       sb
         ..writeln()
@@ -343,6 +520,21 @@ abstract final class ReportBuilder {
         );
       }
     }
+    if (failedCalls.isNotEmpty) {
+      sb
+        ..writeln()
+        ..writeln('Failed calls:')
+        ..writeln()
+        ..writeln('| role | model | ok | attempts | error code | failed call file |')
+        ..writeln('|---|---|---|---|---|---|');
+      for (final f in failedCalls) {
+        final code = f['detailsCode'] ?? f['errorClass'] ?? '-';
+        sb.writeln(
+          '| ${_cell(f['role'] ?? '-')} | ${_cell(f['model'] ?? '-')} | false | ${_cell(f['attempts'] ?? '-')} | '
+          '${_cell(code)} | ${_cell(f['file'] ?? '-')} |',
+        );
+      }
+    }
     sb
       ..writeln()
       ..writeln('Estimate heuristic:');
@@ -354,23 +546,39 @@ abstract final class ReportBuilder {
       }
     }
 
-    // 10. Knowledge proposals
+    // 10. Knowledge proposals: lessons and non-code facts only
     sb
       ..writeln()
       ..writeln('## 10. Proposed knowledge updates')
       ..writeln();
     final proposals = _list(bb['knowledgeProposals']);
-    if (proposals.isEmpty) {
+    final kept = <String>[];
+    var droppedFacts = 0;
+    for (final p in proposals) {
+      if (p is Map) {
+        final source = '${p['source'] ?? ''}';
+        final lesson = source == 'review' || p['kind'] == 'lesson';
+        if (!lesson && looksLikeWorkspacePath(source)) {
+          droppedFacts++;
+          continue;
+        }
+        final file = '${p['file'] ?? ''}';
+        kept.add('- ${file.isEmpty ? '' : '$file: '}${p['text'] ?? p['proposal'] ?? p}');
+      } else {
+        kept.add('- $p');
+      }
+    }
+    if (kept.isEmpty) {
       sb.writeln('none');
     } else {
-      for (final p in proposals) {
-        if (p is Map) {
-          final file = '${p['file'] ?? ''}';
-          sb.writeln('- ${file.isEmpty ? '' : '$file: '}${p['text'] ?? p['proposal'] ?? p}');
-        } else {
-          sb.writeln('- $p');
-        }
+      for (final k in kept) {
+        sb.writeln(k);
       }
+    }
+    if (droppedFacts > 0) {
+      sb
+        ..writeln()
+        ..writeln('($droppedFacts code fact(s) with a workspace path:line source left out - they live in the dossier, not in the knowledge)');
     }
 
     // 11. Pointers
@@ -388,6 +596,7 @@ abstract final class ReportBuilder {
       ..writeln('- Work package attempts: $path/wps')
       ..writeln('- Escalations / answers: ${ctx.folder.escalationsDir} / ${ctx.folder.answersDir}')
       ..writeln('- Blackboard: ${ctx.folder.artifactsPath}');
+    if (review != null) sb.writeln('- Review: $path/review.md');
     if (bb[ImplementStep.derivedPlanKey] is Map) sb.writeln('- Derived plan: $path/derived.plan.json');
     for (final p in targets.keys) {
       sb.writeln('- Worktree $p: $path/ws/$p');

@@ -10,9 +10,9 @@ import 'run_event.dart';
 /// Contents: frozen copies (run.yaml, plan.json, workspace.yaml),
 /// state.json, events.jsonl (append-only, seq survives resume), run.log
 /// (one line per event), calls/, gates/, escalations/, answers/,
-/// artifacts.json (the step blackboard) and REPORT.md. Everything written
-/// through this class passes the [redactor]; JSON files are written
-/// atomically (temp file + rename).
+/// artifacts.json (the step blackboard), routing_overrides.json and
+/// REPORT.md. Everything written through this class passes the
+/// [redactor]; JSON files are written atomically (temp file + rename).
 class RunFolder {
   RunFolder._({
     required this.home,
@@ -24,6 +24,9 @@ class RunFolder {
 
   /// Subfolders every run folder has.
   static const List<String> subfolders = ['calls', 'gates', 'escalations', 'answers'];
+
+  /// File of the per-run routing overrides (role -> `providerId:model`).
+  static const String routingOverridesFile = 'routing_overrides.json';
 
   static final JsonEncoder _pretty = JsonEncoder.withIndent('  ', _toEncodable);
 
@@ -252,6 +255,15 @@ class RunFolder {
     final raw = readJson('artifacts.json');
     return raw is Map ? raw.map((k, v) => MapEntry('$k', v)) : <String, Object?>{};
   }
+
+  /// The persisted routing overrides as role -> `providerId:model` (empty when none).
+  Map<String, String> readRoutingOverrides() {
+    final raw = readJson(routingOverridesFile);
+    return raw is Map ? {for (final e in raw.entries) '${e.key}': '${e.value}'} : <String, String>{};
+  }
+
+  /// Persists the routing [overrides] (role -> `providerId:model`) so a resume keeps them.
+  void writeRoutingOverrides(Map<String, String> overrides) => writeJson(routingOverridesFile, overrides);
 
   /// True when cancel.request exists.
   bool get cancelRequested => File(cancelRequestPath).existsSync();

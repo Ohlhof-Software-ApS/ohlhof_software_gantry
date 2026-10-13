@@ -1,6 +1,8 @@
 /// Run state (`state.json`) and the active-time clock of a run.
 library;
 
+import '../config/validation.dart' show RunDecision;
+
 /// `$1.23` for [usd] with [digits] decimals.
 String formatUsd(double usd, {int digits = 2}) => '\$${usd.toStringAsFixed(digits)}';
 
@@ -26,6 +28,9 @@ enum RunStatus {
   /// All steps succeeded or were skipped and no final gate is red.
   succeeded('succeeded'),
 
+  /// Gates green, but review findings were left open by human choice.
+  needsChanges('needs_changes'),
+
   /// A step failed, a stop rule fired or a red outcome remained.
   failed('failed'),
 
@@ -41,7 +46,7 @@ enum RunStatus {
   final String jsonName;
 
   /// True for final statuses.
-  bool get isTerminal => this == succeeded || this == failed || this == cancelled;
+  bool get isTerminal => this == succeeded || this == needsChanges || this == failed || this == cancelled;
 
   /// Parses a json name (or enum name); unknown values become [interrupted].
   static RunStatus fromJson(Object? raw) {
@@ -123,15 +128,18 @@ class RunState {
     this.waitingEscalationId,
     this.activeMillis = 0,
     List<String>? estimateNotes,
+    List<RunDecision>? decisions,
   }) : stepResults = stepResults ?? <StepResult>[],
-       estimateNotes = estimateNotes ?? <String>[];
+       estimateNotes = estimateNotes ?? <String>[],
+       decisions = decisions ?? <RunDecision>[];
 
-  /// A fresh queued state.
+  /// A fresh queued state; [decisions] are the run file decisions.
   factory RunState.fresh({
     required String runId,
     double estimateUsd = 0,
     double fuseMultiplier = 3,
     List<String> estimateNotes = const [],
+    List<RunDecision> decisions = const [],
     DateTime? now,
   }) {
     final t = (now ?? DateTime.now()).toUtc();
@@ -142,8 +150,12 @@ class RunState {
       createdAt: t,
       updatedAt: t,
       estimateNotes: List.of(estimateNotes),
+      decisions: List.of(decisions),
     );
   }
+
+  /// Chars of the escalation question kept in an answer decision.
+  static const int decisionQuestionChars = 160;
 
   /// The run id.
   final String runId;
@@ -187,11 +199,15 @@ class RunState {
   /// How the estimate was computed (printed in the report).
   final List<String> estimateNotes;
 
+  /// Persisted run decisions: run file decisions plus decisions recorded from answers, in order.
+  final List<RunDecision> decisions;
+
   /// Parses state.json.
   factory RunState.fromJson(Map<String, dynamic> json) {
     final now = DateTime.now().toUtc();
     final rawResults = json['stepResults'];
     final rawNotes = json['estimateNotes'];
+    final rawDecisions = json['decisions'];
     return RunState(
       runId: '${json['runId'] ?? ''}',
       status: RunStatus.fromJson(json['status']),
@@ -214,6 +230,11 @@ class RunState {
         if (rawNotes is List)
           for (final n in rawNotes) '$n',
       ],
+      decisions: [
+        if (rawDecisions is List)
+          for (final d in rawDecisions)
+            if (d is Map) RunDecision.fromJson(Map<String, dynamic>.from(d)),
+      ],
     );
   }
 
@@ -233,6 +254,7 @@ class RunState {
     'waitingEscalationId': waitingEscalationId,
     'activeMillis': activeMillis,
     'estimateNotes': estimateNotes,
+    'decisions': [for (final d in decisions) d.toJson()],
   };
 
   /// Replaces (or adds) the result of step [StepResult.index].
@@ -248,6 +270,63 @@ class RunState {
       if (r.index == index) return r;
     }
     return null;
+  }
+
+  /// Inserts the run file [configDecisions] that are not persisted yet (by id)
+  /// in front of the answer decisions.
+  void seedDecisions(Iterable<RunDecision> configDecisions) {
+    final known = {for (final d in decisions) d.id};
+    final missing = [
+      for (final d in configDecisions)
+        if (known.add(d.id)) d,
+    ];
+    if (missing.isEmpty) return;
+    final firstAnswer = decisions.indexWhere((d) => d.fromAnswer);
+    decisions.insertAll(firstAnswer < 0 ? decisions.length : firstAnswer, missing);
+  }
+
+  /// Records an escalation answer with non-empty [text] as decision `aN`
+  /// (N counts per run) and returns it; null for an empty text. An escalation
+  /// already recorded returns its existing decision (resume-safe).
+  RunDecision? recordAnswerDecision({
+    required String escalationClass,
+    required String escalationId,
+    required String question,
+    String? optionId,
+    required String text,
+  }) {
+    final answer = text.trim();
+    if (answer.isEmpty) return null;
+    if (escalationId.isNotEmpty) {
+      for (final d in decisions) {
+        if (d.source == escalationId) return d;
+      }
+    }
+    final ids = {for (final d in decisions) d.id};
+    var n = decisions.where((d) => d.fromAnswer).length + 1;
+    while (ids.contains('a$n')) {
+      n++;
+    }
+    final q = question.replaceAll(RegExp(r'\s+'), ' ').trim();
+    final shortQuestion = q.length <= decisionQuestionChars ? q : q.substring(0, decisionQuestionChars);
+    final option = (optionId ?? '').trim().isEmpty ? '(free text)' : optionId!.trim();
+    final decision = RunDecision(
+      id: 'a$n',
+      text: '$escalationClass: $shortQuestion -> $option: $answer',
+      source: escalationId,
+    );
+    decisions.add(decision);
+    return decision;
+  }
+
+  /// The merged decision list in order: [configDecisions] first, then the
+  /// persisted decisions not already listed (by id).
+  List<RunDecision> mergedDecisions([Iterable<RunDecision> configDecisions = const []]) {
+    final seen = <String>{};
+    return List.unmodifiable([
+      for (final d in [...configDecisions, ...decisions])
+        if (seen.add(d.id)) d,
+    ]);
   }
 }
 

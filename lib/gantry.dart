@@ -19,6 +19,7 @@ export 'src/config/validation.dart';
 export 'src/config/workspace_config.dart';
 export 'src/config/yaml_loader.dart';
 export 'src/context/context_selector.dart';
+export 'src/context/decision_block.dart';
 export 'src/context/import_resolver.dart';
 export 'src/context/knowledge_projection.dart';
 export 'src/context/snapshot_reader.dart';

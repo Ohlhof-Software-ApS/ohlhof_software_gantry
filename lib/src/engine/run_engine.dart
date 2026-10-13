@@ -10,6 +10,7 @@ import '../events/redaction.dart';
 import '../events/run_event.dart';
 import '../events/run_folder.dart';
 import '../notify/run_notifier.dart';
+import '../steps/review/review_step.dart' show ReviewStep;
 import '../steps/step_registry.dart';
 import 'ai_wiring.dart';
 import 'cancel_token.dart';
@@ -85,6 +86,34 @@ RunCostEstimate estimateRunCost(ConfigBundle bundle, {PriceTable? priceTable}) {
     }
   }
   return RunCostEstimate(usd: usd, notes: notes, warnings: warnings);
+}
+
+/// The final status of a run from its step results and blackboard, plus the
+/// stop reason it implies (null when none): cancelled first; aborted or any
+/// failed step is failed; red outcomes or a red final gate are failed,
+/// except when the only red step is a review a human stopped (blackboard
+/// `reviewNeedsChanges`) and no final gate is red - then needs_changes.
+({RunStatus status, String? reason}) computeRunStatus({
+  required bool cancelled,
+  required bool aborted,
+  required List<StepResult> results,
+  required Map<String, Object?> blackboard,
+}) {
+  if (cancelled) return (status: RunStatus.cancelled, reason: null);
+  if (aborted || results.any((r) => r.status == StepStatus.failed.name)) {
+    return (status: RunStatus.failed, reason: null);
+  }
+  final red = results.where((r) => r.status == StepStatus.red.name).toList();
+  final gatesRed = blackboard['finalGatesRed'] == true;
+  if (red.isNotEmpty || gatesRed) {
+    final reviewOnly =
+        !gatesRed && blackboard[ReviewStep.needsChangesKey] == true && red.every((r) => r.type == 'review');
+    if (reviewOnly) {
+      return (status: RunStatus.needsChanges, reason: 'review findings left open by human choice (stop)');
+    }
+    return (status: RunStatus.failed, reason: 'red outcomes remain');
+  }
+  return (status: RunStatus.succeeded, reason: null);
 }
 
 /// Executes a run: prepares the run folder, runs the fixed steps with the
@@ -196,10 +225,11 @@ class RunEngine {
     }
     folder.freeze(bundle.workspace.file, 'workspace.yaml');
     final estimate = estimateRunCost(bundle);
+    final fuse = run.stopRules.costFuse;
     final state = RunState.fresh(
       runId: folder.runId,
       estimateUsd: estimate.usd,
-      fuseMultiplier: run.stopRules.costFuseMultiple,
+      fuseMultiplier: CostTracker.initialMultiple(fuse),
       estimateNotes: estimate.notes,
       now: now,
     );
@@ -207,7 +237,8 @@ class RunEngine {
     folder.append(RunEventType.info, {
       'message': 'run folder prepared',
       'estimateUsd': estimate.usd,
-      'fuseMultiple': run.stopRules.costFuseMultiple,
+      'fuseMultiple': CostTracker.initialMultiple(fuse),
+      'costFuse': fuse.label,
       'steps': [for (final s in run.steps) s.type],
     });
     for (final warning in estimate.warnings) {
@@ -234,48 +265,62 @@ class RunEngine {
   /// and returns its final status.
   Future<RunStatus> execute(RunFolder folder) async {
     final run = bundle.run;
+    final fuse = run.stopRules.costFuse;
     final state = folder.readState() ??
         RunState.fresh(
           runId: folder.runId,
           estimateUsd: estimateRunCost(bundle).usd,
-          fuseMultiplier: run.stopRules.costFuseMultiple,
+          fuseMultiplier: CostTracker.initialMultiple(fuse),
         );
     final fromStep = state.currentStepIndex;
     final resumed = fromStep > 0 || state.stepResults.isNotEmpty;
-    final cost = CostTracker(estimateUsd: state.estimateUsd, spentUsd: state.spentUsd, multiplier: state.fuseMultiplier);
+    final cost = CostTracker.forFuse(
+      fuse,
+      estimateUsd: state.estimateUsd,
+      spentUsd: state.spentUsd,
+      multiplier: state.fuseMultiplier,
+    );
     final clock = RunClock(state.activeMillis);
     final cancel = CancelToken();
     final blackboard = folder.readArtifacts();
-    final resolver = RunStageResolver(run.routing, bundle.machine);
+    final resolver = RunStageResolver(
+      run.routing,
+      bundle.machine,
+      overrides: RunStageResolver.overridesFromLabels(folder.readRoutingOverrides()),
+    );
     final priceTable = bundle.machine.priceTable;
     final unpriced = <String>{};
     var fuseWarned = false;
     late final StepContext ctx;
 
     StageRunner runnerFor(String role, String? step) {
-      return StageRunner(
-        resolver: FixedRoleResolver(resolver, role),
+      final sink = EventCallLogSink(
+        folder: folder,
+        cost: cost,
+        priceTable: priceTable,
+        redactor: redactor,
+        step: step ?? '-',
+        role: role,
+        unpricedModels: unpriced,
+        onCostUpdate: (_) {
+          ctx.persistState();
+          if (cost.isFuseTripped && !fuseWarned) {
+            fuseWarned = true;
+            folder.append(RunEventType.warning, {
+              'message': 'cost fuse tripped mid-step - the escalation follows after the step',
+              'spentUsd': cost.spentUsd,
+              'limitUsd': cost.fuseLimitUsd,
+            }, step: step);
+          }
+        },
+      );
+      return CallFailureStageRunner(
+        runResolver: resolver,
+        role: role,
         providers: providers,
-        sink: EventCallLogSink(
-          folder: folder,
-          cost: cost,
-          priceTable: priceTable,
-          redactor: redactor,
-          step: step ?? '-',
-          role: role,
-          unpricedModels: unpriced,
-          onCostUpdate: (_) {
-            ctx.persistState();
-            if (cost.isFuseTripped && !fuseWarned) {
-              fuseWarned = true;
-              folder.append(RunEventType.warning, {
-                'message': 'cost fuse tripped mid-step - the escalation follows after the step',
-                'spentUsd': cost.spentUsd,
-                'limitUsd': cost.fuseLimitUsd,
-              }, step: step);
-            }
-          },
-        ),
+        callSink: sink,
+        escalate: (escalation) => ctx.escalate(escalation),
+        isCancelled: () => cancel.isCancelled,
         sleep: retrySleep,
       );
     }
@@ -317,6 +362,13 @@ class RunEngine {
     });
     for (final warning in providerWarnings) {
       ctx.emit(RunEventType.warning, {'message': warning});
+    }
+    if (resolver.overrides.isNotEmpty) {
+      ctx.emit(RunEventType.info, {
+        'message': 'routing overrides from earlier answers: '
+            '${resolver.overrideLabels.entries.map((e) => '${e.key} -> ${e.value}').join(', ')}',
+        'overrides': resolver.overrideLabels,
+      });
     }
     cancel.watch(cancelRequestPath: folder.cancelRequestPath, listenSigint: listenSigint, pollInterval: cancelPollInterval);
 
@@ -385,18 +437,17 @@ class RunEngine {
       }
       ctx.currentStepSpec = null;
 
-      final results = state.stepResults;
-      final RunStatus finalStatus;
-      if (cancel.isCancelled) {
-        finalStatus = RunStatus.cancelled;
+      final computed = computeRunStatus(
+        cancelled: cancel.isCancelled,
+        aborted: aborted,
+        results: state.stepResults,
+        blackboard: blackboard,
+      );
+      final finalStatus = computed.status;
+      if (finalStatus == RunStatus.cancelled) {
         stopReason ??= 'cancelled: ${cancel.reason}';
-      } else if (aborted || results.any((r) => r.status == StepStatus.failed.name)) {
-        finalStatus = RunStatus.failed;
-      } else if (results.any((r) => r.status == StepStatus.red.name) || blackboard['finalGatesRed'] == true) {
-        finalStatus = RunStatus.failed;
-        stopReason ??= 'red outcomes remain';
-      } else {
-        finalStatus = RunStatus.succeeded;
+      } else if (computed.reason != null) {
+        stopReason ??= computed.reason;
       }
 
       clock.pause();
@@ -412,7 +463,7 @@ class RunEngine {
           ctx.emit(RunEventType.warning, {'message': 'afterRun hook failed: $error'});
         }
       }
-      if (finalStatus == RunStatus.succeeded) {
+      if (finalStatus == RunStatus.succeeded || finalStatus == RunStatus.needsChanges) {
         await ctx.notify(NotifyKind.done, summary);
       } else if (finalStatus == RunStatus.failed) {
         await ctx.notify(NotifyKind.failed, summary);

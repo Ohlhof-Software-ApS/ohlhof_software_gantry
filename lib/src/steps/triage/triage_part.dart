@@ -1,6 +1,8 @@
 import 'package:ohlhof_software_ai_core/call.dart' show StructuredCallPart;
 import 'package:ohlhof_software_ai_core/schema.dart';
 
+import '../../config/validation.dart' show RunDecision;
+import '../../context/decision_block.dart';
 import '../../engine/escalation.dart' show EscalationOption;
 import '../implement/implement_parts.dart' show kGantryPreamble;
 
@@ -211,7 +213,8 @@ class TriagePart implements StructuredCallPart {
   String get outputDescription =>
       'Root causes of the red gates, each classified (mechanical, semantic, env, flaky) with path:line evidence, a proposal and options.';
 
-  /// The triage input of one cycle; files and surface travel separately.
+  /// The triage input of one cycle; files and surface travel separately and
+  /// [decisions] become the binding-decisions block right after the intent.
   static String buildInput({
     required String intent,
     required int cycle,
@@ -221,11 +224,14 @@ class TriagePart implements StructuredCallPart {
     required String contextExplanation,
     String dossierSummary = '',
     List<String> escalate = const [],
+    List<RunDecision> decisions = const [],
   }) {
     final sb = StringBuffer()
       ..writeln('### RUN INTENT (what this run should achieve) ###')
       ..writeln(intent.trim().isEmpty ? '(none)' : intent.trim())
-      ..writeln('### END RUN INTENT ###')
+      ..writeln('### END RUN INTENT ###');
+    writeDecisionBlock(sb, decisions);
+    sb
       ..writeln()
       ..writeln('### TRIAGE CYCLE $cycle of $maxCycles ###')
       ..writeln()

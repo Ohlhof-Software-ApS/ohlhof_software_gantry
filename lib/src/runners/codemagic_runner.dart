@@ -221,12 +221,15 @@ class CodemagicRunner implements Runner, EventAwareRunner {
     final sw = Stopwatch()..start();
     RunnerResult done(RunnerStatus status, int exitCode, String log, {List<String> artifacts = const []}) {
       sw.stop();
+      final full = capFullOutput(log);
       return RunnerResult(
         status: status,
         exitCode: exitCode,
         log: tailLog(log),
         artifacts: artifacts,
         durationMs: sw.elapsedMilliseconds,
+        fullOutput: full.text,
+        outputCapped: full.capped,
       );
     }
 

@@ -76,6 +76,11 @@ echo "00:02 +3 -2: Some tests failed."
 exit 1
 ''';
 
+List<String> _nonEmptyLines(String text) => [
+  for (final l in text.split('\n'))
+    if (l.trim().isNotEmpty) l.trim(),
+];
+
 void main() {
   late Directory tmp;
   late String root;
@@ -270,6 +275,109 @@ steps:
     expect(conflict.conflictFiles, ['a.txt']);
     expect(await git.run(['for-each-ref'], cwd: cache), refs2);
     expect(await git.run(['worktree', 'list'], cwd: cache), isNot(contains('gantry_merge_')));
+  });
+
+  test('commitPaths commits only applier paths; lock drift and generated files stay uncommitted and are reported', () async {
+    final (bare, _) = await _remote(
+      root,
+      'scoped',
+      'main',
+      files: {'pubspec.yaml': _pubspec, 'pubspec.lock': 'packages: {}\n', 'lib/a.dart': '// a\n'},
+    );
+    final cache = '$root/cache/scoped';
+    await git.clone(bare, cache);
+    final base = await git.revParse(cache, 'origin/main');
+    final wt = '$root/wt/scoped';
+    await git.worktreeAdd(cache, wt, newBranch: 'gantry/t2', baseRef: base);
+
+    File('$wt/lib/a.dart').writeAsStringSync('// a changed\n');
+    File('$wt/lib/new.dart').writeAsStringSync('// new\n');
+    File('$wt/pubspec.lock').writeAsStringSync('packages: {drift: 1}\n');
+    _writeFiles(wt, {'.dart_tool/package_config.json': '{"big": true}\n'});
+
+    final result = await git.commitPaths(wt, 'gantry: WP 1', ['lib/a.dart', './lib/new.dart']);
+    expect(result.committed, isTrue);
+    expect(result.staged, ['lib/a.dart', 'lib/new.dart']);
+    final names = await git.run(['show', '--name-only', '--format=', 'HEAD'], cwd: wt);
+    expect(_nonEmptyLines(names), ['lib/a.dart', 'lib/new.dart']);
+    expect(result.otherChanges, ['.dart_tool/package_config.json', 'pubspec.lock']);
+    expect(await git.showFile(cache, 'gantry/t2', 'pubspec.lock'), isNot(contains('drift')));
+    expect(await git.showFile(cache, 'gantry/t2', '.dart_tool/package_config.json'), isNull);
+    expect(File('$wt/pubspec.lock').readAsStringSync(), contains('drift'));
+
+    final again = await git.commitPaths(wt, 'gantry: WP 2', ['lib/a.dart']);
+    expect(again.committed, isFalse);
+    expect(again.otherChanges, contains('pubspec.lock'));
+  });
+
+  test('deleteFiles: in scope deletes and commits; manual or out-of-scope deletions are refused; missing is reported', () async {
+    final (bare, _) = await _remote(
+      root,
+      'del',
+      'main',
+      files: {
+        'pubspec.yaml': _pubspec,
+        'lib/old.dart': '// old\n',
+        'lib/config.dart': '// manual\n',
+        'tool/x.dart': '// tool\n',
+      },
+    );
+    final cache = '$root/cache/del';
+    await git.clone(bare, cache);
+    final base = await git.revParse(cache, 'origin/main');
+    final wt = '$root/wt/del';
+    await git.worktreeAdd(cache, wt, newBranch: 'gantry/t3', baseRef: base);
+
+    final workspace = WorkspaceConfig(
+      file: 'workspace.yaml',
+      name: 'w',
+      projects: [ProjectSpec(name: 'del', repo: bare, stack: 'dart', writeScopes: const ['lib'])],
+      manualFiles: const ['config.dart'],
+    );
+    const stack = StackProfile(
+      stack: 'dart',
+      toolchain: 'dart',
+      manifest: 'pubspec.yaml',
+      writeExtensions: ['.dart'],
+      sourceFile: 'test:dart',
+    );
+    final applier = Applier(workspace: workspace, stacks: const {'dart': stack}, projectRootOf: (_) => wt);
+    final report = await applier.apply(
+      const [GeneratedFile(fileName: 'del/lib/fresh.dart', code: '// fresh\n')],
+      deleteFiles: const [
+        'del/lib/old.dart',
+        'del/lib/config.dart',
+        'del/tool/x.dart',
+        'del/pubspec.yaml',
+        'del/lib/gone.dart',
+      ],
+    );
+
+    expect(report.deleted, ['del/lib/old.dart']);
+    expect(report.missingDeletes, ['del/lib/gone.dart']);
+    expect(report.skipped.map((s) => s.path), ['del/lib/config.dart', 'del/tool/x.dart', 'del/pubspec.yaml']);
+    expect(report.skipped.every((s) => s.reason.startsWith('delete refused')), isTrue);
+    expect(File('$wt/lib/old.dart').existsSync(), isFalse);
+    expect(File('$wt/lib/config.dart').existsSync(), isTrue);
+    expect(File('$wt/tool/x.dart').existsSync(), isTrue);
+    expect(File('$wt/pubspec.yaml').existsSync(), isTrue);
+    expect(report.touchedProjects, {'del'});
+    expect(report.pathsByProject['del'], ['lib/fresh.dart', 'lib/old.dart']);
+
+    final result = await git.commitPaths(wt, 'gantry: WP 3', report.pathsByProject['del']!);
+    expect(result.committed, isTrue);
+    expect(result.otherChanges, isEmpty);
+    expect(await git.showFile(cache, 'gantry/t3', 'lib/old.dart'), isNull);
+    expect(await git.showFile(cache, 'gantry/t3', 'lib/fresh.dart'), contains('fresh'));
+    expect(await git.showFile(cache, 'gantry/t3', 'lib/config.dart'), contains('manual'));
+  });
+
+  test('the shared preamble carries the doc-comment rule', () {
+    const rule = 'In Dart doc comments never write angle-bracket text; use backticks.';
+    expect(kDocCommentRule, rule);
+    expect(kGantryPreamble, contains(rule));
+    expect(const ImplementPart().systemInstructions, contains(rule));
+    expect(const DerivePart().systemInstructions, contains(rule));
   });
 
   group('ToolchainResolver', () {

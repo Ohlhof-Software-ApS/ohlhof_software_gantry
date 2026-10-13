@@ -1,4 +1,8 @@
+import 'dart:async';
+
 import 'package:http/http.dart' as http;
+import 'package:ohlhof_software_ai_core/call.dart';
+import 'package:ohlhof_software_ai_core/failures.dart';
 import 'package:ohlhof_software_ai_core/providers.dart' show StructuredProvider, createProvider;
 import 'package:ohlhof_software_ai_core/routing.dart';
 import 'package:ohlhof_software_ai_core/usage.dart' show PriceTable;
@@ -8,6 +12,8 @@ import '../config/run_config.dart';
 import '../events/redaction.dart';
 import '../events/run_event.dart';
 import '../events/run_folder.dart';
+import 'cancel_token.dart';
+import 'escalation.dart';
 import 'stop_rules.dart';
 
 /// Default output token budget per provider kind.
@@ -23,6 +29,12 @@ const int kCallRecordCapChars = 300000;
 
 /// Cap of each context section in calls/ records.
 const int kCallSectionCapChars = 100000;
+
+/// Chars of the raw provider response kept in a FAILED call record (the tail).
+const int kFailedRawTailChars = 4000;
+
+/// Why a FAILED call record carries no usage.
+const String kUsageNotExposedNote = 'not exposed by core v0.1.2';
 
 /// [text] cut to [maxChars] with a truncation note.
 String capText(String text, int maxChars) =>
@@ -61,10 +73,13 @@ String capText(String text, int maxChars) =>
 }
 
 /// Resolves a role to provider/model/maxTokens from the run's routing
-/// (`routing[role] ?? routing.default`).
+/// (`overrides[role] ?? routing[role] ?? routing.default`).
 class RunStageResolver implements StageConfigResolver {
-  /// Creates a resolver.
-  RunStageResolver(this.routing, this.machine);
+  /// Creates a resolver; [overrides] are per-run reroutes from call_failure answers.
+  RunStageResolver(this.routing, this.machine, {Map<String, RouteSpec>? overrides})
+    : overrides = overrides ?? <String, RouteSpec>{};
+
+  static final RegExp _routePattern = RegExp(r'([A-Za-z0-9._-]+):(\S+)');
 
   /// Role -> route of the run file.
   final Map<String, RouteSpec> routing;
@@ -72,8 +87,34 @@ class RunStageResolver implements StageConfigResolver {
   /// The machine (for the provider kind).
   final MachineConfig machine;
 
-  /// The route of [role], falling back to `default`.
-  RouteSpec? routeFor(String role) => routing[role] ?? routing['default'];
+  /// Role -> route chosen by a human for the rest of the run (mutable).
+  final Map<String, RouteSpec> overrides;
+
+  /// The route of [role]: an override first, then the run file, then `default`.
+  RouteSpec? routeFor(String role) => overrides[role] ?? routing[role] ?? routing['default'];
+
+  /// Switches [RouteSpec.role] to [route] for the rest of the run.
+  void setOverride(RouteSpec route) => overrides[route.role] = route;
+
+  /// The overrides as role -> `providerId:model` (persisted in the run folder).
+  Map<String, String> get overrideLabels => {for (final e in overrides.entries) e.key: e.value.label};
+
+  /// The first `providerId:model` token of [text] as a route of [role], or null.
+  static RouteSpec? parseRoute(String role, String text) {
+    final m = _routePattern.firstMatch(text.trim());
+    if (m == null) return null;
+    return RouteSpec(role: role, providerId: m.group(1)!, model: m.group(2)!);
+  }
+
+  /// Parses persisted role -> `providerId:model` labels (invalid entries are dropped).
+  static Map<String, RouteSpec> overridesFromLabels(Map<String, String> labels) {
+    final out = <String, RouteSpec>{};
+    for (final e in labels.entries) {
+      final route = parseRoute(e.key, e.value);
+      if (route != null) out[e.key] = route;
+    }
+    return out;
+  }
 
   /// The stage config of [role]; throws StateError without a route.
   StageConfig configFor(String role) {
@@ -104,9 +145,155 @@ class FixedRoleResolver implements StageConfigResolver {
   Future<StageConfig> resolve(String stage) => inner.resolve(role);
 }
 
+/// Size metadata of one request, recorded when the call fails.
+class CallRequestMeta {
+  /// Creates the metadata.
+  const CallRequestMeta({
+    required this.schemaName,
+    required this.systemChars,
+    required this.inputChars,
+    this.fileCount = 0,
+    this.fileChars = 0,
+    this.sectionCount = 0,
+    this.sectionChars = 0,
+    this.imageCount = 0,
+  });
+
+  /// The metadata of a request built from these call arguments.
+  factory CallRequestMeta.of({
+    required StructuredCallPart part,
+    required String input,
+    List<FileAttachment> files = const [],
+    List<String> contextSections = const [],
+    List<ContextImage> images = const [],
+  }) {
+    var fileChars = 0;
+    for (final f in files) {
+      fileChars += f.path.length + f.content.length;
+    }
+    var sectionChars = 0;
+    for (final s in contextSections) {
+      sectionChars += s.length;
+    }
+    return CallRequestMeta(
+      schemaName: part.outputName,
+      systemChars: part.systemInstructions.length,
+      inputChars: input.length,
+      fileCount: files.length,
+      fileChars: fileChars,
+      sectionCount: contextSections.length,
+      sectionChars: sectionChars,
+      imageCount: images.length,
+    );
+  }
+
+  /// The output schema name.
+  final String schemaName;
+
+  /// Chars of the system instructions.
+  final int systemChars;
+
+  /// Chars of the input text.
+  final int inputChars;
+
+  /// Attached files.
+  final int fileCount;
+
+  /// Chars of the attached files (paths plus contents).
+  final int fileChars;
+
+  /// Context sections.
+  final int sectionCount;
+
+  /// Chars of the context sections.
+  final int sectionChars;
+
+  /// Context images.
+  final int imageCount;
+
+  /// Chars of the user turn: input, files and sections.
+  int get userChars => inputChars + fileChars + sectionChars;
+
+  /// Rough token estimate of [chars] (chars / 4, rounded up).
+  static int estimateTokens(int chars) => (chars + 3) ~/ 4;
+
+  /// JSON representation for a FAILED call record.
+  Map<String, Object?> toJson({int? maxOutputTokens}) => {
+    'schemaName': schemaName,
+    'systemChars': systemChars,
+    'systemTokensEstimate': estimateTokens(systemChars),
+    'userChars': userChars,
+    'userTokensEstimate': estimateTokens(userChars),
+    'inputChars': inputChars,
+    'fileCount': fileCount,
+    'fileChars': fileChars,
+    'sectionCount': sectionCount,
+    'sectionChars': sectionChars,
+    'imageCount': imageCount,
+    'maxOutputTokens': maxOutputTokens,
+  };
+}
+
+/// What the sink recorded about the last failed call.
+class CallFailureInfo {
+  /// Creates the record.
+  const CallFailureInfo({required this.file, this.providerId, this.model, this.attempts = 0, required this.error});
+
+  /// The FAILED record in the run folder.
+  final String file;
+
+  /// Provider id (null when the route could not be resolved).
+  final String? providerId;
+
+  /// Model (null when the route could not be resolved).
+  final String? model;
+
+  /// Provider attempts made.
+  final int attempts;
+
+  /// The final error.
+  final Object error;
+
+  /// `providerId:model`, or a placeholder when unresolved.
+  String get routeLabel => providerId == null ? '(unresolved route)' : '$providerId:$model';
+}
+
+/// The error fields a FAILED record carries; non-core errors get nulls.
+Map<String, Object?> describeCallError(Object error) {
+  if (error is AiApiException) {
+    return {
+      'class': error.runtimeType.toString(),
+      'statusCode': error.statusCode,
+      'detailsCode': error.detailsCode,
+      'phase': error.phase,
+      'retryable': error.retryable,
+      'failureCategory': error.failureCategory.name,
+      'message': capText(error.message, 4000),
+    };
+  }
+  return {
+    'class': error.runtimeType.toString(),
+    'statusCode': null,
+    'detailsCode': null,
+    'phase': null,
+    'retryable': null,
+    'failureCategory': null,
+    'message': capText('$error', 4000),
+  };
+}
+
+/// The last [kFailedRawTailChars] chars of the raw response of [error], or null.
+String? rawResponseTailOf(Object error) {
+  if (error is! AiApiException) return null;
+  final raw = error.rawResponse;
+  if (raw == null || raw.isEmpty) return null;
+  return raw.length > kFailedRawTailChars ? raw.substring(raw.length - kFailedRawTailChars) : raw;
+}
+
 /// Writes every AI call into the run trail: call_started / call_retry /
-/// call_finished events, `calls/<seq>_<step>_<role>.json` records, cost
-/// accounting and cost_update events.
+/// call_finished events, `calls/seq_step_role.json` records (and
+/// `_FAILED.json` records for failed calls), cost accounting and
+/// cost_update events.
 class EventCallLogSink extends CallLogSink {
   /// Creates a sink.
   EventCallLogSink({
@@ -144,10 +331,22 @@ class EventCallLogSink extends CallLogSink {
 
   final Set<String> _unpriced;
 
+  CallRequestMeta? _pending;
+  CallFailureInfo? _lastFailure;
+
+  /// The last failed call this sink recorded (null when none failed).
+  CallFailureInfo? get lastFailure => _lastFailure;
+
+  /// Remembers the request metadata of the next call (used by its FAILED record).
+  void prepareRequest(CallRequestMeta meta) => _pending = meta;
+
   static String _safe(String raw) {
     final s = raw.replaceAll(RegExp(r'[^A-Za-z0-9._-]+'), '-');
     return s.isEmpty ? '-' : s;
   }
+
+  String _callFile({String suffix = ''}) =>
+      'calls/${folder.nextSeq.toString().padLeft(4, '0')}_${_safe(step)}_${_safe(role)}$suffix.json';
 
   @override
   void onStarted(String stage, StageConfig c, Map<String, Object?> tags) {
@@ -172,6 +371,7 @@ class EventCallLogSink extends CallLogSink {
 
   @override
   void onFinished(CallRecord r) {
+    _pending = null;
     final usage = r.result.usage;
     final costUsd = priceTable.costUsd(usage);
     if (costUsd == null && (usage.inputTokens > 0 || usage.billableOutputTokens > 0) && _unpriced.add(usage.model)) {
@@ -180,7 +380,7 @@ class EventCallLogSink extends CallLogSink {
         'model': usage.model,
       }, step: step);
     }
-    final file = 'calls/${folder.nextSeq.toString().padLeft(4, '0')}_${_safe(step)}_${_safe(role)}.json';
+    final file = _callFile();
     folder.writeJson(file, redactor.redactJson(_record(r, costUsd)));
     folder.append(RunEventType.callFinished, {
       'role': role,
@@ -210,6 +410,38 @@ class EventCallLogSink extends CallLogSink {
 
   @override
   void onFailed(String stage, StageConfig? c, Object error, int attempts, Map<String, Object?> tags) {
+    final pending = _pending;
+    _pending = null;
+    final file = _callFile(suffix: '_FAILED');
+    final described = describeCallError(error);
+    folder.writeJson(
+      file,
+      redactor.redactJson({
+        'stage': stage,
+        'step': step,
+        'role': role,
+        'ok': false,
+        'provider': c?.providerId,
+        'model': c?.model,
+        'maxTokens': c?.maxTokens,
+        'attempts': attempts,
+        'tags': {for (final e in tags.entries) e.key: '${e.value}'},
+        'error': described,
+        'request': pending?.toJson(maxOutputTokens: c?.maxTokens),
+        'rawResponseTail': rawResponseTailOf(error),
+        'usage': null,
+        'usageNote': kUsageNotExposedNote,
+        'costUsd': null,
+        'costNote': 'unknown - the core exposes no usage for failed calls, so they add no cost',
+      }),
+    );
+    _lastFailure = CallFailureInfo(
+      file: file,
+      providerId: c?.providerId,
+      model: c?.model,
+      attempts: attempts,
+      error: error,
+    );
     folder.append(RunEventType.callFinished, {
       'error': capText('$error', 2000),
       'role': role,
@@ -217,6 +449,10 @@ class EventCallLogSink extends CallLogSink {
       'provider': c?.providerId,
       'model': c?.model,
       'attempts': attempts,
+      'errorClass': described['class'],
+      'detailsCode': described['detailsCode'],
+      'costUsd': null,
+      'file': file,
     }, step: step);
   }
 
@@ -246,5 +482,203 @@ class EventCallLogSink extends CallLogSink {
       'usage': r.result.usage.toJson(),
       'costUsd': costUsd,
     };
+  }
+}
+
+/// What a human chose on a call_failure escalation.
+enum CallFailureChoice {
+  /// The same call runs again on the same route.
+  retry,
+
+  /// The role switches to a new route for the rest of the run; the call runs again.
+  reroute,
+
+  /// The error is rethrown; the step fails as without the escalation.
+  abort,
+}
+
+/// A StageRunner that turns a finally failed call (non-retryable or after the
+/// core retries) into a call_failure escalation: retry repeats the call,
+/// reroute switches the role's route for the rest of the run (persisted in
+/// the run folder), abort rethrows. RunCancelled always propagates.
+class CallFailureStageRunner extends StageRunner {
+  /// Creates the runner for [role] on the shared [runResolver].
+  CallFailureStageRunner({
+    required this.runResolver,
+    required this.role,
+    required super.providers,
+    required this.callSink,
+    required this.escalate,
+    this.isCancelled,
+    super.sleep,
+  }) : super(resolver: FixedRoleResolver(runResolver, role), sink: callSink);
+
+  /// The run resolver (shared by all runners; holds the overrides).
+  final RunStageResolver runResolver;
+
+  /// The routed role.
+  final String role;
+
+  /// The sink recording the calls (and the FAILED records).
+  final EventCallLogSink callSink;
+
+  /// Hands an escalation to a human and waits (StepContext.escalate).
+  final Future<EscalationAnswer> Function(Escalation escalation) escalate;
+
+  /// True when the run is cancelled (a failure then propagates unasked).
+  final bool Function()? isCancelled;
+
+  static const List<String> _truncationMarkers = [
+    'output_truncated',
+    'max_tokens',
+    'max_output_tokens',
+    'maxtokens',
+    'context length',
+    'context_length',
+    'context window',
+    'too many tokens',
+    'prompt is too long',
+    'truncated',
+  ];
+
+  /// The recommended option for [error]: reroute for truncation and context
+  /// length, retry for transport and 5xx/408/429, abort otherwise.
+  static String recommendationFor(Object error) {
+    final code = error is AiApiException ? (error.detailsCode ?? '').toLowerCase() : '';
+    final text = '$error'.toLowerCase();
+    if (_truncationMarkers.any((m) => code.contains(m) || text.contains(m))) return 'reroute';
+    if (error is TimeoutException) return 'retry';
+    if (error is AiApiException) {
+      final s = error.statusCode;
+      if (error.failureCategory == AiFailureCategory.networkFailure || s >= 500 || s == 408 || s == 429) {
+        return 'retry';
+      }
+    }
+    return 'abort';
+  }
+
+  void _emit(String type, Map<String, Object?> data) =>
+      callSink.folder.append(type, data, step: callSink.step == '-' ? null : callSink.step);
+
+  @override
+  Future<StructuredResult> execute({
+    required String stage,
+    required StructuredCallPart part,
+    required String input,
+    List<ContextImage> images = const [],
+    List<FileAttachment> files = const [],
+    List<String> contextSections = const [],
+    String? reasoningEffort,
+    Map<String, Object?> tags = const {},
+  }) async {
+    final meta = CallRequestMeta.of(
+      part: part,
+      input: input,
+      files: files,
+      contextSections: contextSections,
+      images: images,
+    );
+    while (true) {
+      callSink.prepareRequest(meta);
+      try {
+        return await super.execute(
+          stage: stage,
+          part: part,
+          input: input,
+          images: images,
+          files: files,
+          contextSections: contextSections,
+          reasoningEffort: reasoningEffort,
+          tags: tags,
+        );
+      } on RunCancelled {
+        rethrow;
+      } catch (error) {
+        if (isCancelled?.call() ?? false) rethrow;
+        final choice = await _decide(stage, error);
+        if (choice == CallFailureChoice.abort) rethrow;
+      }
+    }
+  }
+
+  Future<CallFailureChoice> _decide(String stage, Object error) async {
+    final failure = callSink.lastFailure;
+    final recommendation = recommendationFor(error);
+    var note = '';
+    while (true) {
+      final answer = await escalate(_escalation(stage, error, failure, recommendation, note));
+      final option = (answer.optionId ?? '').trim().toLowerCase();
+      final text = answer.text.trim();
+      final route = RunStageResolver.parseRoute(role, text);
+      final choice = option.isNotEmpty ? option : (route != null ? 'reroute' : text.toLowerCase());
+      if (choice == 'retry') {
+        _emit(RunEventType.info, {'message': 'call_failure: retrying the $role call', 'role': role, 'stage': stage});
+        return CallFailureChoice.retry;
+      }
+      if (choice == 'reroute') {
+        if (route == null) {
+          note = 'The previous answer chose reroute but gave no route ("$text"). Give it as providerId:model.';
+          _emit(RunEventType.warning, {'message': 'call_failure: reroute without a route - asking again', 'role': role});
+          continue;
+        }
+        if (!runResolver.machine.providers.containsKey(route.providerId)) {
+          note =
+              'The previous answer named provider "${route.providerId}", which machine.yaml does not define '
+              '(providers: ${runResolver.machine.providers.keys.join(', ')}).';
+          _emit(RunEventType.warning, {
+            'message': 'call_failure: unknown provider ${route.providerId} - asking again',
+            'role': role,
+            'route': route.label,
+          });
+          continue;
+        }
+        runResolver.setOverride(route);
+        callSink.folder.writeRoutingOverrides(runResolver.overrideLabels);
+        _emit(RunEventType.info, {
+          'message': 'call_failure: role $role rerouted to ${route.label} for the rest of the run',
+          'role': role,
+          'route': route.label,
+          'stage': stage,
+        });
+        return CallFailureChoice.reroute;
+      }
+      _emit(RunEventType.info, {'message': 'call_failure: abort - the step fails', 'role': role, 'stage': stage});
+      return CallFailureChoice.abort;
+    }
+  }
+
+  Escalation _escalation(String stage, Object error, CallFailureInfo? failure, String recommendation, String note) {
+    final described = describeCallError(error);
+    final message = capText('${described['message'] ?? error}'.replaceAll(RegExp(r'\s+'), ' ').trim(), 300);
+    final routeLabel = failure?.routeLabel ?? runResolver.routeFor(role)?.label ?? '(no route)';
+    final file = failure?.file ?? '(not recorded)';
+    final context = StringBuffer()
+      ..writeln('- Step: ${callSink.step}')
+      ..writeln('- Role: $role (stage $stage)')
+      ..writeln('- Route: $routeLabel')
+      ..writeln('- Attempts: ${failure?.attempts ?? 0}')
+      ..writeln('- Error: ${described['class']} code=${described['detailsCode']} phase=${described['phase']} '
+          'retryable=${described['retryable']} status=${described['statusCode']}')
+      ..writeln('- Message: $message')
+      ..writeln('- Failed call record: $file')
+      ..writeln('- Usage on failure: $kUsageNotExposedNote')
+      ..writeln()
+      ..writeln('Machine providers: ${runResolver.machine.providers.keys.join(', ')}')
+      ..writeln("Reroute: answer with option `reroute` and the new route as text, e.g. `--text 'providerId:model'`. "
+          'The role keeps that route for the rest of the run (also after resume).');
+    if (note.isNotEmpty) {
+      context
+        ..writeln()
+        ..writeln('Note: $note');
+    }
+    return Escalation(
+      escalationClass: EscalationClass.callFailure,
+      question:
+          'The $role call of step ${callSink.step} on $routeLabel failed for good: $message. '
+          'Retry, reroute or abort? (failed call: $file)',
+      context: context.toString(),
+      options: kCallFailureOptions,
+      recommendation: recommendation,
+    );
   }
 }

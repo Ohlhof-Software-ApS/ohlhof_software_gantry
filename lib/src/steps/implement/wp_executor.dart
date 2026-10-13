@@ -15,6 +15,7 @@ import '../../events/run_event.dart';
 import '../../gates/gate_runner.dart';
 import '../../gates/seam_check.dart';
 import '../../sandbox/applier.dart';
+import '../../sandbox/git_client.dart' show CommitResult;
 import '../../sandbox/workspace_sandbox.dart';
 import 'implement_parts.dart';
 import 'manual_tasks.dart';
@@ -37,6 +38,9 @@ class WpResult {
     this.stopReason,
     this.committedProjects = const [],
     this.manualTasks = const [],
+    this.decisionNotes = const [],
+    this.deleted = const [],
+    this.uncommittedChanges = const [],
   });
 
   /// WP index.
@@ -72,6 +76,15 @@ class WpResult {
   /// Manual tasks of this WP.
   final List<ManualTask> manualTasks;
 
+  /// How the executor says the covered decisions were satisfied (latest per id).
+  final List<DecisionNote> decisionNotes;
+
+  /// Project-prefixed paths deleted over all attempts.
+  final List<String> deleted;
+
+  /// Project-prefixed paths changed in the worktrees but not written by the applier (left uncommitted).
+  final List<String> uncommittedChanges;
+
   /// JSON representation (blackboard `wpResults` entry).
   Map<String, Object?> toJson() => {
     'index': index,
@@ -81,10 +94,13 @@ class WpResult {
     'stopReason': stopReason,
     'applied': [for (final a in applied) a.toJson()],
     'skipped': [for (final s in skipped) s.toJson()],
+    'deleted': deleted,
     'gates': gates,
     'summary': summary,
     'committed': committedProjects,
+    'uncommitted': uncommittedChanges,
     'manualTasks': [for (final t in manualTasks) t.toJson()],
+    'decisionNotes': [for (final n in decisionNotes) n.toJson()],
   };
 }
 
@@ -107,7 +123,8 @@ class WpSnapshot {
 }
 
 /// Executes one work package: budgeted context, implement call, apply via
-/// the guard, per-WP gates, fix loop under the stop rules, commit, trail.
+/// the guard (writes and deletions), per-WP gates, fix loop under the stop
+/// rules, a commit of exactly the applier's paths, trail.
 /// A registered service and a RunHook (attaches to the run in beforeSteps);
 /// triage reuses it.
 class WpExecutor extends RunHook {
@@ -145,6 +162,9 @@ class WpExecutor extends RunHook {
     final sandbox = _ctx?.services.maybe<WorkspaceSandbox>();
     return sandbox != null && sandbox.isPrepared;
   }
+
+  /// The worktree root of [project] (override or prepared sandbox).
+  String projectRootFor(String project) => _rootFn(context)(project);
 
   String Function(String) _rootFn(StepContext ctx) {
     final explicit = projectRootOf;
@@ -264,7 +284,8 @@ class WpExecutor extends RunHook {
 
   /// Executes [wp]: up to 1 + [fixAttempts] implement calls, gates
   /// [perWpGates] on every touched project plus the WP's acceptance tests,
-  /// commits and persists the trail. Throws RunCancelled when cancelled.
+  /// commits exactly the written and deleted paths and persists the trail.
+  /// Throws RunCancelled when cancelled.
   Future<WpResult> execute(
     PlanWorkPackage wp, {
     String? fixHint,
@@ -298,18 +319,24 @@ class WpExecutor extends RunHook {
     final contract = ContextSelector.contractFilesFor(wpProjects, workspace);
     final dossier = dossierFiles(ctx.blackboard);
     final dossierText = dossierSummary(ctx.blackboard);
+    final decisions = ctx.decisions;
+    final covered = ImplementPart.coveredDecisions(wp, [...decisions, ...?usedPlan?.decisions]);
     ctx.stopRules.resetFixRounds();
     ctx.emit(RunEventType.info, {
       'message': 'WP ${wp.index} ${wp.title}: start',
       'wp': wp.index,
       'files': wp.files,
       'hubFiles': wp.hubFiles,
+      if (covered.isNotEmpty) 'covers': [for (final d in covered) d.id],
     });
 
     final applied = <AppliedFile>[];
     final skipped = <SkippedFile>[];
+    final deleted = <String>[];
+    final changedPaths = <String, Set<String>>{};
     final touched = <String>{};
     final tasks = <ManualTask>[];
+    final notes = <String, DecisionNote>{};
     var reports = <GateReport>[];
     var attempt = 0;
     var gateOutput = '';
@@ -351,6 +378,7 @@ class WpExecutor extends RunHook {
         attempt: attempt,
         gateOutput: gateOutput,
         hint: fixHint,
+        decisions: decisions,
       );
 
       Map<String, dynamic> json;
@@ -376,13 +404,25 @@ class WpExecutor extends RunHook {
 
       final output = ImplementOutput.parse(json, wp: wp.index);
       summary = output.summary;
+      for (final n in output.decisionNotes) {
+        notes[n.id.trim()] = n;
+      }
+      final deleteRequests = [
+        for (final d in output.deleteFiles)
+          if (!deleted.contains(normalizeRelPath(d))) d,
+      ];
       final applyReport = await applier.apply(
         output.files,
+        deleteFiles: deleteRequests,
         ctx: ctx,
         eventData: {'wp': wp.index, 'attempt': attempt},
       );
       applied.addAll(applyReport.applied);
       skipped.addAll(applyReport.skipped);
+      deleted.addAll(applyReport.deleted);
+      for (final e in applyReport.pathsByProject.entries) {
+        changedPaths.putIfAbsent(e.key, () => <String>{}).addAll(e.value);
+      }
       touched.addAll(applyReport.touchedProjects);
       tasks.addAll(output.manualTasks);
       for (final d in output.newDependencies) {
@@ -449,17 +489,41 @@ class WpExecutor extends RunHook {
       gateOutput = gateOutputForModel(redReports);
     }
 
-    if (applied.isEmpty && wp.files.isNotEmpty) stopReason ??= 'no file was written';
-    final red =
-        callFailed ||
-        reports.any((r) => r.isRed || r.status == GateStatus.env) ||
-        (applied.isEmpty && wp.files.isNotEmpty);
+    final nothingChanged = applied.isEmpty && deleted.isEmpty && wp.files.isNotEmpty;
+    if (nothingChanged) stopReason ??= 'no file was written';
+    final red = callFailed || reports.any((r) => r.isRed || r.status == GateStatus.env) || nothingChanged;
+
+    final missingNotes = [
+      for (final d in covered)
+        if (!notes.containsKey(d.id.trim())) d.id,
+    ];
+    if (!callFailed && missingNotes.isNotEmpty) {
+      ctx.emit(RunEventType.warning, {
+        'message': 'WP ${wp.index}: no decision note for covered decision(s) ${missingNotes.join(', ')}',
+        'wp': wp.index,
+        'missing': missingNotes,
+      });
+    }
 
     final committed = <String>[];
+    final uncommitted = <String>[];
     final message = 'gantry(${ctx.folder.runId}): WP ${wp.index} ${wp.title}';
     for (final p in touched.toList()..sort()) {
       try {
-        if (await _commit(ctx, p, message)) committed.add(p);
+        final r = await _commit(ctx, p, message, changedPaths[p] ?? const <String>{});
+        if (r.committed) committed.add(p);
+        if (r.otherChanges.isNotEmpty) {
+          uncommitted.addAll([for (final o in r.otherChanges) '$p/$o']);
+          final shown = r.otherChanges.take(10).join(', ');
+          final more = r.otherChanges.length > 10 ? ' (+${r.otherChanges.length - 10} more)' : '';
+          ctx.emit(RunEventType.warning, {
+            'message':
+                'WP ${wp.index}: ${r.otherChanges.length} change(s) in $p not written by the applier stay uncommitted: $shown$more',
+            'project': p,
+            'wp': wp.index,
+            'uncommitted': r.otherChanges,
+          });
+        }
       } catch (error) {
         ctx.emit(RunEventType.warning, {'message': 'commit in $p failed: $error', 'project': p, 'wp': wp.index});
       }
@@ -480,24 +544,29 @@ class WpExecutor extends RunHook {
       stopReason: red ? stopReason : null,
       committedProjects: committed,
       manualTasks: wpTasks,
+      decisionNotes: List.unmodifiable(notes.values),
+      deleted: List.unmodifiable(deleted),
+      uncommittedChanges: List.unmodifiable(uncommitted),
     );
     _storeResult(ctx, result);
     ctx.emit(RunEventType.info, {
       'message':
           'WP ${wp.index} ${wp.title}: ${red ? 'RED' : 'green'} after $attempt attempt(s), '
-          '${applied.length} file(s) written, ${skipped.length} skipped${red && stopReason != null ? ' - $stopReason' : ''}',
+          '${applied.length} file(s) written, ${deleted.length} deleted, ${skipped.length} skipped'
+          '${red && stopReason != null ? ' - $stopReason' : ''}',
       'wp': wp.index,
       'red': red,
       'committed': committed,
+      'deleted': deleted,
     });
     return result;
   }
 
-  Future<bool> _commit(StepContext ctx, String project, String message) {
+  Future<CommitResult> _commit(StepContext ctx, String project, String message, Iterable<String> paths) async {
     final override = commit;
-    if (override != null) return override(project, message);
+    if (override != null) return CommitResult(committed: await override(project, message));
     final sandbox = ctx.services.get<WorkspaceSandbox>();
-    return sandbox.git.commitAll(sandbox.projectRoot(project), message);
+    return sandbox.commitPaths(project, message, paths);
   }
 
   Future<List<GateReport>> _runGates(
@@ -571,6 +640,8 @@ class WpExecutor extends RunHook {
       ],
       'manualTasks': [for (final t in output.manualTasks) t.toJson()],
       'newDependencies': [for (final d in output.newDependencies) d.toJson()],
+      'decisionNotes': [for (final n in output.decisionNotes) n.toJson()],
+      'deleteFiles': output.deleteFiles,
       'apply': applyReport.toJson(),
       'gates': [for (final r in reports) r.toJson(includeTail: false)],
     });

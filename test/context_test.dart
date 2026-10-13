@@ -4,7 +4,7 @@ import 'package:ohlhof_software_gantry/gantry.dart';
 import 'package:test/test.dart';
 
 const _dartSample = '''
-import 'package:hello_pkg/src/util.dart';
+import 'package:ohlhof_software_gantry/src/util.dart';
 
 /// Greets people.
 class Greeter {
@@ -85,6 +85,25 @@ ContextSelection _select(int budget) {
   );
 }
 
+const _decisions = [
+  RunDecision(id: 'a2', text: 'second answer', source: 'run.e3'),
+  RunDecision(id: 'd1', text: 'Use REST, not gRPC'),
+  RunDecision(id: 'a10', text: 'tenth answer', source: 'run.e12'),
+  RunDecision(id: 'a1', text: 'first answer', source: 'run.e1'),
+  RunDecision(id: 'd1', text: 'duplicate must be dropped'),
+  RunDecision(id: 'p1', text: 'plan decision', source: 'plan'),
+];
+
+void _expectBlock(String prompt, {String? before}) {
+  expect(prompt, contains(kDecisionBlockHeading));
+  expect(prompt, contains('- [d1] Use REST, not gRPC'));
+  expect(prompt, contains('- [a1] first answer'));
+  expect(prompt, isNot(contains('duplicate must be dropped')));
+  if (before != null) {
+    expect(prompt.indexOf(kDecisionBlockHeading), lessThan(prompt.indexOf(before)));
+  }
+}
+
 void main() {
   group('surface extraction', () {
     test('Dart: class, method, getter, doc comments, private skipped', () {
@@ -92,7 +111,7 @@ void main() {
         const SourceFile(path: 'hello/lib/greeter.dart', content: _dartSample),
       );
       expect(entry.language, 'dart');
-      expect(entry.imports, ['package:hello_pkg/src/util.dart']);
+      expect(entry.imports, ['package:ohlhof_software_gantry/src/util.dart']);
       final sigs = entry.members.map((m) => m.signature).toList();
       expect(sigs, contains('class Greeter'));
       expect(sigs, contains('String greet(String name)'));
@@ -352,6 +371,92 @@ void main() {
       final some = reader.readFiles(['app/lib/a.dart', 'app/lib/missing.dart']);
       expect(some.files.single.path, 'app/lib/a.dart');
       expect(some.notes.single, contains('missing.dart'));
+    });
+  });
+
+  group('binding decisions', () {
+    test('rendering: empty, order (run file first, answers by number) and ids', () {
+      expect(renderDecisionBlock(const []), '');
+      final lines = renderDecisionBlock(_decisions).trimRight().split('\n');
+      expect(lines, [
+        kDecisionBlockHeading,
+        '- [d1] Use REST, not gRPC',
+        '- [p1] plan decision',
+        '- [a1] first answer',
+        '- [a2] second answer',
+        '- [a10] tenth answer',
+      ]);
+      expect(answerDecisionNumber('a12'), 12);
+      expect(answerDecisionNumber('d1'), isNull);
+    });
+
+    test('derive prompt carries the block after the intent', () {
+      final prompt = DerivePart.buildInput(intent: 'Build it.', writePolicy: '', decisions: _decisions);
+      _expectBlock(prompt, before: '### EXISTING CODE ###');
+      expect(prompt.indexOf('### END RUN INTENT ###'), lessThan(prompt.indexOf(kDecisionBlockHeading)));
+      expect(DerivePart.buildInput(intent: 'Build it.', writePolicy: ''), isNot(contains(kDecisionBlockHeading)));
+    });
+
+    test('implement prompt carries the block (also on fix rounds)', () {
+      const wp = PlanWorkPackage(index: 1, title: 'Greeting');
+      final prompt = ImplementPart.buildInput(
+        intent: 'Build it.',
+        wp: wp,
+        writePolicy: '',
+        contextExplanation: 'ctx',
+        decisions: _decisions,
+      );
+      _expectBlock(prompt, before: '### WORK PLAN CONTEXT ###');
+      final fix = ImplementPart.buildInput(
+        intent: 'Build it.',
+        wp: wp,
+        writePolicy: '',
+        contextExplanation: 'ctx',
+        attempt: 2,
+        gateOutput: 'red',
+        decisions: _decisions,
+      );
+      _expectBlock(fix, before: '### FIX ROUND 2');
+      expect(
+        ImplementPart.buildInput(intent: 'x', wp: wp, writePolicy: '', contextExplanation: ''),
+        isNot(contains(kDecisionBlockHeading)),
+      );
+    });
+
+    test('triage prompt carries the block', () {
+      final prompt = TriagePart.buildInput(
+        intent: 'Build it.',
+        cycle: 1,
+        maxCycles: 2,
+        redGates: 'Gate static red',
+        diffs: const {'app': 'diff'},
+        contextExplanation: 'ctx',
+        decisions: _decisions,
+      );
+      _expectBlock(prompt, before: '### TRIAGE CYCLE 1 of 2 ###');
+    });
+
+    test('review mapper and reducer prompts carry the block', () {
+      final mapper = ReviewMapPart.buildInput(
+        intent: 'Build it.',
+        project: 'app',
+        planOverview: 'Plan: x',
+        diff: 'diff',
+        gateLines: '',
+        contextExplanation: 'ctx',
+        decisions: _decisions,
+      );
+      _expectBlock(mapper, before: '### THE WORK PLAN AS EXECUTED (overview) ###');
+      final reducer = ReviewReducePart.buildInput(
+        intent: 'Build it.',
+        maps: const [ReviewMapOutput(project: 'app')],
+        seams: '',
+        finalGates: '',
+        finalGatesRed: false,
+        planOverview: 'Plan: x',
+        decisions: _decisions,
+      );
+      _expectBlock(reducer, before: '### FINAL GATE RESULTS ###');
     });
   });
 }
