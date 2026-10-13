@@ -134,6 +134,18 @@ abstract final class GateOutputParser {
 
   static List<String> _testLines(String output) => [for (final l in _lines(output)) l.replaceAll(_ansi, '')];
 
+  /// True when [output] carries dart/flutter test runner markers: the
+  /// `Some tests failed` line, a `Failing tests:` block or an error progress
+  /// line ending in `[E]`.
+  static bool hasTestRunnerMarkers(String output) {
+    if (output.contains(someTestsFailedMarker)) return true;
+    for (final line in _testLines(output)) {
+      if (line.trim() == failingTestsHeader) return true;
+      if (_testError.hasMatch(line)) return true;
+    }
+    return false;
+  }
+
   /// dart/flutter analyze lines (bullet or ` - ` separators, message-first
   /// or file-first); errors, warnings and infos all count.
   static List<Signature> parseAnalyze(String output, {required String project, Iterable<String> roots = const []}) {
@@ -349,7 +361,9 @@ List<Signature> diffSignatures(Iterable<Signature> current, Iterable<Signature> 
 
 /// Why a gate run is an environment failure, or null when it is not:
 /// runner env_failure/timeout, a stack envPattern in the output of a failed
-/// run, or a non-zero exit with unparsed output.
+/// run (skipped when the output carries test-runner markers, so a test name
+/// or expectation text never turns a code failure into env), or a non-zero
+/// exit with unparsed output.
 String? envReasonOf({
   required RunnerStatus status,
   required int exitCode,
@@ -360,10 +374,12 @@ String? envReasonOf({
   if (status == RunnerStatus.envFailure) return 'runner env_failure';
   if (status == RunnerStatus.timeout) return 'runner timeout';
   if (status == RunnerStatus.passed && exitCode == 0) return null;
-  final lower = output.toLowerCase();
-  for (final p in envPatterns) {
-    final t = p.trim();
-    if (t.isNotEmpty && lower.contains(t.toLowerCase())) return 'env pattern "$t"';
+  if (envPatterns.isNotEmpty && !GateOutputParser.hasTestRunnerMarkers(output)) {
+    final lower = output.toLowerCase();
+    for (final p in envPatterns) {
+      final t = p.trim();
+      if (t.isNotEmpty && lower.contains(t.toLowerCase())) return 'env pattern "$t"';
+    }
   }
   if (unparsed) return 'unparsed output (exit $exitCode)';
   return null;

@@ -33,6 +33,12 @@ enum RunnerStatus {
   final String jsonName;
 }
 
+/// Max chars of the full runner output kept for parsing (2 MB).
+const int kRunnerOutputCapChars = 2 * 1024 * 1024;
+
+/// The start of the marker line inserted where capped output was cut.
+const String kOutputCappedMarker = '[gantry: output capped';
+
 /// The last [lines] lines / [chars] chars of [text].
 String tailLog(String text, {int lines = 200, int chars = 16000}) {
   final all = text.replaceAll('\r\n', '\n').split('\n');
@@ -40,6 +46,19 @@ String tailLog(String text, {int lines = 200, int chars = 16000}) {
   var t = all.sublist(start).join('\n').trimRight();
   if (t.length > chars) t = t.substring(t.length - chars);
   return t;
+}
+
+/// [text] (CRLF normalised) limited to [maxChars]: when longer, the head and
+/// the tail half are kept around a marker line naming the omitted chars.
+({String text, bool capped}) capFullOutput(String text, {int maxChars = kRunnerOutputCapChars}) {
+  final t = text.replaceAll('\r\n', '\n');
+  if (t.length <= maxChars) return (text: t, capped: false);
+  final half = maxChars ~/ 2;
+  final omitted = t.length - 2 * half;
+  return (
+    text: '${t.substring(0, half)}\n$kOutputCappedMarker - $omitted chars omitted]\n${t.substring(t.length - half)}',
+    capped: true,
+  );
 }
 
 /// One unit of work for a runner: resolved commands in a directory.
@@ -112,6 +131,8 @@ class RunnerResult {
     this.log = '',
     this.artifacts = const [],
     this.durationMs = 0,
+    this.fullOutput,
+    this.outputCapped = false,
   });
 
   /// The status.
@@ -120,7 +141,7 @@ class RunnerResult {
   /// Exit code of the last command (-1 when none finished).
   final int exitCode;
 
-  /// Log tail.
+  /// Log tail (what is stored and reported).
   final String log;
 
   /// Collected artifact paths.
@@ -128,6 +149,15 @@ class RunnerResult {
 
   /// Wall time.
   final int durationMs;
+
+  /// The whole output up to [kRunnerOutputCapChars] (null when the runner only has the tail).
+  final String? fullOutput;
+
+  /// True when the full output exceeded the cap and its middle was cut.
+  final bool outputCapped;
+
+  /// The text parsers read: the full output, or the log tail when none exists.
+  String get output => fullOutput ?? log;
 
   /// True for [RunnerStatus.passed].
   bool get passed => status == RunnerStatus.passed;
@@ -139,6 +169,7 @@ class RunnerResult {
     'durationMs': durationMs,
     'artifacts': artifacts,
     'log': log,
+    if (outputCapped) 'outputCapped': true,
   };
 }
 

@@ -13,6 +13,9 @@ import 'diagnostics.dart';
 /// Chars of gate output kept in a report.
 const int kGateTailChars = 8000;
 
+/// Signature code of a capped output whose failures could not be verified.
+const String kOutputCappedCode = 'output_capped';
+
 /// The classified result of one gate evaluation.
 enum GateStatus {
   /// No new signatures against the baseline.
@@ -44,6 +47,7 @@ class GateExecution {
     required this.result,
     required this.parsed,
     this.envReason,
+    this.cappedWithoutSummary = false,
   });
 
   /// The resolved command ('' when it could not be resolved).
@@ -63,6 +67,9 @@ class GateExecution {
 
   /// Why this is an environment failure (null otherwise).
   final String? envReason;
+
+  /// True when the output was capped, the exit was non-zero and no failing-tests summary block was parsed.
+  final bool cappedWithoutSummary;
 
   /// The parsed signatures.
   List<Signature> get signatures => parsed.signatures;
@@ -177,6 +184,7 @@ class GateReport {
     this.envReason,
     this.aborted = false,
     this.rerun = false,
+    this.outputCapped = false,
   });
 
   /// Project.
@@ -233,6 +241,9 @@ class GateReport {
   /// True when the gate was re-run to detect flakiness.
   final bool rerun;
 
+  /// True when the full output exceeded the capture cap (its middle was cut).
+  final bool outputCapped;
+
   /// True for red reports.
   bool get isRed => status == GateStatus.red;
 
@@ -276,6 +287,7 @@ class GateReport {
     'envReason': envReason,
     'aborted': aborted,
     'rerun': rerun,
+    'outputCapped': outputCapped,
     'file': file,
     if (includeTail) 'tail': tail,
   };
@@ -284,7 +296,8 @@ class GateReport {
 /// Runs stack gates baseline-aware: the first evaluation of (project, level)
 /// also runs the gate once on the clean base commit, new signatures are
 /// current minus baseline, a red result is re-run once to detect flakiness
-/// and environment failures are escalated, never sent to a model.
+/// and environment failures are escalated, never sent to a model. Parsers
+/// always read the full runner output; reports store the tail only.
 ///
 /// A service and a RunHook: it attaches to the run context in beforeSteps.
 class GateRunner extends RunHook {
@@ -338,6 +351,14 @@ class GateRunner extends RunHook {
   static String baselineFileFor(String project, String level) =>
       'gates/baseline_${gateFileSafe(project)}_${gateFileSafe(level)}.json';
 
+  /// The signature added when a capped output of a failed run has no failing-tests summary.
+  static Signature outputCappedSignature(String project) => Signature(
+    tool: 'gate',
+    file: project,
+    code: kOutputCappedCode,
+    message: 'output exceeded the capture cap and carries no Failing tests summary - failures may be hidden',
+  );
+
   static List<String> _rootsOf(String dir) {
     final out = <String>{dir};
     try {
@@ -360,7 +381,8 @@ class GateRunner extends RunHook {
 
   /// Runs the [level] gate of [project] once in [workingDirectory] with
   /// [extraArgs] appended (test file paths) and classifies the environment.
-  /// Throws [RunCancelled] when the run is cancelled.
+  /// Parsing and env classification read the full output. Throws
+  /// [RunCancelled] when the run is cancelled.
   Future<GateExecution> execute(
     String project,
     String level,
@@ -400,16 +422,22 @@ class GateRunner extends RunHook {
     if (result.status == RunnerStatus.cancelled || ctx.cancel.isCancelled) {
       throw RunCancelled(ctx.cancel.reason ?? 'cancelled during gate $project/$level');
     }
-    final parsed = GateOutputParser.parse(
-      result.log,
-      exitCode: result.exitCode,
-      project: project,
-      roots: _rootsOf(workingDirectory),
-    );
+    final output = result.output;
+    final roots = _rootsOf(workingDirectory);
+    var parsed = GateOutputParser.parse(output, exitCode: result.exitCode, project: project, roots: roots);
+    final cappedWithoutSummary = result.outputCapped &&
+        result.exitCode != 0 &&
+        GateOutputParser.parseTestSummary(output, project: project, roots: roots).isEmpty;
+    if (cappedWithoutSummary) {
+      parsed = ParsedGateOutput(
+        signatures: List.unmodifiable([...parsed.signatures, outputCappedSignature(project)]),
+        unparsed: false,
+      );
+    }
     final envReason = envReasonOf(
       status: result.status,
       exitCode: result.exitCode,
-      output: result.log,
+      output: output,
       unparsed: parsed.unparsed,
       envPatterns: stack.envPatterns,
     );
@@ -420,6 +448,7 @@ class GateRunner extends RunHook {
       result: result,
       parsed: parsed,
       envReason: envReason,
+      cappedWithoutSummary: cappedWithoutSummary,
     );
   }
 
@@ -474,6 +503,7 @@ class GateRunner extends RunHook {
     );
     ctx.folder.writeJson(file, {
       ...result.toJson(),
+      'outputCapped': run.result.outputCapped,
       'tail': tailLog(run.result.log, chars: kGateTailChars),
     });
     ctx.emit(RunEventType.gateBaseline, {
@@ -495,7 +525,8 @@ class GateRunner extends RunHook {
 
   /// Evaluates the [level] gate of [project] against its baseline and
   /// writes `gates/<seq>_<project>_<level>.json` plus gate_result and
-  /// classification events. [onlyTestFiles] appends test paths (no
+  /// classification events. An env run that escalates writes its report
+  /// before the escalation. [onlyTestFiles] appends test paths (no
   /// baseline: every failure counts as new); [extraNewSignatures] (e.g.
   /// import violations) are merged in as new signatures.
   Future<GateReport> evaluate(
@@ -526,7 +557,16 @@ class GateRunner extends RunHook {
         final mayEscalate =
             ctx.bundle.run.stopRules.envFailure == 'escalate_once' && ctx.stopRules.shouldEscalateEnv(signature);
         if (mayEscalate) {
-          final answer = await ctx.escalate(_envEscalation(project, level, run, envReason));
+          final pending = _write(
+            project: project,
+            level: level,
+            label: label,
+            status: GateStatus.env,
+            run: run,
+            base: base,
+            emit: false,
+          );
+          final answer = await ctx.escalate(_envEscalation(project, level, run, envReason, reportFile: pending.file));
           final choice = (answer.optionId ?? answer.text).trim().toLowerCase();
           if (choice == 'retry') continue;
           return _write(
@@ -592,6 +632,17 @@ class GateRunner extends RunHook {
           'newCount': fresh.length,
         });
       }
+      if (run.cappedWithoutSummary && status != GateStatus.red) {
+        fresh = diffSignatures([...fresh, outputCappedSignature(project)], const <Signature>[]);
+        status = GateStatus.red;
+        ctx.emit(RunEventType.classification, {
+          'message': '$project/$level: capped output of a failed run without a summary block - never green',
+          'project': project,
+          'level': level,
+          'classification': 'code',
+          'newCount': fresh.length,
+        });
+      }
       return _write(
         project: project,
         level: level,
@@ -641,6 +692,7 @@ class GateRunner extends RunHook {
     List<Signature> flaky = const [],
     bool aborted = false,
     bool rerun = false,
+    bool emit = true,
   }) {
     final ctx = context;
     final baseKeys = {for (final s in base.signatures) s.key};
@@ -665,9 +717,10 @@ class GateRunner extends RunHook {
       envReason: run.envReason,
       aborted: aborted,
       rerun: rerun,
+      outputCapped: run.result.outputCapped,
     );
     ctx.folder.writeJson(file, report.toJson());
-    _emitResult(ctx, report);
+    if (emit) _emitResult(ctx, report);
     return report;
   }
 
@@ -689,10 +742,12 @@ class GateRunner extends RunHook {
     });
   }
 
-  Escalation _envEscalation(String project, String level, GateExecution run, String reason) {
+  Escalation _envEscalation(String project, String level, GateExecution run, String reason, {String reportFile = ''}) {
     final context = StringBuffer()
       ..writeln('Command: `${run.command.isEmpty ? '(not resolved)' : run.command}` in ${run.workingDirectory}')
-      ..writeln('Runner: ${run.runner}, status ${run.result.status.jsonName}, exit ${run.result.exitCode}')
+      ..writeln('Runner: ${run.runner}, status ${run.result.status.jsonName}, exit ${run.result.exitCode}');
+    if (reportFile.isNotEmpty) context.writeln('Gate report: $reportFile');
+    context
       ..writeln()
       ..writeln(
         'This is an environment failure (toolchain, SDK, network, runner), not a code problem. '
