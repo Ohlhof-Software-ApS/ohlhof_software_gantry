@@ -311,6 +311,24 @@ void main() {
     expect(v.rejected.single.citation, 'nope:1');
   });
 
+  test('review_red option texts match behaviour: fix loops, accept succeeds, stop ends needs_changes', () {
+    expect(kReviewRedOptions.map((o) => o.id), ['fix', 'accept', 'stop']);
+    final byId = {for (final o in kReviewRedOptions) o.id: o.consequence};
+    expect(byId['fix'], contains('fix WPs'));
+    expect(byId['fix'], contains('final gates re-run'));
+    expect(byId['fix'], contains('review runs again'));
+    expect(byId['accept'], contains('succeeds'));
+    expect(byId['accept'], contains('accepted'));
+    expect(byId['accept'], isNot(contains('needs_changes')));
+    expect(byId['stop'], contains('needs_changes'));
+    expect(byId['stop'], isNot(contains('fails')));
+    expect(ReviewStep.offeredOptions(canFix: true).map((o) => o.id), ['fix', 'accept', 'stop']);
+    expect(ReviewStep.offeredOptions(canFix: false).map((o) => o.id), ['accept', 'stop']);
+    for (final o in ReviewStep.offeredOptions(canFix: true)) {
+      expect(identical(o, kReviewRedOptions.firstWhere((k) => k.id == o.id)), isTrue);
+    }
+  });
+
   test('review: invalid citations are dropped and logged, a red final gate forces NOT PASSED, minors never become follow-ups', () async {
     final bundle = await fx.load();
     final provider = FakeProvider('claude', [
@@ -478,6 +496,19 @@ void main() {
     final finding = (ctx.blackboard['findings'] as List).single as Map;
     expect(finding['text'], contains('accepted by a human'));
     expect(File('${ctx.folder.path}/review.md').readAsStringSync(), contains('## Accepted by a human'));
+
+    final escalation = ctx.escalations.list().single;
+    expect(
+      [for (final o in escalation.options) o.consequence],
+      [for (final o in kReviewRedOptions) o.consequence],
+    );
+    final markdown = File('${ctx.folder.escalationsDir}/${escalation.id}.md').readAsStringSync();
+    for (final o in kReviewRedOptions) {
+      expect(markdown, contains('- `${o.id}` - ${o.label}: ${o.consequence}'));
+    }
+    expect(markdown, contains('the review step succeeds; the open findings are listed as accepted'));
+    expect(markdown, contains('with green final gates the run ends needs_changes'));
+    expect(markdown, isNot(contains('the run fails')));
   });
 
   test('review_red stop: the step stays red and the run ends needs_changes when nothing else is red', () async {

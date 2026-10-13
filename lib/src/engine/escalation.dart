@@ -103,15 +103,27 @@ const List<EscalationOption> kCallFailureOptions = [
   ),
 ];
 
-/// The options of a review_red escalation.
+/// The options of a review_red escalation and the single source of their
+/// texts: fix runs the follow-ups as fix work packages, re-runs the final
+/// gates and reviews again; accept lets the review step succeed with the open
+/// findings listed as accepted; stop leaves the step red so the run ends
+/// needs_changes when the final gates are green.
 const List<EscalationOption> kReviewRedOptions = [
-  EscalationOption(id: 'fix', label: 'Fix', consequence: 'the follow-up work packages run, then the review runs again'),
+  EscalationOption(
+    id: 'fix',
+    label: 'Fix',
+    consequence: 'the follow-ups run as fix WPs, the final gates re-run and the review runs again',
+  ),
   EscalationOption(
     id: 'accept',
     label: 'Accept',
-    consequence: 'the findings stay open by choice; the run ends needs_changes',
+    consequence: 'the review step succeeds; the open findings are listed as accepted',
   ),
-  EscalationOption(id: 'stop', label: 'Stop', consequence: 'the review stays red and the run fails'),
+  EscalationOption(
+    id: 'stop',
+    label: 'Stop',
+    consequence: 'the review stays red; with green final gates the run ends needs_changes',
+  ),
 ];
 
 /// A decision handed to a human.
