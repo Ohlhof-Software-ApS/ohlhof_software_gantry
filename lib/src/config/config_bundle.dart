@@ -72,7 +72,8 @@ class ConfigBundle {
     return bundle;
   }
 
-  /// Validates without throwing and returns every issue.
+  /// Validates without throwing and returns every issue (the path
+  /// `gantry validate` uses, including the decision coverage check).
   static Future<ValidationResult> validateOnly({
     required String configRoot,
     required String runFile,
@@ -381,6 +382,10 @@ void _crossCheck({
         }
       }
     }
+  }
+
+  if (plan != null && run != null) {
+    PlanConfig.validateDecisionCoverage(plan, run.decisions, issues);
   }
 
   if (machine != null) {
