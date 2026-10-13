@@ -351,6 +351,7 @@ class WpExecutor extends RunHook {
         attempt: attempt,
         gateOutput: gateOutput,
         hint: fixHint,
+        decisions: ctx.decisions,
       );
 
       Map<String, dynamic> json;

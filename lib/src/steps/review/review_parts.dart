@@ -3,6 +3,7 @@ import 'package:ohlhof_software_ai_core/schema.dart';
 
 import '../../config/plan_config.dart';
 import '../../config/validation.dart';
+import '../../context/decision_block.dart';
 import '../../context/surface_map.dart';
 import '../implement/implement_parts.dart' show kGantryPreamble;
 import 'citation_validator.dart';
@@ -259,7 +260,8 @@ class ReviewMapPart implements StructuredCallPart {
     return sb.toString().trim();
   }
 
-  /// The mapper input; the project files and the surface travel separately.
+  /// The mapper input; the project files and the surface travel separately
+  /// and [decisions] become the binding-decisions block after the intent.
   static String buildInput({
     required String intent,
     required String project,
@@ -269,6 +271,7 @@ class ReviewMapPart implements StructuredCallPart {
     required String contextExplanation,
     String dossierSummary = '',
     String focus = '',
+    List<RunDecision> decisions = const [],
   }) {
     final sb = StringBuffer()
       ..writeln('### REVIEW MAP — project $project ###')
@@ -281,7 +284,9 @@ class ReviewMapPart implements StructuredCallPart {
       ..writeln()
       ..writeln('### RUN INTENT ###')
       ..writeln(intent.trim().isEmpty ? '(none)' : intent.trim())
-      ..writeln('### END RUN INTENT ###')
+      ..writeln('### END RUN INTENT ###');
+    writeDecisionBlock(sb, decisions);
+    sb
       ..writeln()
       ..writeln('### THE WORK PLAN AS EXECUTED (overview) ###')
       ..writeln(planOverview.trim())
@@ -476,7 +481,8 @@ class ReviewReducePart implements StructuredCallPart {
   String get outputDescription =>
       'Workspace-wide review verdict from the per-project mapper outputs: passed flag, seam conflicts, follow-up work packages, manual tasks to verify, lesson candidates.';
 
-  /// The reducer input. No code.
+  /// The reducer input (no code); [decisions] become the binding-decisions
+  /// block right after the intent.
   static String buildInput({
     required String intent,
     required List<ReviewMapOutput> maps,
@@ -484,6 +490,7 @@ class ReviewReducePart implements StructuredCallPart {
     required String finalGates,
     required bool finalGatesRed,
     required String planOverview,
+    List<RunDecision> decisions = const [],
   }) {
     final sb = StringBuffer()
       ..writeln('### REVIEW REDUCE ###')
@@ -492,7 +499,9 @@ class ReviewReducePart implements StructuredCallPart {
       ..writeln()
       ..writeln('### RUN INTENT ###')
       ..writeln(intent.trim().isEmpty ? '(none)' : intent.trim())
-      ..writeln('### END RUN INTENT ###')
+      ..writeln('### END RUN INTENT ###');
+    writeDecisionBlock(sb, decisions);
+    sb
       ..writeln()
       ..writeln('### FINAL GATE RESULTS ###')
       ..writeln(finalGatesRed ? 'At least one final gate is RED - the review cannot pass.' : 'No final gate is red.')

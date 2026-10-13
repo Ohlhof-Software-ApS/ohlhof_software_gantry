@@ -5,6 +5,7 @@ import '../../config/plan_config.dart';
 import '../../config/stack_profile.dart';
 import '../../config/validation.dart';
 import '../../config/workspace_config.dart';
+import '../../context/decision_block.dart';
 import '../../sandbox/applier.dart';
 import 'manual_tasks.dart';
 
@@ -253,7 +254,8 @@ class ImplementPart implements StructuredCallPart {
   }
 
   /// The implement input. [attempt] > 1 adds the fix-round section with
-  /// [gateOutput]; [hint] becomes the MY NOTE block.
+  /// [gateOutput]; [hint] becomes the MY NOTE block; [decisions] become the
+  /// binding-decisions block right after the run intent.
   static String buildInput({
     required String intent,
     required PlanWorkPackage wp,
@@ -267,11 +269,14 @@ class ImplementPart implements StructuredCallPart {
     int attempt = 1,
     String gateOutput = '',
     String? hint,
+    List<RunDecision> decisions = const [],
   }) {
     final sb = StringBuffer()
       ..writeln('### RUN INTENT (what this run should achieve) ###')
       ..writeln(intent.trim().isEmpty ? '(none)' : intent.trim())
-      ..writeln('### END RUN INTENT ###')
+      ..writeln('### END RUN INTENT ###');
+    writeDecisionBlock(sb, decisions);
+    sb
       ..writeln()
       ..writeln('### WORK PLAN CONTEXT ###');
     if (plan == null) {
@@ -428,18 +433,21 @@ class DerivePart implements StructuredCallPart {
   @override
   String get outputDescription => 'Sequential work packages in the plan shape plus a change summary.';
 
-  /// The derive input; the surface map travels as a context section.
+  /// The derive input; the surface map travels as a context section and
+  /// [decisions] become the binding-decisions block right after the intent.
   static String buildInput({
     required String intent,
     required String writePolicy,
     String dossierSummary = '',
     String knowledge = '',
     String? myNote,
+    List<RunDecision> decisions = const [],
   }) {
     final sb = StringBuffer()
       ..writeln('### RUN INTENT (what I want - highest priority) ###')
       ..writeln(intent.trim().isEmpty ? '(none)' : intent.trim())
       ..writeln('### END RUN INTENT ###');
+    writeDecisionBlock(sb, decisions);
     if (dossierSummary.trim().isNotEmpty) {
       sb
         ..writeln()

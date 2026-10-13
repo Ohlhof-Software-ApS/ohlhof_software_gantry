@@ -2,6 +2,7 @@ import 'package:ohlhof_software_ai_core/routing.dart' show StageRunner;
 
 import '../config/config_bundle.dart';
 import '../config/run_config.dart';
+import '../config/validation.dart' show RunDecision;
 import '../events/run_event.dart';
 import '../events/run_folder.dart';
 import '../notify/run_notifier.dart';
@@ -151,6 +152,10 @@ class StepContext {
 
   /// The step being executed (null outside steps).
   StepSpec? currentStepSpec;
+
+  /// The binding decisions of the run: run file decisions first, then the
+  /// decisions recorded from human answers (duplicate ids dropped).
+  List<RunDecision> get decisions => state.mergedDecisions(bundle.run.decisions);
 
   /// A StageRunner routed for [role]; every call lands in events.jsonl and calls/.
   StageRunner stageRunner(String role) => _runnerFactory(role, currentStepSpec?.type);

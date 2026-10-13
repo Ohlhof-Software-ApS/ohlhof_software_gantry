@@ -58,6 +58,7 @@ class ReviewStep implements RunStep {
     final gatesRed = ctx.blackboard['finalGatesRed'] == true;
     final overview = ReviewMapPart.planOverview(_plan(ctx));
     final dossier = WpExecutor.dossierSummary(ctx.blackboard);
+    final decisions = ctx.decisions;
     final budget = ctx.bundle.run.stepsOf<ImplementSpec>().firstOrNull?.contextBudgetTokens ??
         ContextSelector.kDefaultBudgetTokens;
     final snap = executor.snapshot();
@@ -74,6 +75,7 @@ class ReviewStep implements RunStep {
         gateLines: _gateLines(finalGates, project: p),
         contextExplanation: selection.explanation,
         dossierSummary: dossier,
+        decisions: decisions,
       );
       ReviewMapOutput out;
       try {
@@ -118,6 +120,7 @@ class ReviewStep implements RunStep {
           finalGates: _gateLines(finalGates),
           finalGatesRed: gatesRed,
           planOverview: overview,
+          decisions: decisions,
         ),
         tags: const {'mode': 'reduce'},
       );
