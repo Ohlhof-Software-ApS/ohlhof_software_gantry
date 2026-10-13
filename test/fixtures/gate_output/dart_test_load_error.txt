@@ -1,0 +1,10 @@
+00:00 +0: loading test/zz_broken_test.dart
+00:00 +0 -1: loading test/zz_broken_test.dart [E]
+  Failed to load "test/zz_broken_test.dart":
+  test/zz_broken_test.dart:1:15: Error: Method not found: 'undefinedThing'.
+  void main() { undefinedThing(); }
+                ^^^^^^^^^^^^^^
+00:00 +0 -1: Some tests failed.
+
+Failing tests:
+  test/zz_broken_test.dart: loading test/zz_broken_test.dart
