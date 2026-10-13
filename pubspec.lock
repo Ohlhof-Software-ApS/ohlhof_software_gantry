@@ -220,10 +220,12 @@ packages:
   ohlhof_software_ai_core:
     dependency: "direct main"
     description:
-      path: "../ohlhof_software_ai_core"
-      relative: true
-    source: path
-    version: "0.1.2"
+      path: "."
+      ref: "v0.1.2"
+      resolved-ref: "30159eae0817ac519f9ab61ba82502df7615f84b"
+      url: "https://github.com/Ohlhof-Software-ApS/ohlhof_software_ai_core.git"
+    source: git
+    version: "0.1.0"
   package_config:
     dependency: transitive
     description:
