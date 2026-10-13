@@ -7,9 +7,9 @@ import '../context/surface_map.dart' show normalizeRelPath;
 import '../runners/runner.dart' show RunnerStatus;
 
 /// One normalized diagnostic of a gate run. Line numbers are dropped, digits
-/// in the message become `#`, absolute worktree paths become
-/// project-relative, so the same problem has the same [key] in the baseline
-/// worktree and in the run worktree.
+/// in the message become `#` (test names keep their digits), absolute
+/// worktree paths become project-relative, so the same problem has the same
+/// [key] in the baseline worktree and in the run worktree.
 class Signature {
   /// Creates a signature.
   const Signature({required this.tool, required this.file, required this.code, required this.message});
@@ -90,6 +90,11 @@ String normalizeDiagnosticMessage(String raw, {Iterable<String> roots = const []
   return stripped.replaceAll(RegExp(r'\d+'), '#').replaceAll(RegExp(r'\s+'), ' ').trim();
 }
 
+/// A test name normalized for diffing: roots stripped and whitespace
+/// collapsed, digits KEPT so distinct tests keep distinct keys.
+String normalizeTestName(String raw, {Iterable<String> roots = const []}) =>
+    stripRoots(raw, roots).replaceAll(RegExp(r'\s+'), ' ').trim();
+
 /// The project-prefixed form of a file path from tool output (roots
 /// stripped, no line numbers); just [project] when the path is empty.
 String projectPathOf(String project, String raw, {Iterable<String> roots = const []}) {
@@ -107,7 +112,10 @@ abstract final class GateOutputParser {
     r'^\s*(error|warning|info)\s+(?:•|-)\s+(.+?)\s+(?:•|-)\s+(\S+?):\d+:\d+\s+(?:•|-)\s+([A-Za-z0-9_]+)\s*$',
   );
   static final RegExp _testError = RegExp(r'^\s*\d+:\d+\s+\+\d+(?:\s+~\d+)?(?:\s+-\d+)?:\s+(.*?)\s*\[E\]\s*$');
+  static final RegExp _testProgress = RegExp(r'^\s*\d+:\d+\s+\+\d+(?:\s+~\d+)?(?:\s+-(\d+))?:');
   static final RegExp _testFile = RegExp(r'^(\S+?\.dart):\s+(.*)$');
+  static final RegExp _ansi = RegExp(r'\x1B\[[0-9;?]*[ -/]*[@-~]');
+  static final RegExp _indented = RegExp(r'^\s');
   static final RegExp _tscParen = RegExp(r'^\s*(\S+?)\(\d+,\d+\):\s+(?:error|warning)\s+(TS\d+):\s+(.*)$');
   static final RegExp _tscColon = RegExp(r'^\s*(\S+?):\d+:\d+\s+-\s+(?:error|warning)\s+(TS\d+):\s+(.*)$');
   static final RegExp _buildPath = RegExp(r'([A-Za-z0-9_@][A-Za-z0-9_@./-]*\.(?:tsx|ts|jsx|js|mjs|css|vue))\b');
@@ -115,8 +123,16 @@ abstract final class GateOutputParser {
   /// The line vite/npm prints before the build error.
   static const String buildMarker = 'error during build:';
 
+  /// The header line of the dart/flutter test summary block.
+  static const String failingTestsHeader = 'Failing tests:';
+
+  /// The marker dart/flutter test prints when at least one test failed.
+  static const String someTestsFailedMarker = 'Some tests failed';
+
   static List<String> _lines(String output) =>
       output.replaceAll('\r\n', '\n').replaceAll('\r', '\n').split('\n');
+
+  static List<String> _testLines(String output) => [for (final l in _lines(output)) l.replaceAll(_ansi, '')];
 
   /// dart/flutter analyze lines (bullet or ` - ` separators, message-first
   /// or file-first); errors, warnings and infos all count.
@@ -146,32 +162,85 @@ abstract final class GateOutputParser {
     return out;
   }
 
-  /// dart/flutter test: failing tests (`... [E]`, code test_failure) and
-  /// `loading <file> [E]` compile failures (code load_error).
+  /// The signature of one root-stripped test body (`file: name`,
+  /// `loading file` or `file: loading file`); [E] lines and summary lines
+  /// both go through here so they produce the same key.
+  static Signature _testSignature(String body, String project) {
+    if (body.startsWith('loading ')) {
+      return Signature(
+        tool: 'test',
+        file: projectPathOf(project, body.substring('loading '.length)),
+        code: 'load_error',
+        message: 'failed to load',
+      );
+    }
+    final f = _testFile.firstMatch(body);
+    if (f != null && f.group(2)!.startsWith('loading ')) {
+      return Signature(
+        tool: 'test',
+        file: projectPathOf(project, f.group(2)!.substring('loading '.length)),
+        code: 'load_error',
+        message: 'failed to load',
+      );
+    }
+    return Signature(
+      tool: 'test',
+      file: f == null ? project : projectPathOf(project, f.group(1)!),
+      code: 'test_failure',
+      message: normalizeTestName(f == null ? body : f.group(2)!),
+    );
+  }
+
+  /// dart/flutter test: failing tests (`... [E]`, code test_failure),
+  /// `loading file [E]` compile failures (code load_error), merged with the
+  /// `Failing tests:` summary block so lost [E] lines are still found.
   static List<Signature> parseDartTest(String output, {required String project, Iterable<String> roots = const []}) {
     final out = <Signature>[];
-    for (final line in _lines(output)) {
+    for (final line in _testLines(output)) {
       final m = _testError.firstMatch(line);
       if (m == null) continue;
-      final body = stripRoots(m.group(1)!, roots).trim();
-      if (body.startsWith('loading ')) {
-        out.add(Signature(
-          tool: 'test',
-          file: projectPathOf(project, body.substring('loading '.length)),
-          code: 'load_error',
-          message: 'failed to load',
-        ));
+      out.add(_testSignature(stripRoots(m.group(1)!, roots).trim(), project));
+    }
+    out.addAll(parseTestSummary(output, project: project, roots: roots));
+    return out;
+  }
+
+  /// The `Failing tests:` block at the end of dart/flutter test output: one
+  /// indented `file: test name` line per failure until the first blank or
+  /// non-indented line; same keys as the [E] lines.
+  static List<Signature> parseTestSummary(String output, {required String project, Iterable<String> roots = const []}) {
+    final out = <Signature>[];
+    var inBlock = false;
+    for (final line in _testLines(output)) {
+      if (line.trim() == failingTestsHeader) {
+        inBlock = true;
         continue;
       }
-      final f = _testFile.firstMatch(body);
-      out.add(Signature(
-        tool: 'test',
-        file: f == null ? project : projectPathOf(project, f.group(1)!),
-        code: 'test_failure',
-        message: normalizeDiagnosticMessage(f == null ? body : f.group(2)!),
-      ));
+      if (!inBlock) continue;
+      if (line.trim().isEmpty || !line.startsWith(_indented)) {
+        inBlock = false;
+        continue;
+      }
+      final body = stripRoots(line, roots).trim();
+      if (body.isEmpty) continue;
+      out.add(_testSignature(body, project));
     }
     return out;
+  }
+
+  /// The failure counter `-M` of the test reporter's progress lines (the
+  /// highest seen, which is the final one); null when no progress line
+  /// carries a failure counter.
+  static int? testFailureCounter(String output) {
+    int? max;
+    for (final line in _testLines(output)) {
+      final m = _testProgress.firstMatch(line);
+      final raw = m?.group(1);
+      if (raw == null) continue;
+      final n = int.tryParse(raw);
+      if (n != null && (max == null || n > max)) max = n;
+    }
+    return max;
   }
 
   /// tsc: `src/x.ts(12,3): error TS2304: ...` and `src/x.ts:12:3 - error TS2304: ...`.
@@ -219,7 +288,10 @@ abstract final class GateOutputParser {
   }
 
   /// All parsers over [output]; unique signatures, `unparsed` when
-  /// [exitCode] is non-zero and nothing was recognized.
+  /// [exitCode] is non-zero and nothing was recognized. A non-zero test run
+  /// whose failure counter exceeds the identified failures gets an
+  /// `unparsed_failures` signature; a failed test run with no identified
+  /// failure and no counter gets `tests_failed_unidentified`.
   static ParsedGateOutput parse(
     String output, {
     required int exitCode,
@@ -237,6 +309,30 @@ abstract final class GateOutputParser {
       for (final s in all)
         if (seen.add(s.key)) s,
     ];
+    if (exitCode != 0) {
+      final identified = unique
+          .where((s) => s.tool == 'test' && (s.code == 'test_failure' || s.code == 'load_error'))
+          .length;
+      final counter = testFailureCounter(output);
+      var added = false;
+      if (counter != null && counter > identified) {
+        unique.add(Signature(
+          tool: 'test',
+          file: '',
+          code: 'unparsed_failures',
+          message: '${counter - identified} failure(s) not identified',
+        ));
+        added = true;
+      }
+      if (!added && identified == 0 && output.contains(someTestsFailedMarker)) {
+        unique.add(const Signature(
+          tool: 'test',
+          file: '',
+          code: 'tests_failed_unidentified',
+          message: 'tests failed (names not parsed)',
+        ));
+      }
+    }
     return ParsedGateOutput(signatures: List.unmodifiable(unique), unparsed: exitCode != 0 && unique.isEmpty);
   }
 }

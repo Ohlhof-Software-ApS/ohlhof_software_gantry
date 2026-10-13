@@ -57,6 +57,13 @@ RunnerResult _ok(String log) => RunnerResult(status: RunnerStatus.passed, exitCo
 
 RunnerResult _fail(String log) => RunnerResult(status: RunnerStatus.failed, exitCode: 3, log: log);
 
+RunnerResult _testFail(String log) => RunnerResult(status: RunnerStatus.failed, exitCode: 1, log: log);
+
+String _fixture(String name) => File('test/fixtures/gate_output/$name').readAsStringSync();
+
+String _withoutErrorLines(String output) =>
+    output.split('\n').where((l) => !l.trimRight().endsWith('[E]')).join('\n');
+
 class _ScriptedRunner implements Runner {
   _ScriptedRunner(List<RunnerResult> script) : script = List.of(script);
 
@@ -175,9 +182,10 @@ void main() {
     test('dart test: failing tests and load errors', () {
       final parsed = GateOutputParser.parse(_dartTestOutput, exitCode: 1, project: 'hello');
       expect(parsed.unparsed, isFalse);
+      // Deliberately updated: test names keep their digits (was 'greets # people loudly').
       expect(parsed.signatures.map((s) => s.key), [
         'test|hello/test/broken_test.dart|load_error|failed to load',
-        'test|hello/test/a_test.dart|test_failure|greets # people loudly',
+        'test|hello/test/a_test.dart|test_failure|greets 2 people loudly',
       ]);
     });
 
@@ -204,6 +212,87 @@ void main() {
     test('unknown output with a non-zero exit is unparsed', () {
       expect(GateOutputParser.parse('Segmentation fault', exitCode: 139, project: 'hello').unparsed, isTrue);
       expect(GateOutputParser.parse('all fine', exitCode: 0, project: 'hello').unparsed, isFalse);
+    });
+  });
+
+  group('honest test parsing', () {
+    test('real dart test fixture: exactly the failing test', () {
+      final parsed = GateOutputParser.parse(_fixture('dart_test_failing.txt'), exitCode: 1, project: 'hello');
+      expect(parsed.unparsed, isFalse);
+      expect(parsed.signatures, hasLength(1), reason: parsed.signatures.join('\n'));
+      final sig = parsed.signatures.single;
+      expect(sig.tool, 'test');
+      expect(sig.code, 'test_failure');
+      expect(sig.file, 'hello/test/codemagic_runner_test.dart');
+      expect(sig.message, startsWith('schemas'));
+    });
+
+    test('the same fixture without any [E] line (simulated truncation) yields the same key', () {
+      final full = _fixture('dart_test_failing.txt');
+      final truncated = _withoutErrorLines(full);
+      expect(truncated, isNot(contains('[E]')));
+      final a = GateOutputParser.parse(full, exitCode: 1, project: 'hello');
+      final b = GateOutputParser.parse(truncated, exitCode: 1, project: 'hello');
+      expect(b.unparsed, isFalse);
+      expect(b.signatures.map((s) => s.key), a.signatures.map((s) => s.key));
+    });
+
+    test('real load-error fixture (dart test exits 1 on load errors): one load_error signature', () {
+      final parsed = GateOutputParser.parse(_fixture('dart_test_load_error.txt'), exitCode: 1, project: 'hello');
+      expect(parsed.unparsed, isFalse);
+      final tests = parsed.signatures.where((s) => s.tool == 'test').toList();
+      expect(tests.map((s) => s.key), ['test|hello/test/zz_broken_test.dart|load_error|failed to load']);
+    });
+
+    test('two failures whose names differ only in digits stay two signatures', () {
+      const output = '''
+00:01 +3 -1: test/a_test.dart: greets 2 people [E]
+  Expected: 2
+00:01 +3 -2: test/a_test.dart: greets 3 people [E]
+  Expected: 3
+00:02 +4 -2: Some tests failed.
+''';
+      final parsed = GateOutputParser.parse(output, exitCode: 1, project: 'hello');
+      expect(parsed.signatures.map((s) => s.key), [
+        'test|hello/test/a_test.dart|test_failure|greets 2 people',
+        'test|hello/test/a_test.dart|test_failure|greets 3 people',
+      ]);
+    });
+
+    test('a failure counter above the identified failures adds an unparsed_failures signature', () {
+      const output = '''
+00:01 +3 -1: test/a_test.dart: known failure [E]
+  boom
+00:05 +9 -2: Some tests failed.
+''';
+      final parsed = GateOutputParser.parse(output, exitCode: 1, project: 'hello');
+      expect(parsed.signatures.map((s) => s.key), [
+        'test|hello/test/a_test.dart|test_failure|known failure',
+        'test||unparsed_failures|1 failure(s) not identified',
+      ]);
+    });
+
+    test('summary lines map like [E] lines, ANSI codes are stripped', () {
+      const output = '''
+00:05 +9 -2: Some tests failed.
+
+\x1B[31mFailing tests:\x1B[0m
+  test/a_test.dart: greets 2 people
+  test/b_test.dart: loading test/b_test.dart
+
+Done.
+''';
+      final parsed = GateOutputParser.parse(output, exitCode: 1, project: 'hello');
+      expect(parsed.signatures.map((s) => s.key), [
+        'test|hello/test/a_test.dart|test_failure|greets 2 people',
+        'test|hello/test/b_test.dart|load_error|failed to load',
+      ]);
+    });
+
+    test('failed tests without names or counter give one tests_failed_unidentified signature', () {
+      final parsed = GateOutputParser.parse('Some tests failed.\n', exitCode: 1, project: 'hello');
+      expect(parsed.unparsed, isFalse);
+      expect(parsed.signatures.map((s) => s.key), ['test||tests_failed_unidentified|tests failed (names not parsed)']);
     });
   });
 
@@ -370,6 +459,56 @@ void main() {
       final red = await gates.evaluate('hello', 'static', extraNewSignatures: [violation]);
       expect(red.status, GateStatus.red);
       expect(red.newSignatures, [violation]);
+    });
+
+    test('a known failure found only in the summary block persists from the [E]-parsed baseline', () async {
+      const base = '''
+00:01 +3 -1: test/a_test.dart: known 1 failure [E]
+  boom
+00:02 +4 -1: Some tests failed.
+
+Failing tests:
+  test/a_test.dart: known 1 failure
+''';
+      const now = '''
+00:02 +4 -1: Some tests failed.
+
+Failing tests:
+  test/a_test.dart: known 1 failure
+''';
+      final bundle = await env.load();
+      final ctx = await env.context(bundle);
+      final runner = _ScriptedRunner([_testFail(base), _testFail(now)]);
+      final gates = env.gates(bundle, runner, ctx);
+
+      final report = await gates.evaluate('hello', 'static');
+      expect(report.status, GateStatus.green);
+      expect(report.persistingCount, 1);
+      expect(report.envReason, isNull);
+    });
+
+    test('a persisting known failure cannot hide a truncated second failure: red, not green', () async {
+      const base = '''
+00:01 +3 -1: test/a_test.dart: known 1 failure [E]
+  boom
+00:02 +4 -1: Some tests failed.
+''';
+      const now = '''
+00:01 +3 -1: test/a_test.dart: known 1 failure [E]
+  boom
+00:05 +9 -2: Some tests failed.
+''';
+      final bundle = await env.load();
+      final ctx = await env.context(bundle);
+      final runner = _ScriptedRunner([_testFail(base), _testFail(now), _testFail(now)]);
+      final gates = env.gates(bundle, runner, ctx);
+
+      final report = await gates.evaluate('hello', 'static');
+      expect(report.status, GateStatus.red);
+      expect(report.baselineStatus, 'red');
+      expect(report.persistingCount, 1);
+      expect(report.newSignatures.single.code, 'unparsed_failures');
+      expect(report.newSignatures.single.message, '1 failure(s) not identified');
     });
   });
 
