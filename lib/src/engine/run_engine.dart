@@ -196,10 +196,11 @@ class RunEngine {
     }
     folder.freeze(bundle.workspace.file, 'workspace.yaml');
     final estimate = estimateRunCost(bundle);
+    final fuse = run.stopRules.costFuse;
     final state = RunState.fresh(
       runId: folder.runId,
       estimateUsd: estimate.usd,
-      fuseMultiplier: run.stopRules.costFuseMultiple,
+      fuseMultiplier: CostTracker.initialMultiple(fuse),
       estimateNotes: estimate.notes,
       now: now,
     );
@@ -207,7 +208,8 @@ class RunEngine {
     folder.append(RunEventType.info, {
       'message': 'run folder prepared',
       'estimateUsd': estimate.usd,
-      'fuseMultiple': run.stopRules.costFuseMultiple,
+      'fuseMultiple': CostTracker.initialMultiple(fuse),
+      'costFuse': fuse.label,
       'steps': [for (final s in run.steps) s.type],
     });
     for (final warning in estimate.warnings) {
@@ -234,48 +236,62 @@ class RunEngine {
   /// and returns its final status.
   Future<RunStatus> execute(RunFolder folder) async {
     final run = bundle.run;
+    final fuse = run.stopRules.costFuse;
     final state = folder.readState() ??
         RunState.fresh(
           runId: folder.runId,
           estimateUsd: estimateRunCost(bundle).usd,
-          fuseMultiplier: run.stopRules.costFuseMultiple,
+          fuseMultiplier: CostTracker.initialMultiple(fuse),
         );
     final fromStep = state.currentStepIndex;
     final resumed = fromStep > 0 || state.stepResults.isNotEmpty;
-    final cost = CostTracker(estimateUsd: state.estimateUsd, spentUsd: state.spentUsd, multiplier: state.fuseMultiplier);
+    final cost = CostTracker.forFuse(
+      fuse,
+      estimateUsd: state.estimateUsd,
+      spentUsd: state.spentUsd,
+      multiplier: state.fuseMultiplier,
+    );
     final clock = RunClock(state.activeMillis);
     final cancel = CancelToken();
     final blackboard = folder.readArtifacts();
-    final resolver = RunStageResolver(run.routing, bundle.machine);
+    final resolver = RunStageResolver(
+      run.routing,
+      bundle.machine,
+      overrides: RunStageResolver.overridesFromLabels(folder.readRoutingOverrides()),
+    );
     final priceTable = bundle.machine.priceTable;
     final unpriced = <String>{};
     var fuseWarned = false;
     late final StepContext ctx;
 
     StageRunner runnerFor(String role, String? step) {
-      return StageRunner(
-        resolver: FixedRoleResolver(resolver, role),
+      final sink = EventCallLogSink(
+        folder: folder,
+        cost: cost,
+        priceTable: priceTable,
+        redactor: redactor,
+        step: step ?? '-',
+        role: role,
+        unpricedModels: unpriced,
+        onCostUpdate: (_) {
+          ctx.persistState();
+          if (cost.isFuseTripped && !fuseWarned) {
+            fuseWarned = true;
+            folder.append(RunEventType.warning, {
+              'message': 'cost fuse tripped mid-step - the escalation follows after the step',
+              'spentUsd': cost.spentUsd,
+              'limitUsd': cost.fuseLimitUsd,
+            }, step: step);
+          }
+        },
+      );
+      return CallFailureStageRunner(
+        runResolver: resolver,
+        role: role,
         providers: providers,
-        sink: EventCallLogSink(
-          folder: folder,
-          cost: cost,
-          priceTable: priceTable,
-          redactor: redactor,
-          step: step ?? '-',
-          role: role,
-          unpricedModels: unpriced,
-          onCostUpdate: (_) {
-            ctx.persistState();
-            if (cost.isFuseTripped && !fuseWarned) {
-              fuseWarned = true;
-              folder.append(RunEventType.warning, {
-                'message': 'cost fuse tripped mid-step - the escalation follows after the step',
-                'spentUsd': cost.spentUsd,
-                'limitUsd': cost.fuseLimitUsd,
-              }, step: step);
-            }
-          },
-        ),
+        callSink: sink,
+        escalate: (escalation) => ctx.escalate(escalation),
+        isCancelled: () => cancel.isCancelled,
         sleep: retrySleep,
       );
     }
@@ -317,6 +333,13 @@ class RunEngine {
     });
     for (final warning in providerWarnings) {
       ctx.emit(RunEventType.warning, {'message': warning});
+    }
+    if (resolver.overrides.isNotEmpty) {
+      ctx.emit(RunEventType.info, {
+        'message': 'routing overrides from earlier answers: '
+            '${resolver.overrideLabels.entries.map((e) => '${e.key} -> ${e.value}').join(', ')}',
+        'overrides': resolver.overrideLabels,
+      });
     }
     cancel.watch(cancelRequestPath: folder.cancelRequestPath, listenSigint: listenSigint, pollInterval: cancelPollInterval);
 

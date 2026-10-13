@@ -1,6 +1,6 @@
 import 'dart:math' as math;
 
-import '../config/run_config.dart' show StopRules;
+import '../config/run_config.dart' show CostFuse, StopRules;
 
 /// What a loop should do after a fix round.
 enum StopDecision {
@@ -72,11 +72,28 @@ class StopRuleTracker {
   }
 }
 
-/// The run's money against its estimate and the cost fuse. With an unknown
-/// estimate (0) the fuse never trips.
+/// The run's money against the cost fuse: a multiple of the estimate (an
+/// unknown estimate of 0 never trips) or an absolute USD cap [capUsd] (then
+/// [multiplier] counts multiples of the cap).
 class CostTracker {
   /// Creates a tracker.
-  CostTracker({required this.estimateUsd, this.spentUsd = 0, required this.multiplier});
+  CostTracker({required this.estimateUsd, this.spentUsd = 0, required this.multiplier, this.capUsd});
+
+  /// A tracker for [fuse]; [multiplier] defaults to [initialMultiple].
+  factory CostTracker.forFuse(
+    CostFuse fuse, {
+    required double estimateUsd,
+    double spentUsd = 0,
+    double? multiplier,
+  }) => CostTracker(
+    estimateUsd: estimateUsd,
+    spentUsd: spentUsd,
+    multiplier: multiplier ?? initialMultiple(fuse),
+    capUsd: fuse.isUsd ? fuse.value : null,
+  );
+
+  /// The starting multiple of [fuse]: its value for a multiple fuse, 1 for a USD cap.
+  static double initialMultiple(CostFuse fuse) => fuse.isUsd ? 1 : fuse.value;
 
   /// The estimate.
   double estimateUsd;
@@ -84,14 +101,22 @@ class CostTracker {
   /// Money spent.
   double spentUsd;
 
-  /// Current fuse multiple of the estimate.
+  /// Current fuse multiple (of the estimate, or of [capUsd]).
   double multiplier;
 
+  /// The configured absolute USD cap (null for a multiple fuse).
+  final double? capUsd;
+
+  /// True for an absolute USD cap.
+  bool get isUsdCap => capUsd != null;
+
+  double get _base => capUsd ?? estimateUsd;
+
   /// The spend above which the fuse trips.
-  double get fuseLimitUsd => estimateUsd * multiplier;
+  double get fuseLimitUsd => _base * multiplier;
 
   /// True when the spend exceeds the fuse limit.
-  bool get isFuseTripped => estimateUsd > 0 && spentUsd > fuseLimitUsd;
+  bool get isFuseTripped => _base > 0 && spentUsd > fuseLimitUsd;
 
   /// Adds a positive, finite [usd].
   void add(double usd) {
@@ -101,7 +126,8 @@ class CostTracker {
   /// Raises the fuse to the next whole multiple above the current spend
   /// (at least one more than now) and returns the new multiple.
   double raiseFuse() {
-    final needed = estimateUsd > 0 ? (spentUsd / estimateUsd).floorToDouble() + 1 : multiplier + 1;
+    final base = _base;
+    final needed = base > 0 ? (spentUsd / base).floorToDouble() + 1 : multiplier + 1;
     multiplier = math.max(multiplier + 1, needed);
     return multiplier;
   }
