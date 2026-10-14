@@ -5,6 +5,27 @@ const _major = ReviewFinding(severity: 'major', text: 'a path check that can nev
 const _blocker = ReviewFinding(severity: 'blocker', text: 'build breaks', citation: 'pkg/lib/a.dart:1');
 const _minor = ReviewFinding(severity: 'minor', text: 'naming nit', citation: 'pkg/lib/a.dart:2');
 
+const _hypothetical = ReviewFinding(
+  severity: 'major',
+  text: 'credentials echoed as query params',
+  citation: 'pkg/lib/a.dart:4',
+  triggerKind: 'hypothetical',
+  trigger: 'only a caller that passes credentials in the URL',
+);
+const _noTrigger = ReviewFinding(
+  severity: 'blocker',
+  text: 'may crash',
+  citation: 'pkg/lib/a.dart:5',
+  triggerKind: 'reachable',
+);
+const _reachable = ReviewFinding(
+  severity: 'major',
+  text: 'token never checked',
+  citation: 'pkg/lib/a.dart:6',
+  triggerKind: 'reachable',
+  trigger: 'every normal request',
+);
+
 const _d1 = RunDecision(id: 'd1', text: 'Auth via bearer token');
 const _d2 = RunDecision(id: 'd2', text: 'Retries capped at three');
 
@@ -12,11 +33,32 @@ const _covered = ReviewCoverageRow(decisionId: 'd1', status: 'covered', evidence
 const _partial = ReviewCoverageRow(decisionId: 'd1', status: 'partial', note: 'no test exercises it');
 const _uncovered = ReviewCoverageRow(decisionId: 'd1', status: 'uncovered', note: 'only an assertion that cannot fail');
 
+const _fixUp = PlanWorkPackage(index: 200, title: '[major] fix the token check', files: ['pkg/lib/a.dart']);
+const _reReview = ReReviewContext(round: 1, followUps: [_fixUp], fixFiles: ['pkg/lib/a.dart']);
+
+const _outsideMajor = ReviewFinding(
+  severity: 'major',
+  text: 'new issue in untouched code',
+  path: 'pkg/lib/b.dart',
+  citation: 'pkg/lib/b.dart:4',
+  triggerKind: 'reachable',
+  trigger: 'a normal call',
+);
+const _insideMajor = ReviewFinding(
+  severity: 'major',
+  text: 'the fix broke the check',
+  path: 'pkg/lib/a.dart',
+  citation: 'pkg/lib/a.dart:5',
+  triggerKind: 'reachable',
+  trigger: 'a normal call',
+);
+
 Map<String, dynamic> _reducer({
   int passed = 1,
   List<Object?> coverage = const [],
   List<Object?> followUps = const [],
   List<Object?> seams = const [],
+  List<Object?>? followUpStatus,
   bool withCoverageKey = true,
 }) => {
   'verdict': 'v',
@@ -24,6 +66,7 @@ Map<String, dynamic> _reducer({
   'seamConflicts': seams,
   if (withCoverageKey) 'coverage': coverage,
   'followUpWorkPackages': followUps,
+  'followUpStatus': ?followUpStatus,
   'manualTasksToVerify': <Object?>[],
   'lessonCandidates': <Object?>[],
 };
@@ -76,6 +119,120 @@ void main() {
         computeReviewVerdict(finalGatesRed: false, seamConflicts: const ['api vs app'], failOn: const ['blocker']).passed,
         isTrue,
       );
+    });
+  });
+
+  group('trigger rule', () {
+    test('a hypothetical major and a trigger-less blocker are downgraded to minor', () {
+      final out = applyTriggerRule(const [_hypothetical, _noTrigger, _reachable, _major]);
+      expect(out[0].severity, 'minor');
+      expect(out[0].downgradedFrom, 'major');
+      expect(out[0].toPromptLine(), contains('downgraded from major: hypothetical trigger'));
+      expect(out[1].severity, 'minor');
+      expect(out[1].downgradedFrom, 'blocker');
+      expect(out[2].severity, 'major');
+      expect(out[3].severity, 'major', reason: 'no trigger fields reported - legacy finding is kept');
+
+      expect(computeReviewVerdict(finalGatesRed: false, findings: const [_hypothetical, _noTrigger]).passed, isTrue);
+      expect(computeReviewVerdict(finalGatesRed: false, findings: const [_reachable]).passed, isFalse);
+    });
+
+    test('fromJson reads the trigger fields and enforce notes the downgrade', () {
+      final f = ReviewFinding.fromJson({
+        'severity': 'major',
+        'text': 't',
+        'citation': 'pkg/lib/a.dart:1',
+        'triggerKind': 'Hypothetical',
+        'trigger': 'odd caller',
+      }, project: 'pkg');
+      expect(f.triggerKind, 'hypothetical');
+      expect(f.hasUnreachableTrigger, isTrue);
+
+      final e = ReviewReduceOutput.parse(_reducer(followUps: [
+        {'title': '[major] fix it'},
+      ])).enforce(finalGatesRed: false, findings: [f]);
+      expect(e.passed, isTrue);
+      expect(e.toolNotes.join(' '), contains('downgraded to minor'));
+      expect(e.followUps, isEmpty);
+    });
+  });
+
+  group('re-review', () {
+    test('all follow-ups closed and a new major outside the diff: passed with a note', () {
+      final parsed = ReviewReduceOutput.parse(_reducer(
+        passed: 0,
+        followUpStatus: [
+          {'title': '[major] fix the token check', 'status': 'closed', 'evidence': 'pkg/lib/a.dart:5 checks it'},
+        ],
+        followUps: [
+          {'title': '[major] fix the untouched code'},
+        ],
+      ));
+      final e = parsed.enforce(finalGatesRed: false, findings: const [_outsideMajor], reReview: _reReview);
+      expect(e.passed, isTrue);
+      expect(e.reReview, isTrue);
+      expect(e.notes.single, contains('new issue in untouched code'));
+      expect(e.notedFindings.single.text, 'new issue in untouched code');
+      expect(e.followUps, isEmpty);
+      expect(e.followUpStatus.single.isClosed, isTrue);
+    });
+
+    test('a new major inside the fix diff fails', () {
+      final parsed = ReviewReduceOutput.parse(_reducer(followUpStatus: [
+        {'title': 'fix the token check', 'status': 'closed', 'evidence': 'ok'},
+      ]));
+      final e = parsed.enforce(finalGatesRed: false, findings: const [_insideMajor], reReview: _reReview);
+      expect(e.passed, isFalse);
+      expect(e.verdictReasons.join(' '), contains('changed by the fix'));
+      expect(e.notes, isEmpty);
+    });
+
+    test('an open follow-up fails and comes back as a follow-up', () {
+      final parsed = ReviewReduceOutput.parse(_reducer(followUpStatus: [
+        {'title': '[major] fix the token check', 'status': 'open', 'evidence': 'still unchecked'},
+      ]));
+      final e = parsed.enforce(finalGatesRed: false, findings: const [], reReview: _reReview);
+      expect(e.passed, isFalse);
+      expect(e.verdictReasons.join(' '), contains('still open'));
+      expect(e.followUps.single.title, '[major] fix the token check');
+
+      final missing = ReviewReduceOutput.parse(_reducer(passed: 0))
+          .enforce(finalGatesRed: false, findings: const [], reReview: _reReview);
+      expect(missing.passed, isFalse);
+      expect(missing.followUpStatus.single.status, 'open');
+    });
+
+    test('a follow-up without a status counts as closed when its fix ended green', () {
+      const green = ReReviewContext(
+        round: 1,
+        followUps: [_fixUp],
+        fixFiles: ['pkg/lib/a.dart'],
+        greenFollowUps: ['[major] fix the token check'],
+      );
+      final e = ReviewReduceOutput.parse(_reducer(passed: 0))
+          .enforce(finalGatesRed: false, findings: const [], reReview: green);
+      expect(e.passed, isTrue);
+      expect(e.followUpStatus.single.isClosed, isTrue);
+    });
+
+    test('a coverage row downgraded only outside the fix diff keeps its first-review status', () {
+      final parsed = ReviewReduceOutput.parse(_reducer(
+        coverage: [
+          {'decisionId': 'd1', 'status': 'partial', 'evidence': ['pkg/lib/b.dart:2'], 'note': 'reviewer variance'},
+        ],
+        followUpStatus: [
+          {'title': '[major] fix the token check', 'status': 'closed', 'evidence': 'ok'},
+        ],
+      ));
+      final e = parsed.enforce(
+        finalGatesRed: false,
+        findings: const [],
+        decisions: const [_d1],
+        reReview: _reReview,
+        firstCoverage: const [_covered],
+      );
+      expect(e.passed, isTrue);
+      expect(e.coverage.single.status, 'covered');
     });
   });
 
@@ -201,6 +358,18 @@ void main() {
         planOverview: 'p',
       );
       expect(without, isNot(contains('DECISIONS TO COVER')));
+      expect(without, isNot(contains('RE-REVIEW')));
+      final rr = ReviewReducePart.buildInput(
+        intent: 'i',
+        maps: const [],
+        seams: '',
+        finalGates: '',
+        finalGatesRed: false,
+        planOverview: 'p',
+        reReview: _reReview,
+      );
+      expect(rr, contains('RE-REVIEW AFTER FIX ROUND 1'));
+      expect(rr, contains('- pkg/lib/a.dart'));
     });
   });
 }

@@ -20,6 +20,12 @@ List<String> _strings(Object? raw) => [
 /// The doc-comment lint rule every stage instruction carries (unintended_html_in_doc_comment).
 const String kDocCommentRule = 'In Dart doc comments never write angle-bracket text; use backticks.';
 
+/// Budget role of the derive skeleton call (output tokens including reasoning).
+const String kDeriveSkeletonBudgetRole = 'derive_skeleton';
+
+/// Budget role of one derive details call (output tokens including reasoning).
+const String kDeriveDetailsBudgetRole = 'derive_details';
+
 /// The shared preamble of every Gantry stage instruction (Frank's voice).
 const String kGantryPreamble = '''
 [how_my_tool_works]
@@ -55,6 +61,7 @@ Deliver every file this package needs as a complete file, production-quality, ma
 - newDependencies: packages you import that are not declared in the manifest of that project (project, package = exact pub.dev/npm name, scope main|dev, reason). Assume them installed. NEVER output pubspec.yaml, package.json or any other manifest - manifests are mine; an undeclared import turns the gate red, so declare rather than hope.
 - decisionNotes: for every binding decision listed under 'This WP must satisfy' one entry {id, how} - one sentence on how the delivered code satisfies it. Empty when the package lists none.
 - deleteFiles: exact '<project>/...' paths (inside the write policy) of files this package removes; empty when none. Never list a file you also output.
+- unchangedFiles: every file under 'Files (yours, exclusive)' is either output whole in files or listed here as {path, reason} (e.g. 'already satisfies the package'); hub files are exempt. An owned file neither written nor listed turns the package red - it looks like an answer cut off at the output cap.
 - Fix round: fix exactly what the gate output names, keep everything else, output every file you change as a whole file. Do not start over, do not "improve" unrelated parts. Signatures that already existed on the base commit are not shown and not yours.
 - summary: markdown, short - what you delivered per file (one line each), deviations, decisions, what should compile now. Do not repeat the code.
 <important>If a 'MY NOTE FOR THIS WORK PACKAGE' block is present, it is the highest-priority instruction and may override the package text. The write policy always wins over everything.</important>
@@ -65,6 +72,7 @@ manualTasks => parked manual steps (kind, target, text);
 newDependencies => undeclared packages you import (project, package, scope, reason); empty when none;
 decisionNotes => {id, how} per covered binding decision; empty when none;
 deleteFiles => project-prefixed paths of files to remove; empty when none;
+unchangedFiles => owned files you deliberately leave unchanged (path, reason); empty when you write them all;
 summary => short markdown;
 [/output]
 ''';
@@ -95,6 +103,56 @@ changeSummary: a short markdown list - how many packages, what each delivers, wh
 [output]
 workPackages => sequential, self-contained packages (index, title, goal, deliverable, files, hubFiles, details, manualTasks, acceptance, covers);
 changeSummary => short markdown;
+[/output]
+''';
+
+const String _kDeriveSkeletonInstructions = '''
+$kGantryPreamble
+[context]
+The prompt contains the run intent (what I want), the binding decisions if there are any, the investigation dossier if there was one, knowledge sections from my docs, the WRITE POLICY of the workspace (projects, writable scopes, extensions, gate levels) and the OUTPUT BUDGET. Attached as context is the SURFACE MAP of the code that exists today: paths, imports, signatures, doc comments, line counts. There is no plan file - you write the SKELETON of the work packages.
+[/context]
+[goal]
+The skeleton of sequential work packages: who owns which files, in which order, proving what. No details yet - one separate call per package writes its self-contained details later and sees this skeleton. Each package is executed later by an executor that sees only its own slice of the code and writes all its owned files whole in ONE answer.
+[/goal]
+[tasks]
+Output budget:
+- Keep this whole answer including your reasoning well under the budget the prompt states. Decide trade-offs briefly and move on; never draft the details, the plan text or any code in your reasoning.
+- One package must fit one implement answer: its owned files written whole (plus a share of each hub file) within the per-package budget the prompt states. Prefer more, smaller packages over one big one.
+Sizing and order:
+- 3-8 files per work package, fewer when the files are big. A small change is 1-2 packages - do not inflate.
+- Exclusive ownership: a file is in the files list of exactly one package. Files several packages touch additively (a router, a barrel, a page that wires things) go into hubFiles.
+- Foundation and seams first (types, DTOs, contracts), then the packages that reach the intent, cleanup last.
+Every package carries:
+- index (1..n), title and goal (one line each), deliverable (verifiable: compiles / a test passes / ...),
+- files and hubFiles: exact paths starting with the project folder, inside a writable scope with an allowed extension (see WRITE POLICY); existing paths verbatim from the surface map, new files next to their neighbours,
+- acceptance: 1-4 checks. kind test = project + command, where command is a GATE LEVEL listed for that project in the write policy (e.g. unit) - never a shell command; kind code = text checkable by reading code (project and command empty),
+- covers: the ids of the binding decisions this package implements ([] when the prompt lists none). Every binding decision appears in the covers of at least one package, and a package that covers a decision carries at least one acceptance check that proves it.
+changeSummary: a short markdown list - how many packages, what each delivers, what you deferred.
+<important>No details and no manual tasks in this answer - they come in the per-package calls. Exclusive file ownership, exact project-prefixed paths inside the write policy, manifests never in files or hubFiles. Every binding decision is covered. Plan the change I described, not a bigger one.</important>
+[/tasks]
+[output]
+workPackages => sequential packages (index, title, goal, deliverable, files, hubFiles, acceptance, covers);
+changeSummary => short markdown;
+[/output]
+''';
+
+const String _kDeriveDetailsInstructions = '''
+$kGantryPreamble
+[context]
+The prompt contains the run intent, the binding decisions if there are any, the investigation dossier if there was one, knowledge sections from my docs, the WRITE POLICY, the SKELETON of the whole plan (every work package with title and files) and the ONE work package you detail now. Attached as context is the SURFACE MAP of the code that exists today.
+[/context]
+[goal]
+The self-contained details of exactly that one work package, for an executor that sees only its own files, the hub files, their imports and the surface map - never this call, never the other packages, and it cannot ask.
+[/goal]
+[tasks]
+- details: which classes and functions to add or change (with names and signatures where they matter), the data flow, what to reuse from the surface map (exact paths), the seams with the other packages of the skeleton spelled out (what an earlier package already provides, what a later one will build on, placeholders that compile), what NOT to touch, every binding decision the package covers spelled out, and the reminder that every public member gets a one-line doc comment.
+- manualTasks: manual steps this package implies (env vars, servers, assets, package installs); empty when none.
+- Keep the whole answer including your reasoning well under the budget the prompt states: write instructions, not code.
+<important>Detail only this package; do not change its files, its acceptance or its covers. Manifests are never edited by the executor - needed packages become manual tasks.</important>
+[/tasks]
+[output]
+details => self-contained executor instructions (markdown);
+manualTasks => manual steps of this package;
 [/output]
 ''';
 
@@ -162,6 +220,29 @@ class DecisionNote {
   Map<String, Object?> toJson() => {'id': id, 'how': how};
 }
 
+/// An owned file the executor deliberately left unchanged, with the reason it gave.
+class UnchangedFile {
+  /// Creates the record.
+  const UnchangedFile({required this.path, required this.reason});
+
+  /// Project-prefixed path as the executor listed it.
+  final String path;
+
+  /// Why the file stays unchanged.
+  final String reason;
+
+  /// Parses the `unchangedFiles` array; entries without a path or without a reason are dropped.
+  static List<UnchangedFile> parseList(Object? raw) => [
+    if (raw is List)
+      for (final item in raw)
+        if (item is Map && _s(item['path']).isNotEmpty && _s(item['reason']).isNotEmpty)
+          UnchangedFile(path: _s(item['path']), reason: _s(item['reason'])),
+  ];
+
+  /// JSON representation.
+  Map<String, Object?> toJson() => {'path': path, 'reason': reason};
+}
+
 /// Which binding decisions the work packages of a plan cover.
 class DecisionCoverage {
   /// Creates a coverage record.
@@ -173,12 +254,12 @@ class DecisionCoverage {
   /// Decision id to the indexes of the work packages covering it.
   final Map<String, List<int>> coveredBy;
 
-  /// The decisions every plan must cover: run file and plan decisions, deduplicated by id; decisions recorded from escalation answers are excluded.
+  /// The decisions every plan must cover: run file and plan decisions of kind deliverable, deduplicated by id; constraints (including decisions recorded from escalation answers) are excluded.
   static List<RunDecision> requiredDecisions(Iterable<RunDecision> decisions) {
     final seen = <String>{};
     return [
       for (final d in decisions)
-        if (!d.fromAnswer && d.id.trim().isNotEmpty && seen.add(d.id.trim())) d,
+        if (!d.isConstraint && d.id.trim().isNotEmpty && seen.add(d.id.trim())) d,
     ];
   }
 
@@ -232,6 +313,7 @@ class ImplementOutput {
     this.newDependencies = const [],
     this.decisionNotes = const [],
     this.deleteFiles = const [],
+    this.unchangedFiles = const [],
     this.summary = '',
   });
 
@@ -250,16 +332,20 @@ class ImplementOutput {
   /// Project-prefixed paths the executor wants removed.
   final List<String> deleteFiles;
 
+  /// Owned files the executor deliberately left unchanged (with reasons).
+  final List<UnchangedFile> unchangedFiles;
+
   /// Markdown summary.
   final String summary;
 
-  /// Parses the model JSON; [wp] becomes the source of the manual tasks.
+  /// Parses the model JSON; [wp] becomes the source of the manual tasks; a missing `unchangedFiles` is an empty list.
   static ImplementOutput parse(Map<String, dynamic> json, {int? wp}) => ImplementOutput(
     files: GeneratedFile.parseList(json['files']),
     manualTasks: ManualTasks.parseModelTasks(json['manualTasks'], wp: wp),
     newDependencies: NewDependency.parseList(json['newDependencies']),
     decisionNotes: DecisionNote.parseList(json['decisionNotes']),
     deleteFiles: _strings(json['deleteFiles']),
+    unchangedFiles: UnchangedFile.parseList(json['unchangedFiles']),
     summary: (json['summary'] ?? '').toString().trim(),
   );
 }
@@ -304,6 +390,11 @@ class ImplementPart implements StructuredCallPart {
       objectProperties: {'id': StringProperty('id'), 'how': StringProperty('how')},
     ),
     ArrayProperty('deleteFiles', itemsType: JsonPropertyType.string),
+    ArrayProperty(
+      'unchangedFiles',
+      itemsType: JsonPropertyType.object,
+      objectProperties: {'path': StringProperty('path'), 'reason': StringProperty('reason')},
+    ),
     StringProperty('summary'),
   ];
 
@@ -312,7 +403,7 @@ class ImplementPart implements StructuredCallPart {
 
   @override
   String get outputDescription =>
-      'Whole files for one work package plus parked manual tasks, undeclared dependencies, decision notes, files to delete and a summary.';
+      'Whole files for one work package plus parked manual tasks, undeclared dependencies, decision notes, files to delete, owned files left unchanged with reasons and a summary.';
 
   /// The WRITE POLICY section generated from the workspace scopes.
   static String writePolicySection(WorkspaceConfig workspace, Map<String, StackProfile> stacks) {
@@ -527,7 +618,7 @@ class DerivedPlan {
   final String changeSummary;
 }
 
-/// Stage `derive`: intent + dossier + surface map -> work packages in the plan shape.
+/// Stage `derive` (single call, kept for compatibility): intent + dossier + surface map -> work packages in the plan shape; also the shared input builder and parser of the two-phase derive.
 class DerivePart implements StructuredCallPart {
   /// Creates the part.
   const DerivePart();
@@ -572,8 +663,10 @@ class DerivePart implements StructuredCallPart {
   String get outputDescription => 'Sequential work packages in the plan shape (with covered decision ids) plus a change summary.';
 
   /// The derive input; the surface map travels as a context section,
-  /// [decisions] become the binding-decisions block right after the intent
-  /// and [uncovered] (a re-derive) the coverage gap of the previous answer.
+  /// [decisions] become the binding-decisions block right after the intent,
+  /// [uncovered] (a re-derive) the coverage gap of the previous answer,
+  /// [budgetTokens] and [implementBudgetTokens] the OUTPUT BUDGET section
+  /// (0 = none) and [splitNote] the split proposal of a re-skeleton.
   static String buildInput({
     required String intent,
     required String writePolicy,
@@ -582,6 +675,9 @@ class DerivePart implements StructuredCallPart {
     String? myNote,
     List<RunDecision> decisions = const [],
     List<RunDecision> uncovered = const [],
+    int budgetTokens = 0,
+    int implementBudgetTokens = 0,
+    String splitNote = '',
   }) {
     final sb = StringBuffer()
       ..writeln('### RUN INTENT (what I want - highest priority) ###')
@@ -627,6 +723,29 @@ class DerivePart implements StructuredCallPart {
       ..writeln(
         'The SURFACE MAP attached as context is what exists today: paths, imports, signatures, doc comments. Existing paths verbatim, new files next to their neighbours.',
       );
+    if (budgetTokens > 0 || implementBudgetTokens > 0) {
+      sb
+        ..writeln()
+        ..writeln('### OUTPUT BUDGET ###');
+      if (budgetTokens > 0) {
+        sb.writeln(
+          'This answer: keep the whole answer including your reasoning well under $budgetTokens tokens. Decide trade-offs briefly; do not draft details, plan text or code in your reasoning.',
+        );
+      }
+      if (implementBudgetTokens > 0) {
+        sb.writeln(
+          'One work package: its executor writes every owned file whole (plus about 30 percent of each hub file) in ONE answer of at most ~$implementBudgetTokens tokens (about 4 chars per token; existing file sizes are the line counts in the surface map). Prefer more, smaller work packages.',
+        );
+      }
+      sb.writeln('### END ###');
+    }
+    if (splitNote.trim().isNotEmpty) {
+      sb
+        ..writeln()
+        ..writeln('### SPLIT THESE WORK PACKAGES (your previous answer was over the output budget) ###')
+        ..writeln(splitNote.trim())
+        ..writeln('### END ###');
+    }
     final note = (myNote ?? '').trim();
     if (note.isNotEmpty) {
       sb
@@ -637,6 +756,22 @@ class DerivePart implements StructuredCallPart {
     }
     return sb.toString();
   }
+
+  /// The plan-shape JSON of [wp] (the derived.plan.json work package format); [details] and [manualTasks] replace the package's own.
+  static Map<String, Object?> workPackageJson(PlanWorkPackage wp, {String? details, List<String>? manualTasks}) => {
+    'index': wp.index,
+    'title': wp.title,
+    'goal': wp.goal,
+    'deliverable': wp.deliverable,
+    'files': List<String>.of(wp.files),
+    'hubFiles': List<String>.of(wp.hubFiles),
+    'details': details ?? wp.details,
+    'manualTasks': List<String>.of(manualTasks ?? wp.manualTasks),
+    'acceptance': [
+      for (final a in wp.acceptance) {'kind': a.kind, 'project': a.project, 'command': a.command, 'text': a.text},
+    ],
+    'covers': List<String>.of(wp.covers),
+  };
 
   /// Parses the model JSON into a plan (titleless WPs dropped, broken
   /// indexes renumbered by the tolerant plan parser; covers kept).
@@ -663,4 +798,183 @@ class DerivePart implements StructuredCallPart {
       changeSummary: summary,
     );
   }
+}
+
+/// Stage `derive_skeleton`: intent + dossier + surface map -> work packages without details (titles, goals, files, hub files, acceptance, covers, order).
+class DeriveSkeletonPart implements StructuredCallPart {
+  /// Creates the part.
+  const DeriveSkeletonPart();
+
+  @override
+  String get systemInstructions => _kDeriveSkeletonInstructions;
+
+  @override
+  List<JsonProperty> get properties => [
+    ArrayProperty(
+      'workPackages',
+      itemsType: JsonPropertyType.object,
+      objectProperties: {
+        'index': NumberProperty('index'),
+        'title': StringProperty('title'),
+        'goal': StringProperty('goal'),
+        'deliverable': StringProperty('deliverable'),
+        'files': ArrayProperty('files', itemsType: JsonPropertyType.string),
+        'hubFiles': ArrayProperty('hubFiles', itemsType: JsonPropertyType.string),
+        'acceptance': ArrayProperty(
+          'acceptance',
+          itemsType: JsonPropertyType.object,
+          objectProperties: {
+            'kind': StringProperty('kind'),
+            'project': StringProperty('project'),
+            'command': StringProperty('command'),
+            'text': StringProperty('text'),
+          },
+        ),
+        'covers': ArrayProperty('covers', itemsType: JsonPropertyType.string),
+      },
+    ),
+    StringProperty('changeSummary'),
+  ];
+
+  @override
+  String get outputName => 'gantry_derive_skeleton';
+
+  @override
+  String get outputDescription =>
+      'The skeleton of sequential work packages (no details): titles, goals, deliverables, files, hub files, acceptance, covered decision ids, plus a change summary.';
+
+  /// The skeleton input (see DerivePart.buildInput): the budget of this call, the per-package implement budget and an optional split proposal.
+  static String buildInput({
+    required String intent,
+    required String writePolicy,
+    String dossierSummary = '',
+    String knowledge = '',
+    String? myNote,
+    List<RunDecision> decisions = const [],
+    List<RunDecision> uncovered = const [],
+    int budgetTokens = 0,
+    int implementBudgetTokens = 0,
+    String splitNote = '',
+  }) => DerivePart.buildInput(
+    intent: intent,
+    writePolicy: writePolicy,
+    dossierSummary: dossierSummary,
+    knowledge: knowledge,
+    myNote: myNote,
+    decisions: decisions,
+    uncovered: uncovered,
+    budgetTokens: budgetTokens,
+    implementBudgetTokens: implementBudgetTokens,
+    splitNote: splitNote,
+  );
+}
+
+/// The details of one derived work package as a details call returned them.
+class DerivedDetails {
+  /// Creates the record.
+  const DerivedDetails({this.details = '', this.manualTasks = const []});
+
+  /// Self-contained executor instructions.
+  final String details;
+
+  /// Manual steps of the package.
+  final List<String> manualTasks;
+}
+
+/// Stage `derive_details`: the skeleton plus one work package -> that package's details and manual tasks.
+class DeriveDetailsPart implements StructuredCallPart {
+  /// Creates the part.
+  const DeriveDetailsPart();
+
+  /// Heading of the block holding the work package to detail.
+  static const String wpHeading = '### THE WORK PACKAGE TO DETAIL NOW ###';
+
+  @override
+  String get systemInstructions => _kDeriveDetailsInstructions;
+
+  @override
+  List<JsonProperty> get properties => [
+    StringProperty('details'),
+    ArrayProperty('manualTasks', itemsType: JsonPropertyType.string),
+  ];
+
+  @override
+  String get outputName => 'gantry_derive_details';
+
+  @override
+  String get outputDescription => 'Self-contained details and manual tasks of exactly one work package of the skeleton.';
+
+  /// One line per skeleton work package: index, title, goal, files and hub files.
+  static String skeletonOverview(PlanConfig skeleton) {
+    final sb = StringBuffer();
+    for (final wp in skeleton.workPackages) {
+      sb.writeln(
+        '- WP ${wp.index} ${wp.title}${wp.goal.isEmpty ? '' : ' — ${wp.goal}'} '
+        '(files: ${wp.files.isEmpty ? '(none)' : wp.files.join(', ')}; '
+        'hub files: ${wp.hubFiles.isEmpty ? '(none)' : wp.hubFiles.join(', ')})',
+      );
+    }
+    return sb.toString().trim();
+  }
+
+  /// The details input of [wp]; the surface map travels as a context section and [decisions] become the binding-decisions block.
+  static String buildInput({
+    required String intent,
+    required PlanWorkPackage wp,
+    required String skeletonOverview,
+    required String writePolicy,
+    String dossierSummary = '',
+    String knowledge = '',
+    List<RunDecision> decisions = const [],
+    int budgetTokens = 0,
+  }) {
+    final sb = StringBuffer()
+      ..writeln('### RUN INTENT (what I want - highest priority) ###')
+      ..writeln(intent.trim().isEmpty ? '(none)' : intent.trim())
+      ..writeln('### END RUN INTENT ###');
+    writeDecisionBlock(sb, decisions);
+    if (dossierSummary.trim().isNotEmpty) {
+      sb
+        ..writeln()
+        ..writeln('### INVESTIGATION DOSSIER (summary) ###')
+        ..writeln(dossierSummary.trim())
+        ..writeln('### END DOSSIER ###');
+    }
+    if (knowledge.trim().isNotEmpty) {
+      sb
+        ..writeln()
+        ..writeln(knowledge.trim());
+    }
+    sb
+      ..writeln()
+      ..writeln('### THE PLAN SKELETON (all work packages, titles and files only) ###')
+      ..writeln(skeletonOverview.trim().isEmpty ? '(empty)' : skeletonOverview.trim())
+      ..writeln('### END SKELETON ###')
+      ..writeln()
+      ..writeln(wpHeading)
+      ..write(ImplementPart.wpBlock(wp, covered: ImplementPart.coveredDecisions(wp, decisions)))
+      ..writeln('### END WORK PACKAGE ###')
+      ..writeln()
+      ..write(writePolicy);
+    if (budgetTokens > 0) {
+      sb
+        ..writeln()
+        ..writeln('### OUTPUT BUDGET ###')
+        ..writeln(
+          'Keep the whole answer including your reasoning well under $budgetTokens tokens: write instructions, not code.',
+        )
+        ..writeln('### END ###');
+    }
+    sb
+      ..writeln()
+      ..writeln('### EXISTING CODE ###')
+      ..writeln('The SURFACE MAP attached as context is what exists today: paths, imports, signatures, doc comments.');
+    return sb.toString();
+  }
+
+  /// Parses the model JSON of one details call.
+  static DerivedDetails parse(Map<String, dynamic> json) => DerivedDetails(
+    details: json['details'] is String ? (json['details'] as String).trim() : '',
+    manualTasks: _strings(json['manualTasks']),
+  );
 }

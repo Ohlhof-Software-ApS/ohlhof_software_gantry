@@ -250,8 +250,9 @@ class PlanConfig {
   }
 
   /// Checks the per-WP `covers` of [plan] against the plan decisions and
-  /// [runDecisions]: an id known in neither is an error, a decision no work
-  /// package covers is a warning.
+  /// [runDecisions]: an id known in neither is an error, a deliverable
+  /// decision no work package covers is a warning; constraints are exempt
+  /// (covering one is accepted silently).
   static void validateDecisionCoverage(
     PlanConfig plan,
     List<RunDecision> runDecisions,
@@ -280,7 +281,7 @@ class PlanConfig {
       }
     }
     for (final d in all) {
-      if (covered.contains(d.id)) continue;
+      if (d.isConstraint || covered.contains(d.id)) continue;
       issues.add(ValidationIssue.warning(plan.file, 'decisions', 'decision "${d.id}" is covered by no work package'));
     }
   }

@@ -3,7 +3,24 @@ import '../../config/plan_config.dart';
 /// The kinds a parked manual task can have.
 const List<String> kManualTaskKinds = ['env', 'package', 'server', 'asset', 'test', 'other'];
 
+/// Chars of the normalized text that form the dedupe key.
+const int kManualTaskKeyChars = 80;
+
+/// Minimum key-word overlap (share of the smaller key-word set) for two tasks on the same target to count as one.
+const double kManualTaskOverlap = 0.6;
+
+const Set<String> _stopWords = {
+  'the', 'and', 'for', 'with', 'into', 'from', 'this', 'that', 'then', 'than', 'are', 'its', 'has', 'have', 'will',
+  'all', 'any', 'you', 'your', 'our', 'der', 'die', 'das', 'und', 'mit', 'fur', 'den', 'dem',
+};
+
+final RegExp _noise = RegExp(r'[\d\p{P}\p{S}]+', unicode: true);
+final RegExp _spaces = RegExp(r'\s+');
+final RegExp _quotes = RegExp("[`\"']");
+
 String _s(Object? v) => v == null || v is Map || v is List ? '' : '$v'.trim();
+
+String _cleanText(String raw) => raw.toLowerCase().replaceAll(_noise, ' ').replaceAll(_spaces, ' ').trim();
 
 /// One manual step Gantry never does itself (env vars, packages, servers,
 /// assets, tests); parked for Frank after the run.
@@ -31,22 +48,74 @@ class ManualTask {
     return kManualTaskKinds.contains(k) ? k : 'other';
   }
 
+  /// [raw] lowercased with digits and punctuation stripped, whitespace collapsed, cut to [kManualTaskKeyChars].
+  static String normalizeText(String raw) {
+    final t = _cleanText(raw);
+    return t.length <= kManualTaskKeyChars ? t : t.substring(0, kManualTaskKeyChars).trim();
+  }
+
+  /// The key words of [raw]: normalized tokens of at least three letters that are no stop words.
+  static Set<String> keyWords(String raw) => {
+    for (final w in _cleanText(raw).split(' '))
+      if (w.length >= 3 && !_stopWords.contains(w)) w,
+  };
+
+  /// Share of the smaller key-word set found in the other one (1.0 when one side has no key words).
+  static double tokenOverlap(String a, String b) {
+    final ka = keyWords(a);
+    final kb = keyWords(b);
+    if (ka.isEmpty || kb.isEmpty) return 1.0;
+    final small = ka.length <= kb.length ? ka : kb;
+    final large = identical(small, ka) ? kb : ka;
+    final hits = small.where(large.contains).length;
+    return hits / small.length;
+  }
+
   /// Lowercase trimmed target; the normalized text when the target is empty.
   String get normalizedTarget {
     final t = target.trim().toLowerCase();
-    return t.isEmpty ? text.trim().toLowerCase().replaceAll(RegExp(r'\s+'), ' ') : t;
+    return t.isEmpty ? text.trim().toLowerCase().replaceAll(_spaces, ' ') : t;
   }
 
-  /// The dedupe key: kind + normalized target.
+  /// The structural key: kind plus normalized target.
   String get key => '$kind|$normalizedTarget';
 
-  /// This task merged with [other] (same key): sources united.
-  ManualTask mergedWith(ManualTask other) => ManualTask(
-    kind: kind,
-    target: target.isEmpty ? other.target : target,
-    text: text.isEmpty ? other.text : text,
-    sources: [...sources, ...other.sources],
-  );
+  /// The target lowercased and trimmed, quotes and backticks removed ('' when none).
+  String get targetKey => target.trim().toLowerCase().replaceAll(_quotes, '').trim();
+
+  /// The normalized text (see [normalizeText]).
+  String get textKey => normalizeText(text);
+
+  /// The text dedupe key: target plus normalized text.
+  String get dedupeKey => '$targetKey|$textKey';
+
+  bool _kindsCompatible(ManualTask other) => kind == other.kind || kind == 'other' || other.kind == 'other';
+
+  bool _overlaps(ManualTask other) => tokenOverlap(text, other.text) >= kManualTaskOverlap;
+
+  /// True when [other] is the same task: same target, compatible kinds (equal or one is `other`) and either the
+  /// same normalized text or (non-empty target) the same kind or a key-word overlap of at least [kManualTaskOverlap].
+  bool isDuplicateOf(ManualTask other) {
+    if (targetKey != other.targetKey) return false;
+    if (!_kindsCompatible(other)) return false;
+    if (textKey == other.textKey) return true;
+    if (targetKey.isEmpty) return false;
+    if (kind == other.kind) return true;
+    return _overlaps(other);
+  }
+
+  /// This task merged with [other] (a duplicate): a specific kind, the sources united and the text of this task,
+  /// unless the texts overlap and the other one is longer (normalized).
+  ManualTask mergedWith(ManualTask other) {
+    final takeOther =
+        textKey != other.textKey && other.textKey.length > textKey.length && _overlaps(other);
+    return ManualTask(
+      kind: kind == 'other' ? other.kind : kind,
+      target: target.isEmpty ? other.target : target,
+      text: takeOther ? other.text : text,
+      sources: [...sources, ...other.sources],
+    );
+  }
 
   /// Parses a stored task.
   factory ManualTask.fromJson(Map<String, dynamic> json) {
@@ -79,15 +148,19 @@ abstract final class ManualTasks {
   /// Blackboard key of the deduped task list.
   static const String blackboardKey = 'manualTasks';
 
-  /// Structural dedupe by kind + normalized target, merging sources; order kept.
+  /// Dedupe by kind plus target, by target plus normalized text and by key-word overlap on a shared target, merging WP lists; order kept.
   static List<ManualTask> dedupe(Iterable<ManualTask> tasks) {
-    final byKey = <String, ManualTask>{};
+    final out = <ManualTask>[];
     for (final t in tasks) {
       if (t.text.isEmpty && t.target.isEmpty) continue;
-      final existing = byKey[t.key];
-      byKey[t.key] = existing == null ? t : existing.mergedWith(t);
+      final i = out.indexWhere((e) => e.isDuplicateOf(t));
+      if (i < 0) {
+        out.add(t);
+      } else {
+        out[i] = out[i].mergedWith(t);
+      }
     }
-    return byKey.values.toList();
+    return out;
   }
 
   /// The `manualTasks` array of a model output (objects or plain strings).

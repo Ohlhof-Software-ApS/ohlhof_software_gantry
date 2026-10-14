@@ -167,6 +167,12 @@ void main() {
         {'source': 'review', 'kind': 'lesson', 'text': 'Lesson A'},
         {'source': 'hello_pkg/lib/src/auth.dart:12', 'kind': 'fact', 'text': 'Code fact X'},
         {'source': 'GANTRY.md section 7', 'kind': 'fact', 'text': 'Doc fact Y'},
+        {
+          'source': 'investigate',
+          'kind': 'candidate',
+          'text': 'Code fact Z does not read stop_reason (source: other_pkg/lib/src/provider.dart:70-79)',
+        },
+        {'source': 'investigate', 'kind': 'candidate', 'text': 'Code fact W found by grep round 5'},
       ];
 
     ctx.folder.writeJson('review.json', {
@@ -239,6 +245,8 @@ void main() {
     final cost = _section(report, '## 9. Cost and duration');
     expect(cost, contains('- AI calls: 1'));
     expect(cost, contains('1 failed'));
+    expect(cost, contains('1 without reported usage, cost unknown'));
+    expect(cost, isNot(contains('no usage known, counted as \$0')));
     expect(
       cost,
       contains('| implement | claude-opus-5-5 | false | 3 | OUTPUT_TRUNCATED | calls/0002_implement_implement_FAILED.json |'),
@@ -249,7 +257,137 @@ void main() {
     expect(knowledge, contains('Lesson A'));
     expect(knowledge, contains('Doc fact Y'));
     expect(knowledge, isNot(contains('Code fact X')));
-    expect(knowledge, contains('1 code fact(s)'));
+    expect(knowledge, isNot(contains('Code fact Z')));
+    expect(knowledge, isNot(contains('Code fact W')));
+    expect(knowledge, contains('3 code fact(s)'));
+  });
+
+  test('section 9 prices a failed call that reports usage', () async {
+    final ctx = await _context(root);
+    ctx.folder.append(RunEventType.callFinished, {
+      'role': 'implement',
+      'ok': false,
+      'model': 'claude-opus-5-5',
+      'attempts': 1,
+      'errorClass': 'ResponseParseException',
+      'detailsCode': 'OUTPUT_TRUNCATED',
+      'finishReason': 'length',
+      'inputTokens': 2000,
+      'outputTokens': 65000,
+      'thoughtsTokens': 0,
+      'costUsd': 1.308,
+      'file': 'calls/0001_implement_implement_FAILED.json',
+    }, step: 'implement');
+
+    final report = await ReportBuilder.build(ctx);
+    final cost = _section(report, '## 9. Cost and duration');
+    final row = cost.split('\n').firstWhere((l) => l.startsWith('| implement | claude-opus-5-5 | 0'));
+    expect(row, contains('(+1 failed)'));
+    expect(row, contains('| 2000 |'));
+    expect(row, contains('| 65000 |'));
+    expect(row, contains('\$1.3080'));
+    expect(cost, contains('1 failed (1 with reported usage, priced)'));
+    expect(cost, contains('Failed calls whose usage the provider reported are priced'));
+    expect(cost, isNot(contains('no usage known, counted as \$0')));
+    expect(cost, contains('| implement | claude-opus-5-5 | false | 1 | OUTPUT_TRUNCATED |'));
+  });
+
+  test('section 10 drops non-lesson code facts and keeps a plain lesson', () async {
+    final ctx = await _context(root);
+    ctx.blackboard['knowledgeProposals'] = [
+      {'source': 'investigate', 'kind': 'candidate', 'text': 'hello_pkg sends bearer tokens on every call'},
+      {'source': 'investigate', 'kind': 'fact', 'text': 'The parser lives in main.dart:12'},
+      {'source': 'review', 'kind': 'lesson', 'text': 'Keep doc comments free of html-like text'},
+    ];
+    expect(
+      ReportBuilder.isCodeFact('investigate\nhello_pkg sends bearer tokens on every call', projects: const ['hello_pkg']),
+      isTrue,
+    );
+    expect(ReportBuilder.isCodeFact('investigate\nThe parser lives in main.dart:12'), isTrue);
+    final report = await ReportBuilder.build(ctx);
+    final knowledge = _section(report, '## 10. Proposed knowledge updates');
+    expect(knowledge, contains('Keep doc comments free of html-like text'));
+    expect(knowledge, isNot(contains('hello_pkg sends bearer tokens')));
+    expect(knowledge, isNot(contains('main.dart:12')));
+    expect(knowledge, contains('2 code fact(s)'));
+  });
+
+  test('code facts are recognized, lessons and doc facts are not', () {
+    const projects = ['hello_pkg', 'ohlhof_software_ai_core'];
+    expect(
+      ReportBuilder.isCodeFact(
+        'investigate\nClaude execute() does not read stop_reason '
+        '(source: ohlhof_software_ai_core/lib/src/providers/claude_provider.dart:70-79)',
+        projects: projects,
+      ),
+      isTrue,
+    );
+    expect(ReportBuilder.isCodeFact('found via grep round 5', projects: projects), isTrue);
+    expect(ReportBuilder.isCodeFact('listed in the Surface Map', projects: projects), isTrue);
+    expect(ReportBuilder.isCodeFact('see knowledge § 7', projects: projects), isTrue);
+    expect(ReportBuilder.isCodeFact('covered by test/foo_test.dart', projects: projects), isTrue);
+    expect(ReportBuilder.isCodeFact('main.dart:12 calls it', projects: projects), isTrue);
+    expect(ReportBuilder.isCodeFact('hello_pkg sends bearer tokens', projects: projects), isTrue);
+    expect(ReportBuilder.isCodeFact('GANTRY.md section 7: escalations pause the run', projects: projects), isFalse);
+    expect(ReportBuilder.isCodeFact('Lyceum caps output at about 65k tokens', projects: projects), isFalse);
+    expect(ReportBuilder.isCodeFact('', projects: projects), isFalse);
+  });
+
+  test('manual tasks dedupe: duplicates merged with combined WP lists, distinct targets kept', () {
+    final tasks = ManualTasks.dedupe([
+      ManualTask(kind: 'env', target: 'FOO_KEY', text: 'Set FOO_KEY in the environment', sources: [1]),
+      ManualTask(kind: 'env', target: 'foo_key', text: 'set foo_key in the environment!', sources: [2]),
+      ManualTask(kind: 'server', target: 'api server', text: 'Restart the API server after deploy', sources: [3]),
+      ManualTask(kind: 'other', target: 'API server', text: 'Restart API server after the deploy completes', sources: [4]),
+      ManualTask(kind: 'server', target: 'other server', text: 'Restart the API server after deploy', sources: [5]),
+      ManualTask(kind: 'asset', target: 'api server', text: 'Rotate TLS certificates yearly', sources: [6]),
+      ManualTask(kind: 'other', text: 'Run dart pub get', sources: [1]),
+      ManualTask(kind: 'other', text: 'run dart pub get.', sources: [2]),
+      ManualTask(kind: 'other', text: 'Set env A for the build', sources: [7]),
+      ManualTask(kind: 'other', text: 'Set env B for the build', sources: [8]),
+    ]);
+    final lines = [for (final t in tasks) t.toLine()];
+    expect(lines, [
+      '- [env] FOO_KEY: Set FOO_KEY in the environment (WP 1, 2)',
+      '- [server] api server: Restart API server after the deploy completes (WP 3, 4)',
+      '- [server] other server: Restart the API server after deploy (WP 5)',
+      '- [asset] api server: Rotate TLS certificates yearly (WP 6)',
+      '- [other] Run dart pub get (WP 1, 2)',
+      '- [other] Set env A for the build (WP 7)',
+      '- [other] Set env B for the build (WP 8)',
+    ]);
+    expect(ManualTask.normalizeText('Step 1: Run `dart pub get`!'), 'step run dart pub get');
+    expect(ManualTask.tokenOverlap('Restart the API server', 'restart api server now'), 1.0);
+  });
+
+  test('section 8 lists a task with the same target and normalized-equal text once', () async {
+    final ctx = await _context(root);
+    ctx.blackboard[ManualTasks.blackboardKey] = [
+      ManualTask(kind: 'env', target: 'DEEPSEEK_KEY', text: 'Set DEEPSEEK_KEY in ~/.zshrc.', sources: [3]).toJson(),
+      ManualTask(kind: 'other', target: 'deepseek_key', text: 'set deepseek_key in zshrc', sources: [5]).toJson(),
+    ];
+    final report = await ReportBuilder.build(ctx);
+    final section = _section(report, '## 8. Parked manual tasks');
+    final lines = section.split('\n').where((l) => l.startsWith('- [')).toList();
+    expect(lines, hasLength(1));
+    expect(lines.single, contains('DEEPSEEK_KEY'));
+    expect(lines.single, contains('(WP 3, 5)'));
+  });
+
+  test('section 8 lists duplicate manual tasks once', () async {
+    final ctx = await _context(root);
+    ctx.blackboard[ManualTasks.blackboardKey] = [
+      ManualTask(kind: 'env', target: 'API_KEY', text: 'Export API_KEY', sources: [1]).toJson(),
+      ManualTask(kind: 'env', target: 'api_key', text: 'Export API_KEY in ~/.zshrc', sources: [2]).toJson(),
+      ManualTask(kind: 'asset', target: 'hello_pkg/assets/logo.png', text: 'Add the logo', sources: [1]).toJson(),
+    ];
+    final report = await ReportBuilder.build(ctx);
+    final section = _section(report, '## 8. Parked manual tasks');
+    final lines = section.split('\n').where((l) => l.startsWith('- [')).toList();
+    expect(lines, hasLength(2));
+    expect(lines.first, contains('API_KEY'));
+    expect(lines.first, contains('(WP 1, 2)'));
+    expect(lines.last, contains('hello_pkg/assets/logo.png'));
   });
 
   test('provisional status matches the engine on skipped steps and needs_changes', () async {

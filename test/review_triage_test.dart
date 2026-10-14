@@ -6,7 +6,7 @@ import 'package:test/test.dart';
 
 import 'support/fake_provider.dart';
 
-String _machine(String home) => '''
+String _machine(String home, {String models = ''}) => '''
 gantry: 0
 name: test
 home: "$home"
@@ -18,6 +18,13 @@ toolchains:
   dart: fvm dart
 prices:
   claude-opus-5-5: {in: 4, out: 20}
+$models''';
+
+const _smallImplementBudget = '''
+models:
+  claude:
+    budgets:
+      implement: 2000
 ''';
 
 const _workspace = '''
@@ -153,8 +160,8 @@ class _Fx {
     f.writeAsStringSync(content);
   }
 
-  Future<ConfigBundle> load({String? run}) {
-    write('config/machine/machine.yaml', _machine(home));
+  Future<ConfigBundle> load({String? run, String models = ''}) {
+    write('config/machine/machine.yaml', _machine(home, models: models));
     write('config/workspaces/hello/workspace.yaml', _workspace);
     write('config/workspaces/hello/runs/rt.run.yaml', run ?? _run);
     write('config/workspaces/hello/plans/hello.plan.json', _plan);
@@ -214,12 +221,14 @@ Future<T> _eventually<T extends Object>(T? Function() probe, {Duration timeout =
   }
 }
 
-Map<String, Object?> _wp(String title) => {
+Map<String, Object?> _wp(String title) => _wpFiles(title, ['hello_pkg/lib/src/greeting.dart']);
+
+Map<String, Object?> _wpFiles(String title, List<String> files) => {
   'index': 1,
   'title': title,
   'goal': 'g',
   'deliverable': 'd',
-  'files': ['hello_pkg/lib/src/greeting.dart'],
+  'files': files,
   'hubFiles': <Object?>[],
   'details': 'details',
   'manualTasks': <Object?>[],
@@ -278,6 +287,14 @@ void _redReviewSetup(StepContext ctx, {bool gatesRed = false}) {
 Future<List<ChangedFile>> _changed(String project) async =>
     project == 'hello_pkg' ? const [ChangedFile(path: 'lib/src/greeting.dart', status: 'modified')] : const <ChangedFile>[];
 
+const _fixWp = PlanWorkPackage(
+  index: 201,
+  title: '[major] fix both files',
+  details: 'fix them',
+  files: ['hello_pkg/lib/a.dart', 'hello_pkg/lib/b.dart'],
+  covers: ['d1'],
+);
+
 void main() {
   late Directory tmp;
   late String root;
@@ -294,6 +311,80 @@ void main() {
   });
 
   tearDown(() => tmp.deleteSync(recursive: true));
+
+  test('fix WP sizing: a fitting fix WP is returned unchanged as the only part', () {
+    const files = [
+      SourceFile(path: 'hello_pkg/lib/a.dart', content: 'a'),
+      SourceFile(path: 'hello_pkg/lib/b.dart', content: 'b'),
+    ];
+    final sized = ReviewStep.sizeFixWorkPackage(_fixWp, files, 20000);
+    expect(sized.tooLarge, isNull);
+    expect(sized.parts, hasLength(1));
+    expect(identical(sized.parts.single, _fixWp), isTrue);
+  });
+
+  test('fix WP sizing: an oversized fix WP is split into parts that each fit', () {
+    final files = [
+      SourceFile(path: 'hello_pkg/lib/a.dart', content: 'a' * 4500),
+      SourceFile(path: 'hello_pkg/lib/b.dart', content: 'b' * 4500),
+    ];
+    const budget = 4000;
+    final sized = ReviewStep.sizeFixWorkPackage(_fixWp, files, budget);
+    expect(sized.tooLarge, isNull);
+    expect(sized.estimateTokens, greaterThan(budget));
+    expect(sized.parts, hasLength(2));
+    expect(sized.parts.map((p) => p.title), ['[major] fix both files (part 1/2)', '[major] fix both files (part 2/2)']);
+    expect({for (final p in sized.parts) ...p.files}, {'hello_pkg/lib/a.dart', 'hello_pkg/lib/b.dart'});
+    for (final p in sized.parts) {
+      expect(p.files, hasLength(1));
+      expect(p.details, 'fix them');
+      expect(p.covers, ['d1']);
+      final again = ReviewStep.sizeFixWorkPackage(p, files, budget);
+      expect(again.tooLarge, isNull);
+      expect(again.parts, hasLength(1), reason: '${p.title} must fit the budget on its own');
+    }
+  });
+
+  test('fix WP sizing: a file over the budget on its own makes the fix WP too large for one call', () {
+    final files = [
+      SourceFile(path: 'hello_pkg/lib/a.dart', content: 'a' * 20000),
+      const SourceFile(path: 'hello_pkg/lib/b.dart', content: 'b'),
+    ];
+    final sized = ReviewStep.sizeFixWorkPackage(_fixWp, files, 4000);
+    expect(sized.parts, isEmpty);
+    expect(sized.tooLarge, contains(ReviewStep.tooLargeLabel));
+    expect(sized.tooLarge, contains('hello_pkg/lib/a.dart'));
+  });
+
+  test('review: an unsplittable follow-up is not run, listed in review_red as too large and reported', () async {
+    fx.write('ws/hello_pkg/lib/src/big.dart', '// ${'x' * 10000}\n');
+    final bundle = await fx.load(models: _smallImplementBudget);
+    final provider = FakeProvider('claude', [
+      _mapper([_blankFinding]),
+      _reducer(passed: false, followUps: [_wpFiles('[major] shrink the big file', ['hello_pkg/lib/src/big.dart'])]),
+    ]);
+    final ctx = await fx.context(bundle, provider);
+    _redReviewSetup(ctx);
+    _answer(ctx, 1, 'stop');
+    final outcome = await ReviewStep(bundle.run.stepsOf<ReviewSpec>().single, diffOf: (p) async => 'diff').run(ctx);
+
+    expect(outcome.status, StepStatus.red, reason: outcome.note);
+    expect(provider.requests, hasLength(2));
+    final escalation = ctx.escalations.list().single;
+    expect(escalation.options.map((o) => o.id), ['accept', 'stop']);
+    expect(escalation.question, contains('too large for one call'));
+    expect(escalation.question, contains('[major] shrink the big file'));
+    expect(escalation.context, contains('hello_pkg/lib/src/big.dart'));
+    expect(escalation.context, contains('Fix is not offered'));
+    final review = ctx.folder.readJson('review.json') as Map;
+    final tooLarge = review['tooLargeFollowUps'] as List;
+    expect(tooLarge, hasLength(1));
+    expect((tooLarge.single as Map)['title'], '[major] shrink the big file');
+    expect((review['fixes'] as List), isEmpty);
+    final findings = ctx.blackboard['findings'] as List;
+    expect(findings.any((f) => '${(f as Map)['text']}'.contains('too large for one call')), isTrue);
+    expect(File('${ctx.folder.path}/review.md').readAsStringSync(), contains('too large for one call'));
+  });
 
   test('citation validator: path must be attached in full, lines within its physical line count', () {
     const counts = {'a/lib/x.dart': 10};
@@ -455,6 +546,8 @@ void main() {
     expect(review['passed'], isTrue);
     expect((review['fixRounds'] as Map)['used'], 1);
     expect((review['fixes'] as List).single, containsPair('wp', 201));
+    expect((review['fixes'] as List).single, containsPair('title', '[major] handle blank names'));
+    expect(review['tooLargeFollowUps'] as List, isEmpty);
     expect((review['rounds'] as List).map((r) => (r as Map)['decision']), ['fix', 'passed']);
   });
 

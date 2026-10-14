@@ -1,9 +1,11 @@
 import 'dart:io';
 
+import '../../config/model_profile.dart';
 import '../../config/plan_config.dart';
 import '../../config/run_config.dart' show ImplementSpec, KnowledgeRef;
 import '../../context/context_selector.dart';
 import '../../context/knowledge_projection.dart';
+import '../../context/output_estimate.dart';
 import '../../context/snapshot_reader.dart';
 import '../../context/surface_extractor.dart';
 import '../../context/surface_map.dart';
@@ -12,6 +14,7 @@ import '../../engine/escalation.dart';
 import '../../engine/step_context.dart';
 import '../../engine/stop_rules.dart';
 import '../../events/run_event.dart';
+import '../../gates/diagnostics.dart' show Signature;
 import '../../gates/gate_runner.dart';
 import '../../gates/seam_check.dart';
 import '../../sandbox/applier.dart';
@@ -22,6 +25,12 @@ import 'manual_tasks.dart';
 
 /// Chars of combined gate output tail sent to a fix round.
 const int kFixTailChars = 8000;
+
+/// Signature tool of the completeness check (owned files neither written nor listed as unchanged).
+const String kCompletenessTool = 'completeness';
+
+/// Signature code of an owned file the executor did not deliver.
+const String kFileNotDeliveredCode = 'file_not_delivered';
 
 /// The outcome of one work package.
 class WpResult {
@@ -41,6 +50,8 @@ class WpResult {
     this.decisionNotes = const [],
     this.deleted = const [],
     this.uncommittedChanges = const [],
+    this.unchangedFiles = const [],
+    this.missingFiles = const [],
   });
 
   /// WP index.
@@ -85,6 +96,12 @@ class WpResult {
   /// Project-prefixed paths changed in the worktrees but not written by the applier (left uncommitted).
   final List<String> uncommittedChanges;
 
+  /// Owned files the executor listed as deliberately unchanged, with reasons (latest per path).
+  final List<UnchangedFile> unchangedFiles;
+
+  /// Owned files neither written, deleted nor listed as unchanged after the last attempt.
+  final List<String> missingFiles;
+
   /// JSON representation (blackboard `wpResults` entry).
   Map<String, Object?> toJson() => {
     'index': index,
@@ -101,6 +118,8 @@ class WpResult {
     'uncommitted': uncommittedChanges,
     'manualTasks': [for (final t in manualTasks) t.toJson()],
     'decisionNotes': [for (final n in decisionNotes) n.toJson()],
+    'unchanged': [for (final u in unchangedFiles) u.toJson()],
+    'missing': missingFiles,
   };
 }
 
@@ -123,10 +142,10 @@ class WpSnapshot {
 }
 
 /// Executes one work package: budgeted context, implement call, apply via
-/// the guard (writes and deletions), per-WP gates, fix loop under the stop
-/// rules, a commit of exactly the applier's paths, trail.
-/// A registered service and a RunHook (attaches to the run in beforeSteps);
-/// triage reuses it.
+/// the guard (writes and deletions), per-WP gates, the completeness check,
+/// fix loop under the stop rules, a commit of exactly the applier's paths,
+/// trail. A registered service and a RunHook (attaches to the run in
+/// beforeSteps); triage reuses it.
 class WpExecutor extends RunHook {
   /// Creates an executor; [projectRootOf] and [commit] default to the
   /// workspace sandbox (tests inject their own).
@@ -256,6 +275,55 @@ class WpExecutor extends RunHook {
     return ContextSelector.kDefaultBudgetTokens;
   }
 
+  /// The implement output budget of the run: the implement route's model profile budget (built-ins without a profile).
+  static int outputBudgetOf(StepContext ctx) {
+    final route = ctx.bundle.run.routeFor('implement');
+    final profile = route == null ? ModelProfile.builtIn : ctx.bundle.machine.profileFor(route.label);
+    return profile.budgetFor('implement');
+  }
+
+  /// The owned files of [wp] (hub files exempt) that are neither in [delivered] (written or deleted) nor in
+  /// [unchanged] (listed as unchanged with a reason); all paths compared normalized, in owned order.
+  static List<String> missingOwnedFiles(
+    PlanWorkPackage wp, {
+    Iterable<String> delivered = const [],
+    Iterable<String> unchanged = const [],
+  }) {
+    final done = <String>{
+      for (final p in delivered) normalizeRelPath(p),
+      for (final p in unchanged) normalizeRelPath(p),
+    };
+    final out = <String>[];
+    for (final raw in wp.files) {
+      final p = normalizeRelPath(raw);
+      if (p.isEmpty || done.contains(p) || out.contains(p)) continue;
+      out.add(p);
+    }
+    return out;
+  }
+
+  /// One completeness signature (tool completeness, code file_not_delivered, message the path) per [missing] file.
+  static List<Signature> completenessSignatures(List<String> missing) => [
+    for (final p in missing) Signature(tool: kCompletenessTool, file: p, code: kFileNotDeliveredCode, message: p),
+  ];
+
+  /// The fix-round text of the completeness check, shown to the model like a gate result ('' when nothing is missing).
+  static String completenessOutputForModel(List<String> missing) {
+    if (missing.isEmpty) return '';
+    final sb = StringBuffer()
+      ..writeln(
+        'Completeness check: ${missing.length} owned file(s) neither written nor listed in unchangedFiles '
+        '(the previous answer was probably cut off):',
+      );
+    for (final s in completenessSignatures(missing)) {
+      sb.writeln('- ${s.file} [${s.code}] ${s.message}');
+    }
+    sb.writeln(
+      'Write each of these files as a whole file, or list it in unchangedFiles with the reason it stays unchanged.',
+    );
+    return sb.toString().trim();
+  }
+
   /// The fix-round text: new signatures per red report plus the combined
   /// output tail (at most [kFixTailChars]). Env reports never get here.
   static String gateOutputForModel(List<GateReport> red) {
@@ -284,8 +352,11 @@ class WpExecutor extends RunHook {
 
   /// Executes [wp]: up to 1 + [fixAttempts] implement calls, gates
   /// [perWpGates] on every touched project plus the WP's acceptance tests,
+  /// checks that every owned file was written or listed as unchanged,
   /// commits exactly the written and deleted paths and persists the trail.
-  /// Throws RunCancelled when cancelled.
+  /// With [restrictContext] (review fix WPs) only the WP's own and hub files
+  /// plus their direct imports are attached in full - no dossier or contract
+  /// files. Throws RunCancelled when cancelled.
   Future<WpResult> execute(
     PlanWorkPackage wp, {
     String? fixHint,
@@ -293,12 +364,14 @@ class WpExecutor extends RunHook {
     int fixAttempts = 2,
     PlanConfig? plan,
     int? contextBudgetTokens,
+    bool restrictContext = false,
   }) async {
     final ctx = context;
     final workspace = ctx.bundle.workspace;
     final stacks = ctx.bundle.stacks;
     final usedPlan = plan ?? ctx.bundle.plan;
     final budget = contextBudgetTokens ?? _budgetOf(ctx);
+    final outputBudget = outputBudgetOf(ctx);
     final gates = ctx.services.maybe<GateRunner>();
     final applier = Applier(workspace: workspace, stacks: stacks, projectRootOf: _rootFn(ctx));
     final writePolicy = ImplementPart.writePolicySection(workspace, stacks);
@@ -316,8 +389,8 @@ class WpExecutor extends RunHook {
     final wpProjects = {
       for (final f in wp.writtenFiles) firstPathSegment(f),
     }.where((p) => workspace.project(p) != null).toSet();
-    final contract = ContextSelector.contractFilesFor(wpProjects, workspace);
-    final dossier = dossierFiles(ctx.blackboard);
+    final contract = restrictContext ? const <String>[] : ContextSelector.contractFilesFor(wpProjects, workspace);
+    final dossier = restrictContext ? const <String>[] : dossierFiles(ctx.blackboard);
     final dossierText = dossierSummary(ctx.blackboard);
     final decisions = ctx.decisions;
     final covered = ImplementPart.coveredDecisions(wp, [...decisions, ...?usedPlan?.decisions]);
@@ -327,6 +400,7 @@ class WpExecutor extends RunHook {
       'wp': wp.index,
       'files': wp.files,
       'hubFiles': wp.hubFiles,
+      if (restrictContext) 'restrictedContext': true,
       if (covered.isNotEmpty) 'covers': [for (final d in covered) d.id],
     });
 
@@ -337,6 +411,8 @@ class WpExecutor extends RunHook {
     final touched = <String>{};
     final tasks = <ManualTask>[];
     final notes = <String, DecisionNote>{};
+    final unchanged = <String, UnchangedFile>{};
+    var missing = <String>[];
     var reports = <GateReport>[];
     var attempt = 0;
     var gateOutput = '';
@@ -348,6 +424,16 @@ class WpExecutor extends RunHook {
       attempt++;
       ctx.cancel.throwIfCancelled();
       final snap = snapshot();
+      final estimate = estimateWpOutput(wp, snap.files);
+      ctx.emit(RunEventType.info, {
+        'message': 'WP ${wp.index} estimate ~${estimate.tokens} tokens (budget $outputBudget)',
+        'wp': wp.index,
+        'attempt': attempt,
+        'estimateTokens': estimate.tokens,
+        'outputBudget': outputBudget,
+        'fits': fitsBudget(estimate, outputBudget),
+        'estimate': estimate.toJson(),
+      });
       final selection = ContextSelector.select(
         files: snap.files,
         map: snap.map,
@@ -441,9 +527,30 @@ class WpExecutor extends RunHook {
           ),
         );
       }
+      for (final u in output.unchangedFiles) {
+        final p = normalizeRelPath(u.path);
+        if (p.isNotEmpty) unchanged[p] = UnchangedFile(path: p, reason: u.reason);
+      }
+      missing = missingOwnedFiles(
+        wp,
+        delivered: [for (final a in applied) a.path, ...deleted],
+        unchanged: unchanged.keys,
+      );
+      if (missing.isNotEmpty) {
+        ctx.emit(RunEventType.warning, {
+          'message':
+              'WP ${wp.index} attempt $attempt: completeness check - ${missing.length} owned file(s) neither written '
+              'nor listed as unchanged: ${missing.join(', ')}',
+          'wp': wp.index,
+          'attempt': attempt,
+          'tool': kCompletenessTool,
+          'code': kFileNotDeliveredCode,
+          'missing': missing,
+        });
+      }
 
       reports = gates == null ? <GateReport>[] : await _runGates(ctx, gates, wp, touched, perWpGates);
-      _persistAttempt(ctx, wp, attempt, output, applyReport, reports, selection);
+      _persistAttempt(ctx, wp, attempt, output, applyReport, reports, selection, missing);
 
       final redReports = reports.where((r) => r.isRed).toList();
       final envReports = reports.where((r) => r.status == GateStatus.env).toList();
@@ -451,21 +558,25 @@ class WpExecutor extends RunHook {
         stopReason = 'environment failure in ${envReports.map((r) => '${r.project}/${r.level}').join(', ')}';
         break;
       }
-      if (redReports.isEmpty) break;
+      final incomplete = missing.isNotEmpty;
+      if (redReports.isEmpty && !incomplete) break;
       if (attempt > fixAttempts) {
-        stopReason = 'fix attempts exhausted ($fixAttempts) with red gates';
+        stopReason = redReports.isEmpty
+            ? 'fix attempts exhausted ($fixAttempts) with undelivered owned file(s): ${missing.join(', ')}'
+            : 'fix attempts exhausted ($fixAttempts) with red gates';
         break;
       }
       final keys = {
         for (final r in redReports)
           for (final s in r.newSignatures) s.key,
+        for (final s in completenessSignatures(missing)) s.key,
       };
       final decision = ctx.stopRules.recordFixRound(keys);
       if (decision.isStop) {
         final rule = decision == StopDecision.stopSameErrorTwice ? 'sameErrorTwice' : 'noProgressRounds';
         final mayAsk =
             decision == StopDecision.stopSameErrorTwice && ctx.bundle.run.stopRules.sameErrorTwice == 'escalate';
-        if (mayAsk && await _askForOneMoreRound(ctx, wp, redReports)) {
+        if (mayAsk && await _askForOneMoreRound(ctx, wp, redReports, missing)) {
           ctx.stopRules.resetFixRounds();
           ctx.emit(RunEventType.stopRule, {
             'message': 'WP ${wp.index}: $rule - a human chose one more fix round',
@@ -486,12 +597,18 @@ class WpExecutor extends RunHook {
           break;
         }
       }
-      gateOutput = gateOutputForModel(redReports);
+      gateOutput = [
+        if (redReports.isNotEmpty) gateOutputForModel(redReports),
+        if (incomplete) completenessOutputForModel(missing),
+      ].join('\n\n');
     }
 
-    final nothingChanged = applied.isEmpty && deleted.isEmpty && wp.files.isNotEmpty;
+    final nothingChanged = applied.isEmpty && deleted.isEmpty && unchanged.isEmpty && wp.files.isNotEmpty;
     if (nothingChanged) stopReason ??= 'no file was written';
-    final red = callFailed || reports.any((r) => r.isRed || r.status == GateStatus.env) || nothingChanged;
+    final incomplete = !callFailed && missing.isNotEmpty;
+    if (incomplete) stopReason ??= 'owned file(s) not delivered: ${missing.join(', ')}';
+    final red =
+        callFailed || reports.any((r) => r.isRed || r.status == GateStatus.env) || nothingChanged || incomplete;
 
     final missingNotes = [
       for (final d in covered)
@@ -547,17 +664,21 @@ class WpExecutor extends RunHook {
       decisionNotes: List.unmodifiable(notes.values),
       deleted: List.unmodifiable(deleted),
       uncommittedChanges: List.unmodifiable(uncommitted),
+      unchangedFiles: List.unmodifiable(unchanged.values),
+      missingFiles: List.unmodifiable(callFailed ? const <String>[] : missing),
     );
     _storeResult(ctx, result);
     ctx.emit(RunEventType.info, {
       'message':
           'WP ${wp.index} ${wp.title}: ${red ? 'RED' : 'green'} after $attempt attempt(s), '
           '${applied.length} file(s) written, ${deleted.length} deleted, ${skipped.length} skipped'
+          '${unchanged.isEmpty ? '' : ', ${unchanged.length} listed unchanged'}'
           '${red && stopReason != null ? ' - $stopReason' : ''}',
       'wp': wp.index,
       'red': red,
       'committed': committed,
       'deleted': deleted,
+      if (unchanged.isNotEmpty) 'unchanged': [for (final u in unchanged.values) u.toJson()],
     });
     return result;
   }
@@ -603,12 +724,21 @@ class WpExecutor extends RunHook {
     return out;
   }
 
-  Future<bool> _askForOneMoreRound(StepContext ctx, PlanWorkPackage wp, List<GateReport> red) async {
+  Future<bool> _askForOneMoreRound(
+    StepContext ctx,
+    PlanWorkPackage wp,
+    List<GateReport> red,
+    List<String> missing,
+  ) async {
+    final context = [
+      if (red.isNotEmpty) gateOutputForModel(red),
+      if (missing.isNotEmpty) completenessOutputForModel(missing),
+    ].join('\n\n');
     final answer = await ctx.escalate(
       Escalation(
         escalationClass: EscalationClass.other,
         question: 'WP ${wp.index} (${wp.title}) produced the same gate errors twice. One more fix round or stop?',
-        context: gateOutputForModel(red),
+        context: context,
         options: const [
           EscalationOption(id: 'continue', label: 'Continue', consequence: 'one more fix round runs'),
           EscalationOption(id: 'stop', label: 'Stop', consequence: 'the WP ends red and is committed as is'),
@@ -627,6 +757,7 @@ class WpExecutor extends RunHook {
     ApplyReport applyReport,
     List<GateReport> reports,
     ContextSelection selection,
+    List<String> missing,
   ) {
     ctx.folder.writeJson('wps/wp_${wp.index.toString().padLeft(2, '0')}_attempt_$attempt.json', {
       'wp': wp.index,
@@ -642,6 +773,8 @@ class WpExecutor extends RunHook {
       'newDependencies': [for (final d in output.newDependencies) d.toJson()],
       'decisionNotes': [for (final n in output.decisionNotes) n.toJson()],
       'deleteFiles': output.deleteFiles,
+      'unchangedFiles': [for (final u in output.unchangedFiles) u.toJson()],
+      'missing': missing,
       'apply': applyReport.toJson(),
       'gates': [for (final r in reports) r.toJson(includeTail: false)],
     });

@@ -17,6 +17,15 @@ final RegExp kEnvNamePattern = RegExp(r'^[A-Za-z_][A-Za-z0-9_]*$');
 /// Pattern for decision ids (`d1`, `auth-mode`, `a3`).
 final RegExp kDecisionIdPattern = RegExp(r'^[a-z][a-z0-9_-]{0,15}$');
 
+/// Decision kind of a decision a work package must deliver (the default).
+const String kDecisionKindDeliverable = 'deliverable';
+
+/// Decision kind of a run-wide constraint: rendered in every prompt, exempt from coverage checks.
+const String kDecisionKindConstraint = 'constraint';
+
+/// Every decision kind.
+const List<String> kDecisionKinds = [kDecisionKindDeliverable, kDecisionKindConstraint];
+
 /// How bad a [ValidationIssue] is.
 enum IssueSeverity {
   /// Blocks loading the bundle.
@@ -108,15 +117,19 @@ class ConfigException implements Exception {
 
 /// One binding decision: from the run file, the plan or a human answer.
 class RunDecision {
-  /// Creates a decision.
-  const RunDecision({required this.id, required this.text, this.source = ''});
+  /// Creates a decision; [kind] is deliverable (default) or constraint.
+  const RunDecision({required this.id, required this.text, this.source = '', this.kind = kDecisionKindDeliverable});
 
-  /// Parses a stored decision.
-  factory RunDecision.fromJson(Map<String, dynamic> json) => RunDecision(
-    id: '${json['id'] ?? ''}',
-    text: '${json['text'] ?? ''}',
-    source: '${json['source'] ?? ''}',
-  );
+  /// Parses a stored decision; a missing or unknown kind becomes deliverable.
+  factory RunDecision.fromJson(Map<String, dynamic> json) {
+    final rawKind = '${json['kind'] ?? ''}'.trim().toLowerCase();
+    return RunDecision(
+      id: '${json['id'] ?? ''}',
+      text: '${json['text'] ?? ''}',
+      source: '${json['source'] ?? ''}',
+      kind: rawKind == kDecisionKindConstraint ? kDecisionKindConstraint : kDecisionKindDeliverable,
+    );
+  }
 
   /// The decision id (see [kDecisionIdPattern]).
   final String id;
@@ -127,25 +140,38 @@ class RunDecision {
   /// Where it came from: '' for the run file, `plan`, or the escalation id of a human answer.
   final String source;
 
+  /// deliverable | constraint (see [kDecisionKinds]).
+  final String kind;
+
   /// True when the decision was recorded from an escalation answer.
   bool get fromAnswer => source.isNotEmpty && source != 'plan';
+
+  /// True for constraints: declared kind constraint, or recorded from an answer.
+  bool get isConstraint => kind == kDecisionKindConstraint || fromAnswer;
 
   /// `- id: text`.
   String toLine() => '- $id: $text';
 
-  /// JSON representation.
-  Map<String, Object?> toJson() => {'id': id, 'text': text, 'source': source};
+  /// JSON representation; `kind` only appears for constraints so existing files stay unchanged.
+  Map<String, Object?> toJson() => {
+    'id': id,
+    'text': text,
+    'source': source,
+    if (kind == kDecisionKindConstraint) 'kind': kind,
+  };
 }
 
-/// Parses the optional decision list at [key] of [r] (items `{id, text}`);
-/// invalid or duplicate ids are errors and the item is dropped.
+/// Parses the optional decision list at [key] of [r] (items `{id, text, kind}`);
+/// invalid or duplicate ids are errors and the item is dropped, an unknown
+/// kind is an error.
 List<RunDecision> parseDecisionList(FieldReader r, String key, {String source = ''}) {
   final out = <RunDecision>[];
   final seen = <String>{};
   for (final dr in r.mapItems(key)) {
-    dr.warnUnknownKeys(const ['id', 'text']);
+    dr.warnUnknownKeys(const ['id', 'text', 'kind']);
     final id = dr.str('id', required: true);
     final text = dr.str('text', required: true);
+    final kind = dr.oneOf('kind', kDecisionKinds, fallback: kDecisionKindDeliverable) ?? kDecisionKindDeliverable;
     if (id == null) continue;
     if (!kDecisionIdPattern.hasMatch(id)) {
       dr.error('id', '"$id" is not a valid decision id (lower-case letter first, then up to 15 of a-z 0-9 _ -)');
@@ -156,7 +182,7 @@ List<RunDecision> parseDecisionList(FieldReader r, String key, {String source = 
       continue;
     }
     if (text == null) continue;
-    out.add(RunDecision(id: id, text: text, source: source));
+    out.add(RunDecision(id: id, text: text, source: source, kind: kind));
   }
   return out;
 }
