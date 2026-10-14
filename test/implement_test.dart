@@ -1,10 +1,12 @@
 @TestOn('mac-os || linux')
 library;
 
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:ohlhof_software_ai_core/routing.dart' show StageRunner;
 import 'package:ohlhof_software_gantry/gantry.dart';
+import 'package:ohlhof_software_gantry/src/context/output_estimate.dart';
 import 'package:test/test.dart';
 
 import 'support/fake_provider.dart';
@@ -107,11 +109,11 @@ class _Fx {
     f.writeAsStringSync(content);
   }
 
-  Future<ConfigBundle> load({String run = _run}) {
+  Future<ConfigBundle> load({String run = _run, String plan = _plan}) {
     write('config/machine/machine.yaml', _machine(home));
     write('config/workspaces/hello/workspace.yaml', _workspace);
     write('config/workspaces/hello/runs/hello.run.yaml', run);
-    write('config/workspaces/hello/plans/hello.plan.json', _plan);
+    write('config/workspaces/hello/plans/hello.plan.json', plan);
     return ConfigBundle.load(configRoot: '$root/config', runFile: runFile, environment: const {});
   }
 
@@ -307,23 +309,58 @@ steps:
   return folder;
 }
 
-Map<String, Object?> _derived(List<String> covers) => {
-  'workPackages': [
-    {
-      'index': 1,
-      'title': 'Greeting function',
-      'goal': 'Add greeting(name).',
-      'deliverable': 'compiles',
-      'files': ['hello_pkg/lib/src/greeting.dart'],
-      'hubFiles': <Object?>[],
-      'details': 'Add greeting(name) in lib/src/greeting.dart.',
-      'manualTasks': <Object?>[],
-      'acceptance': <Object?>[],
-      'covers': covers,
-    },
-  ],
-  'changeSummary': 'one package',
+/// One skeleton work package (no details).
+Map<String, Object?> _wp(
+  int index,
+  List<String> files,
+  List<String> covers, {
+  String title = 'Greeting function',
+  List<Object?> acceptance = const <Object?>[],
+}) => {
+  'index': index,
+  'title': title,
+  'goal': 'Add greeting(name).',
+  'deliverable': 'compiles',
+  'files': files,
+  'hubFiles': <Object?>[],
+  'acceptance': acceptance,
+  'covers': covers,
 };
+
+/// A skeleton answer.
+Map<String, Object?> _skeleton(List<Map<String, Object?>> wps, {String summary = 'skeleton'}) => {
+  'workPackages': wps,
+  'changeSummary': summary,
+};
+
+/// A skeleton answer with the single greeting package.
+Map<String, Object?> _derived(List<String> covers) => _skeleton([
+  _wp(1, ['hello_pkg/lib/src/greeting.dart'], covers),
+]);
+
+/// A details answer.
+Map<String, Object?> _detailsJson(String details, {List<String> manualTasks = const []}) => {
+  'details': details,
+  'manualTasks': manualTasks,
+};
+
+/// An implement answer writing [file].
+Map<String, Object?> _implemented(String file, String code) => {
+  'files': [
+    {'fileName': file, 'code': code},
+  ],
+  'manualTasks': <Object?>[],
+  'newDependencies': <Object?>[],
+  'decisionNotes': <Object?>[],
+  'deleteFiles': <Object?>[],
+  'summary': 'done',
+};
+
+/// New owned files enough to exceed the built-in implement output budget.
+List<String> _oversizedFiles() {
+  final n = ModelProfile.builtIn.budgetFor('implement') ~/ outputTokensForChars(kNewFileAllowanceChars) + 2;
+  return [for (var i = 0; i < n; i++) 'hello_pkg/lib/src/part_$i.dart'];
+}
 
 WpExecutor _attachExecutor(String root, StepContext ctx) =>
     WpExecutor(projectRootOf: (p) => '$root/ws/$p', commit: (p, m) async => true)..attach(ctx);
@@ -475,6 +512,7 @@ void main() {
       final bundle = await fx.load(run: _runDerive);
       final provider = FakeProvider('claude', [
         _derived(['d1', 'd2']),
+        _detailsJson('Add greeting(name) in lib/src/greeting.dart.'),
         {
           'files': [
             {'fileName': 'hello_pkg/lib/src/greeting.dart', 'code': "/// Greets politely.\nString greeting(String n) => 'Hello, \$n!';\n"},
@@ -495,7 +533,10 @@ void main() {
       final outcome = await ImplementStep(bundle.run.stepsOf<ImplementSpec>().single).run(ctx);
 
       expect(outcome.status, StepStatus.succeeded, reason: outcome.note);
-      expect(provider.requests, hasLength(2));
+      expect(provider.requests, hasLength(3));
+      expect(provider.requests[0].part, isA<DeriveSkeletonPart>());
+      expect(provider.requests[1].part, isA<DeriveDetailsPart>());
+      expect(provider.requests[2].part, isA<ImplementPart>());
       final deriveInput = provider.requests.first.input;
       expect(deriveInput, contains(kDecisionBlockHeading));
       expect(deriveInput, contains('[d2] The greeting never prints to stdout.'));
@@ -539,6 +580,7 @@ void main() {
       expect(outcome.status, StepStatus.failed);
       expect(outcome.note, contains('d2'));
       expect(provider.requests, hasLength(2));
+      expect(provider.requests.every((r) => r.part is DeriveSkeletonPart), isTrue);
       expect(provider.requests.first.input, isNot(contains('DECISION COVERAGE GAP')));
       expect(provider.requests.last.input, contains('DECISION COVERAGE GAP'));
       expect(provider.requests.last.input, contains('- [d2] The greeting never prints to stdout.'));
@@ -578,6 +620,141 @@ void main() {
         RunDecision(id: 'd1', text: 'dup', source: 'plan'),
       ]);
       expect(required.map((d) => d.id), ['d1']);
+    });
+  });
+
+  group('two-phase derive', () {
+    test('a skeleton plus one details call per WP assemble the unchanged derived.plan.json shape', () async {
+      final fx = _Fx(root);
+      fx.write('ws/hello_pkg/pubspec.yaml', 'name: hello_pkg\n');
+      fx.write('ws/hello_pkg/lib/hello_pkg.dart', 'library;\n');
+      final bundle = await fx.load(run: _runDerive);
+      final provider = FakeProvider('claude', [
+        _skeleton([
+          _wp(1, ['hello_pkg/lib/src/greeting.dart'], ['d1']),
+          _wp(
+            2,
+            ['hello_pkg/test/greeting_test.dart'],
+            ['d2'],
+            title: 'Greeting test',
+            acceptance: [
+              {'kind': 'code', 'project': '', 'command': '', 'text': 'a test exercises greeting'},
+            ],
+          ),
+        ], summary: 'two packages'),
+        _detailsJson('Add greeting(name) in lib/src/greeting.dart.', manualTasks: ['Run the example by hand']),
+        _detailsJson('Test greeting(name) without printing.'),
+        _implemented('hello_pkg/lib/src/greeting.dart', "/// Greets.\nString greeting(String n) => 'Hello, \$n!';\n"),
+        _implemented('hello_pkg/test/greeting_test.dart', 'void main() {}\n'),
+      ]);
+      final ctx = await fx.context(bundle, provider);
+      _attachExecutor(root, ctx);
+
+      final outcome = await ImplementStep(bundle.run.stepsOf<ImplementSpec>().single).run(ctx);
+
+      expect(outcome.status, StepStatus.succeeded, reason: outcome.note);
+      expect(provider.requests, hasLength(5));
+      expect(provider.requests[0].part, isA<DeriveSkeletonPart>());
+      expect(provider.requests[1].part, isA<DeriveDetailsPart>());
+      expect(provider.requests[2].part, isA<DeriveDetailsPart>());
+      expect(provider.requests[3].part, isA<ImplementPart>());
+      expect(provider.requests[4].part, isA<ImplementPart>());
+      expect(provider.requests[0].input, contains('OUTPUT BUDGET'));
+      final details1 = provider.requests[1].input;
+      expect(details1, contains('PLAN SKELETON'));
+      expect(details1, contains('WP 2 Greeting test'));
+      expect(details1.substring(details1.indexOf(DeriveDetailsPart.wpHeading)), contains('WP 1 — Greeting function'));
+      final details2 = provider.requests[2].input;
+      expect(details2.substring(details2.indexOf(DeriveDetailsPart.wpHeading)), contains('WP 2 — Greeting test'));
+      expect(provider.requests[3].input, contains('Add greeting(name) in lib/src/greeting.dart.'));
+
+      final derived = ctx.folder.readJson('derived.plan.json') as Map;
+      expect(derived.keys.toSet(), {'gantry', 'name', 'goal', 'workPackages', 'changeSummary'});
+      expect(derived['changeSummary'], 'two packages');
+      final wps = [for (final w in derived['workPackages'] as List) w as Map];
+      expect(wps.map((w) => w['index']).toList(), [1, 2]);
+      expect(wps.first['details'], 'Add greeting(name) in lib/src/greeting.dart.');
+      expect(wps.first['manualTasks'], ['Run the example by hand']);
+      expect(wps.first['covers'], ['d1']);
+      expect(wps.last['details'], 'Test greeting(name) without printing.');
+      expect(wps.last['covers'], ['d2']);
+      expect(wps.last['acceptance'], [
+        {'kind': 'code', 'project': '', 'command': '', 'text': 'a test exercises greeting'},
+      ]);
+      final parsed = PlanConfig.fromMap(Map<String, dynamic>.from(derived), 'derived.plan.json', <ValidationIssue>[]);
+      expect(parsed.workPackages.map((w) => w.title).toList(), ['Greeting function', 'Greeting test']);
+      expect(parsed.workPackages.first.files, ['hello_pkg/lib/src/greeting.dart']);
+      expect(ctx.blackboard[ImplementStep.derivedPlanKey], isA<Map>());
+      expect(File('${ctx.folder.path}/${ImplementStep.skeletonFile}').existsSync(), isTrue);
+      final tasks = ManualTasks.fromBlackboard(ctx.blackboard[ManualTasks.blackboardKey]);
+      expect(tasks.map((t) => t.text), contains('Run the example by hand'));
+      expect(ctx.escalations.list(), isEmpty);
+    });
+
+    test('an oversized WP triggers one re-skeleton with the split note, then an escalation; abort fails', () async {
+      final fx = _Fx(root);
+      fx.write('ws/hello_pkg/pubspec.yaml', 'name: hello_pkg\n');
+      fx.write('ws/hello_pkg/lib/hello_pkg.dart', 'library;\n');
+      final bundle = await fx.load(run: _runDerive);
+      final big = _oversizedFiles();
+      final provider = FakeProvider('claude', [
+        _skeleton([_wp(1, big, ['d1', 'd2'], title: 'Everything at once')]),
+        _skeleton([_wp(1, big, ['d1', 'd2'], title: 'Everything at once')]),
+      ]);
+      final ctx = await fx.context(bundle, provider);
+      _attachExecutor(root, ctx);
+      EscalationStore(ctx.folder).writeAnswer(
+        EscalationAnswer(escalationId: '${ctx.folder.runId}.e1', optionId: 'abort', at: DateTime.now()),
+      );
+
+      final outcome = await ImplementStep(bundle.run.stepsOf<ImplementSpec>().single).run(ctx);
+
+      expect(outcome.status, StepStatus.failed);
+      expect(outcome.note, contains('output budget'));
+      expect(provider.requests, hasLength(2));
+      expect(provider.requests.every((r) => r.part is DeriveSkeletonPart), isTrue);
+      expect(provider.requests.first.input, isNot(contains('SPLIT THESE WORK PACKAGES')));
+      final second = provider.requests.last.input;
+      expect(second, contains('SPLIT THESE WORK PACKAGES'));
+      expect(second, contains('WP 1 "Everything at once"'));
+      expect(second, contains('part 1'));
+      final escalation = ctx.escalations.list().single;
+      expect(escalation.escalationClass, EscalationClass.other);
+      expect(escalation.options.map((o) => o.id), ['proceed', 'abort']);
+      expect(escalation.question, contains('WP 1'));
+      expect(escalation.signature, 'output_fit:derive:1');
+      expect(ctx.blackboard[WpExecutor.resultsKey], isNull);
+      expect(ctx.blackboard[ImplementStep.derivedPlanKey], isNull);
+    });
+
+    test('plan mode with an oversized WP escalates directly without any AI call', () async {
+      final fx = _Fx(root);
+      fx.write('ws/hello_pkg/pubspec.yaml', 'name: hello_pkg\n');
+      final plan = jsonEncode({
+        'gantry': 0,
+        'name': 'Big',
+        'goal': 'Too big.',
+        'workPackages': [
+          {'index': 1, 'title': 'Everything at once', 'goal': 'All of it.', 'files': _oversizedFiles()},
+        ],
+      });
+      final bundle = await fx.load(plan: plan);
+      final provider = FakeProvider('claude', const []);
+      final ctx = await fx.context(bundle, provider);
+      _attachExecutor(root, ctx);
+      EscalationStore(ctx.folder).writeAnswer(
+        EscalationAnswer(escalationId: '${ctx.folder.runId}.e1', optionId: 'abort', at: DateTime.now()),
+      );
+
+      final outcome = await ImplementStep(bundle.run.stepsOf<ImplementSpec>().single).run(ctx);
+
+      expect(outcome.status, StepStatus.failed);
+      expect(outcome.note, contains('output budget'));
+      expect(provider.requests, isEmpty);
+      final escalation = ctx.escalations.list().single;
+      expect(escalation.escalationClass, EscalationClass.other);
+      expect(escalation.signature, 'output_fit:plan:1');
+      expect(escalation.context, contains('part 1'));
     });
   });
 
