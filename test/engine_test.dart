@@ -41,6 +41,16 @@ models:
       default: {temperature: 0.1}
 ''';
 
+const _deriveModels = '''
+models:
+  "claude:claude-opus-5-5":
+    extraBody:
+      default: {temperature: 0.1}
+      implement: {presence_penalty: 0.3}
+      derive_skeleton: {top_p: 0.5}
+      derive_details: {seed: 7}
+''';
+
 const _workspace = '''
 gantry: 0
 workspace: eng
@@ -298,6 +308,39 @@ void main() {
     expect(started.data['maxTokens'], 64000);
   });
 
+  test('derive skeleton and details calls send their own profile extraBody, not the implement one', () async {
+    fx.write('machine/machine.yaml', _machine('${tmp.path}/home', extra: _deriveModels));
+    final bundle = await fx.load();
+    final provider = FakeProvider('claude', [
+      {'summary': 'a'},
+      {'summary': 'b'},
+      {'summary': 'c'},
+    ]);
+    final step = _FnStep('investigate', (ctx) async {
+      final runner = ctx.stageRunner('implement');
+      for (final stage in const ['derive_skeleton', 'derive_details', 'implement']) {
+        await runner.execute(stage: stage, part: _Part(), input: stage);
+      }
+      return const StepOutcome.succeeded();
+    });
+    final engine = _engine(bundle, [step, _okStep('triage')], provider: provider);
+    final folder = await engine.prepare(fx.home);
+    expect(await engine.execute(folder), RunStatus.succeeded);
+
+    expect(provider.requests, hasLength(3));
+    expect(provider.requests[0].extraBody, {'temperature': 0.1, 'top_p': 0.5});
+    expect(provider.requests[1].extraBody, {'temperature': 0.1, 'seed': 7});
+    expect(provider.requests[2].extraBody, {'temperature': 0.1, 'presence_penalty': 0.3});
+    expect(provider.requests.map((r) => r.model).toSet(), {'claude-opus-5-5'});
+
+    final resolver = FixedRoleResolver(RunStageResolver(bundle.run.routing, bundle.machine), 'implement');
+    final skeleton = await resolver.resolve('derive_skeleton');
+    expect(skeleton.providerId, 'claude');
+    expect(skeleton.extraBody, isNot(contains('presence_penalty')));
+    expect((await resolver.resolve('derive_details')).extraBody, {'temperature': 0.1, 'seed': 7});
+    expect((await resolver.resolve('implement')).extraBody, {'temperature': 0.1, 'presence_penalty': 0.3});
+  });
+
   test('buildProviders passes the provider-default profile watchdog to createProvider', () {
     final machine = MachineConfig(
       file: 'machine.yaml',
@@ -326,6 +369,49 @@ void main() {
     expect(lyceum.watchdog!.enabled, isFalse);
     final plain = built.providers['plain'] as OpenAiCompatibleProvider;
     expect(plain.watchdog, isNull);
+  });
+
+  test('an exact-route watchdog gets its own provider instance and the route resolves to it', () {
+    final machine = MachineConfig(
+      file: 'machine.yaml',
+      name: 'm',
+      home: '/tmp/gantry-home',
+      providers: const {
+        'lyceum': ProviderSpec(
+          id: 'lyceum',
+          kind: 'openai_compatible',
+          keyEnv: 'GANTRY_TEST_LYCEUM_KEY',
+          baseUrl: 'https://example.invalid/v1',
+        ),
+      },
+      models: const {
+        'lyceum': ModelProfile(key: 'lyceum', watchdog: WatchdogProfile(minRepeats: 30)),
+        'lyceum:quiet': ModelProfile(key: 'lyceum:quiet', watchdog: WatchdogProfile(enabled: false)),
+      },
+    );
+    final built = buildProviders(machine, {'GANTRY_TEST_LYCEUM_KEY': 'k-1234567890'});
+    expect(built.warnings, isEmpty);
+    final base = built.providers['lyceum'] as OpenAiCompatibleProvider;
+    expect(base.watchdog!.enabled, isTrue);
+    expect(base.watchdog!.minRepeats, 30);
+    final quietKey = routeProviderKey('lyceum', 'quiet');
+    final quiet = built.providers[quietKey] as OpenAiCompatibleProvider;
+    expect(quiet.watchdog!.enabled, isFalse);
+    expect(quiet.providerId, 'lyceum');
+    expect(baseProviderIdOf(quietKey), 'lyceum');
+
+    final resolver = RunStageResolver({
+      'default': const RouteSpec(role: 'default', providerId: 'lyceum', model: 'quiet'),
+      'review': const RouteSpec(role: 'review', providerId: 'lyceum', model: 'loud'),
+    }, machine);
+    expect(resolver.configFor('implement').providerId, quietKey);
+    expect(resolver.configFor('implement').model, 'quiet');
+    expect(resolver.configFor('review').providerId, 'lyceum');
+
+    final fake = FakeProvider('lyceum', const []);
+    final aliased = withRouteProviderAliases({'lyceum': fake}, machine);
+    expect(aliased[quietKey], same(fake));
+    expect(aliased['lyceum'], same(fake));
   });
 
   test('a missing step fails the run; resume continues at currentStepIndex with monotonic seq', () async {

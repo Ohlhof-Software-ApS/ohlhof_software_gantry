@@ -9,6 +9,7 @@ import 'package:ohlhof_software_ai_core/routing.dart';
 import 'package:ohlhof_software_ai_core/usage.dart' show CallUsage, PriceTable;
 
 import '../config/machine_config.dart';
+import '../config/model_profile.dart' show ModelProfile, kBudgetRoles;
 import '../config/run_config.dart';
 import '../events/redaction.dart';
 import '../events/run_event.dart';
@@ -40,20 +41,67 @@ const String kUsageNotReportedNote = 'not reported by the provider';
 /// Former name of [kUsageNotReportedNote], kept for existing callers.
 const String kUsageNotExposedNote = kUsageNotReportedNote;
 
+/// Separator between provider id and model in the key of a route-specific provider instance.
+const String kRouteProviderSeparator = '@';
+
 /// [text] cut to [maxChars] with a truncation note.
 String capText(String text, int maxChars) =>
     text.length <= maxChars ? text : '${text.substring(0, maxChars)}\n[... truncated ${text.length - maxChars} chars ...]';
 
+/// The provider map key of the route-specific instance of [providerId] for [model] (`providerId@model`).
+String routeProviderKey(String providerId, String model) => '$providerId$kRouteProviderSeparator$model';
+
+/// The machine provider id of a provider map key (a route-specific key loses its model part).
+String baseProviderIdOf(String key) {
+  final i = key.indexOf(kRouteProviderSeparator);
+  return i < 0 ? key : key.substring(0, i);
+}
+
+/// The exact-route model profiles of [machine] that set a watchdog (they need their own provider instance).
+Iterable<({String providerId, String model, ModelProfile profile})> routeWatchdogProfiles(MachineConfig machine) sync* {
+  for (final e in machine.models.entries) {
+    final idx = e.key.indexOf(':');
+    if (idx <= 0 || e.value.watchdog == null) continue;
+    final providerId = e.key.substring(0, idx).trim();
+    final model = e.key.substring(idx + 1).trim();
+    if (providerId.isEmpty || model.isEmpty) continue;
+    yield (providerId: providerId, model: model, profile: e.value);
+  }
+}
+
+/// The provider map key [route] runs on: its route-specific instance when an exact-route profile sets a watchdog, else the provider id.
+String providerKeyForRoute(MachineConfig machine, RouteSpec route) {
+  final profile = machine.models['${route.providerId}:${route.model}'];
+  if (profile == null || profile.watchdog == null) return route.providerId;
+  return routeProviderKey(route.providerId, route.model);
+}
+
+/// [providers] plus an alias (the provider-default instance) for every route-specific key [machine] needs that is missing (injected providers).
+Map<String, StructuredProvider> withRouteProviderAliases(
+  Map<String, StructuredProvider> providers,
+  MachineConfig machine,
+) {
+  final out = Map<String, StructuredProvider>.of(providers);
+  for (final r in routeWatchdogProfiles(machine)) {
+    final key = routeProviderKey(r.providerId, r.model);
+    final base = providers[r.providerId];
+    if (base != null && !out.containsKey(key)) out[key] = base;
+  }
+  return out;
+}
+
 /// The providers of [machine] whose API key is set in [env]; providers with
 /// a missing key (or an invalid spec) are omitted with a warning. Each
 /// provider gets the watchdog of its provider-default model profile (null
-/// keeps the core default). Keys are never logged.
+/// keeps the core default); every exact-route profile with a watchdog gets
+/// its own instance under `routeProviderKey`. Keys are never logged.
 ({Map<String, StructuredProvider> providers, List<String> warnings}) buildProviders(
   MachineConfig machine,
   Map<String, String> env, {
   http.Client? httpClient,
 }) {
   final providers = <String, StructuredProvider>{};
+  final apiKeys = <String, String>{};
   final warnings = <String>[];
   for (final spec in machine.providers.values) {
     final key = (env[spec.keyEnv] ?? '').trim();
@@ -71,8 +119,27 @@ String capText(String text, int maxChars) =>
         httpClient: httpClient,
         watchdog: machine.models[spec.id]?.streamWatchdog,
       );
+      apiKeys[spec.id] = key;
     } on ArgumentError catch (error) {
       warnings.add('provider "${spec.id}" omitted: $error');
+    }
+  }
+  for (final r in routeWatchdogProfiles(machine)) {
+    final spec = machine.providers[r.providerId];
+    final key = apiKeys[r.providerId];
+    if (spec == null || key == null) continue;
+    try {
+      providers[routeProviderKey(r.providerId, r.model)] = createProvider(
+        id: spec.id,
+        kind: spec.kind,
+        apiKey: key,
+        baseUrl: spec.baseUrl,
+        streaming: spec.streaming,
+        httpClient: httpClient,
+        watchdog: r.profile.streamWatchdog,
+      );
+    } on ArgumentError catch (error) {
+      warnings.add('route "${r.providerId}:${r.model}" keeps the provider default watchdog: $error');
     }
   }
   return (providers: providers, warnings: warnings);
@@ -122,10 +189,13 @@ class RunStageResolver implements StageConfigResolver {
     return out;
   }
 
-  /// The stage config of [role]: maxTokens from the route profile's
-  /// maxOutputTokens (else the provider-kind default), extraBody from the
-  /// profile (role entry merged over default); throws StateError without a route.
-  StageConfig configFor(String role) {
+  /// The stage config of routing [role]: the provider key of the route (its
+  /// route-specific instance when an exact-route profile sets a watchdog),
+  /// maxTokens from the route profile's maxOutputTokens (else the
+  /// provider-kind default), extraBody from the profile for [profileRole]
+  /// (default: [role]; role entry merged over default); throws StateError
+  /// without a route.
+  StageConfig configFor(String role, {String? profileRole}) {
     final route = routeFor(role);
     if (route == null) {
       throw StateError('no route for role "$role" and no default route in the run file');
@@ -133,10 +203,10 @@ class RunStageResolver implements StageConfigResolver {
     final kind = machine.providers[route.providerId]?.kind;
     final profile = machine.profileFor(route.label);
     return StageConfig(
-      providerId: route.providerId,
+      providerId: providerKeyForRoute(machine, route),
       model: route.model,
       maxTokens: profile.maxOutputTokens ?? kDefaultMaxTokensByKind[kind] ?? 0,
-      extraBody: profile.extraBodyFor(role),
+      extraBody: profile.extraBodyFor(profileRole ?? role),
     );
   }
 
@@ -144,7 +214,9 @@ class RunStageResolver implements StageConfigResolver {
   Future<StageConfig> resolve(String stage) async => configFor(stage);
 }
 
-/// Resolves every stage name to one fixed [role].
+/// Resolves every stage name to one fixed routing [role]; a stage named after
+/// a budget role that is no routing role (derive_skeleton, derive_details)
+/// uses that name as its profile role for the extraBody lookup.
 class FixedRoleResolver implements StageConfigResolver {
   /// Creates a resolver.
   FixedRoleResolver(this.inner, this.role);
@@ -155,8 +227,12 @@ class FixedRoleResolver implements StageConfigResolver {
   /// The role all stages map to.
   final String role;
 
+  /// The profile role of [stage]: the stage itself for a budget role that is no routing role, else [role].
+  String profileRoleFor(String stage) =>
+      kBudgetRoles.contains(stage) && !kRoutingRoles.contains(stage) ? stage : role;
+
   @override
-  Future<StageConfig> resolve(String stage) => inner.resolve(role);
+  Future<StageConfig> resolve(String stage) async => inner.configFor(role, profileRole: profileRoleFor(stage));
 }
 
 /// Size metadata of one request, recorded when the call fails.
@@ -364,6 +440,8 @@ class EventCallLogSink extends CallLogSink {
     return s.isEmpty ? '-' : s;
   }
 
+  static String? _provider(StageConfig? c) => c == null ? null : baseProviderIdOf(c.providerId);
+
   String _callFile({String suffix = ''}) =>
       'calls/${folder.nextSeq.toString().padLeft(4, '0')}_${_safe(step)}_${_safe(role)}$suffix.json';
 
@@ -394,7 +472,7 @@ class EventCallLogSink extends CallLogSink {
     folder.append(RunEventType.callStarted, {
       'role': role,
       'stage': stage,
-      'provider': c.providerId,
+      'provider': _provider(c),
       'model': c.model,
       'maxTokens': c.maxTokens,
     }, step: step);
@@ -421,7 +499,7 @@ class EventCallLogSink extends CallLogSink {
     folder.append(RunEventType.callFinished, {
       'role': role,
       'ok': true,
-      'provider': r.config.providerId,
+      'provider': _provider(r.config),
       'model': r.config.model,
       'attempts': r.attempts,
       'inputTokens': usage.inputTokens,
@@ -443,6 +521,7 @@ class EventCallLogSink extends CallLogSink {
     final usage = usageOfError(error);
     final costUsd = usage == null ? null : priceTable.costUsd(usage);
     if (usage != null) _warnUnpriced(usage, costUsd);
+    final provider = _provider(c);
     final String costNote;
     if (usage == null) {
       costNote = 'unknown - the provider reported no usage for this failed call, so it adds no cost';
@@ -458,7 +537,7 @@ class EventCallLogSink extends CallLogSink {
         'step': step,
         'role': role,
         'ok': false,
-        'provider': c?.providerId,
+        'provider': provider,
         'model': c?.model,
         'maxTokens': c?.maxTokens,
         'attempts': attempts,
@@ -474,7 +553,7 @@ class EventCallLogSink extends CallLogSink {
     );
     _lastFailure = CallFailureInfo(
       file: file,
-      providerId: c?.providerId,
+      providerId: provider,
       model: c?.model,
       attempts: attempts,
       error: error,
@@ -483,7 +562,7 @@ class EventCallLogSink extends CallLogSink {
       'error': capText('$error', 2000),
       'role': role,
       'ok': false,
-      'provider': c?.providerId,
+      'provider': provider,
       'model': c?.model,
       'attempts': attempts,
       'errorClass': described['class'],
@@ -505,7 +584,7 @@ class EventCallLogSink extends CallLogSink {
       'stage': r.stage,
       'step': step,
       'role': role,
-      'provider': r.config.providerId,
+      'provider': _provider(r.config),
       'model': r.config.model,
       'maxTokens': r.config.maxTokens,
       if (extra != null && extra.isNotEmpty) 'extraBodyKeys': extra.keys.toList(),
@@ -546,16 +625,20 @@ enum CallFailureChoice {
 /// reroute switches the role's route for the rest of the run (persisted in
 /// the run folder), abort rethrows. RunCancelled always propagates.
 class CallFailureStageRunner extends StageRunner {
-  /// Creates the runner for [role] on the shared [runResolver].
+  /// Creates the runner for [role] on the shared [runResolver]; route-specific provider keys missing from [providers] alias the provider-default instance.
   CallFailureStageRunner({
     required this.runResolver,
     required this.role,
-    required super.providers,
+    required Map<String, StructuredProvider> providers,
     required this.callSink,
     required this.escalate,
     this.isCancelled,
     super.sleep,
-  }) : super(resolver: FixedRoleResolver(runResolver, role), sink: callSink);
+  }) : super(
+         resolver: FixedRoleResolver(runResolver, role),
+         sink: callSink,
+         providers: withRouteProviderAliases(providers, runResolver.machine),
+       );
 
   /// The run resolver (shared by all runners; holds the overrides).
   final RunStageResolver runResolver;
