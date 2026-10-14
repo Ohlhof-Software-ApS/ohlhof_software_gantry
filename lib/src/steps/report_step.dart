@@ -52,7 +52,7 @@ String _oneLine(String s, {int max = 300}) {
 
 /// Builds REPORT.md: intent, outcome, decisions, steps, files, gates,
 /// findings, assumptions, escalations, manual tasks, cost (failed calls with
-/// reported usage priced), lessons, pointers.
+/// reported usage priced), lessons, pointers; rescued WPs are flagged.
 abstract final class ReportBuilder {
   /// Upper bound of the report size.
   static const int maxChars = 60000;
@@ -113,6 +113,7 @@ abstract final class ReportBuilder {
   static String _sourceLabel(RunDecision d) {
     if (d.source.isEmpty) return 'run.yaml';
     if (d.source == 'plan') return 'plan';
+    if (d.source == kRescueDecisionSource) return 'rescue';
     return 'answer ${d.source}';
   }
 
@@ -208,6 +209,21 @@ abstract final class ReportBuilder {
       ..writeln('- Run id: ${ctx.folder.runId}')
       ..writeln('- Run branch: $runBranch')
       ..writeln('- Merge: $mergeLine');
+    final rescuedWps = [
+      for (final w in _list(bb['wpResults']))
+        if (w is Map && w['rescued'] == true) w,
+    ];
+    if (rescuedWps.isNotEmpty) {
+      final listed = [
+        for (final w in rescuedWps)
+          () {
+            final r = w['rescue'];
+            final cause = r is Map ? '${r['cause'] ?? ''}'.trim() : '';
+            return 'WP ${w['index']}${cause.isEmpty ? '' : ' ($cause)'}${w['red'] == true ? ' RED' : ''}';
+          }(),
+      ];
+      sb.writeln('- Rescued WPs: look at them before merging - ${listed.join(', ')}');
+    }
     for (final e in escalations.where((e) => e.escalationClass == EscalationClass.reviewRed)) {
       final answer = ctx.escalations.readAnswer(e.id);
       final choice = answer == null ? '' : (answer.optionId ?? answer.text).trim().toLowerCase();
@@ -315,10 +331,19 @@ abstract final class ReportBuilder {
         final applied = _list(w['applied']);
         final skipped = _list(w['skipped']);
         final stop = w['stopReason'] == null ? '' : ' — ${w['stopReason']}';
+        final rescued = w['rescued'] == true;
         sb.writeln(
-          '- WP ${w['index']} ${w['title']}: ${w['red'] == true ? 'RED' : 'green'} — ${applied.length} file(s) written, '
-          '${skipped.length} skipped, ${w['attempts']} attempt(s)$stop',
+          '- WP ${w['index']} ${w['title']}${rescued ? ' [rescued]' : ''}: ${w['red'] == true ? 'RED' : 'green'} — '
+          '${applied.length} file(s) written, ${skipped.length} skipped, ${w['attempts']} attempt(s)$stop',
         );
+        final rescue = w['rescue'];
+        if (rescued && rescue is Map) {
+          final discovery = _oneLine('${rescue['discovery'] ?? ''}');
+          sb.writeln(
+            '  - rescued: cause ${rescue['cause'] ?? 'other'}${discovery.isEmpty ? '' : ' — $discovery'}'
+            '${rescue['fallback'] == true ? ' (fallback split)' : ''}',
+          );
+        }
         final summary = '${w['summary'] ?? ''}'.trim();
         if (summary.isNotEmpty) sb.writeln('  - summary: ${_oneLine(summary)}');
       }

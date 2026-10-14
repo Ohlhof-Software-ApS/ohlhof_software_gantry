@@ -6,6 +6,7 @@ import '../config/validation.dart' show RunDecision;
 import '../events/run_event.dart';
 import '../events/run_folder.dart';
 import '../notify/run_notifier.dart';
+import 'ai_wiring.dart' show CallFailureStageRunner, RunStageResolver;
 import 'cancel_token.dart';
 import 'escalation.dart';
 import 'run_state.dart';
@@ -157,8 +158,27 @@ class StepContext {
   /// decisions recorded from human answers (duplicate ids dropped).
   List<RunDecision> get decisions => state.mergedDecisions(bundle.run.decisions);
 
-  /// A StageRunner routed for [role]; every call lands in events.jsonl and calls/.
-  StageRunner stageRunner(String role) => _runnerFactory(role, currentStepSpec?.type);
+  /// A StageRunner routed for [role]; every call lands in events.jsonl and
+  /// calls/. A call_failure runner gets the routing overrides persisted in
+  /// the run state (run-wide and per WP) and persists new ones there.
+  StageRunner stageRunner(String role) {
+    final runner = _runnerFactory(role, currentStepSpec?.type);
+    if (runner is CallFailureStageRunner) {
+      runner.runResolver.seedLabels(run: state.routeOverrides, wp: state.wpRouteOverrides);
+      runner.onRoutesChanged = _persistRoutes;
+    }
+    return runner;
+  }
+
+  void _persistRoutes(RunStageResolver resolver) {
+    state.routeOverrides
+      ..clear()
+      ..addAll(resolver.overrideLabels);
+    state.wpRouteOverrides
+      ..clear()
+      ..addAll(resolver.wpOverrideLabels);
+    persistState();
+  }
 
   /// Appends an event (step defaults to the current step).
   RunEvent emit(String type, Map<String, Object?> data, {String? step}) =>

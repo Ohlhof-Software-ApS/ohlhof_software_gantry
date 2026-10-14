@@ -19,8 +19,9 @@ typedef _Oversized = ({PlanWorkPackage wp, SplitProposal split});
 /// The `implement` step: derives work packages in two phases when there is no
 /// plan (a skeleton call, then one details call per WP), checks that every WP
 /// fits the implement output budget and that every binding decision is
-/// covered, then executes the work packages in order through the WpExecutor;
-/// red when any WP ends red.
+/// covered, escalates the open design questions of the skeleton before any
+/// details call, then executes the work packages in order through the
+/// WpExecutor; red when any WP ends red.
 class ImplementStep implements RunStep {
   /// Creates the step for [spec].
   ImplementStep(this.spec);
@@ -33,6 +34,9 @@ class ImplementStep implements RunStep {
 
   /// Run folder file of the latest derive skeleton.
   static const String skeletonFile = 'derived.skeleton.json';
+
+  /// Signature prefix of the open-questions escalation.
+  static const String openQuestionsSignaturePrefix = 'open_questions:derive:';
 
   /// The step settings.
   final ImplementSpec spec;
@@ -130,6 +134,12 @@ class ImplementStep implements RunStep {
 
     final s = skeleton;
     if (source == _PlanSource.derived && s != null) {
+      if (s.openQuestions.isNotEmpty && !await _askOpenQuestions(ctx, s.openQuestions)) {
+        return StepOutcome.failed(
+          'open questions: ${s.openQuestions.length} design choice(s) of the skeleton left open - a human chose abort',
+          artifacts: {if (coverage.decisions.isNotEmpty) decisionCoverageKey: coverage.toJson()},
+        );
+      }
       try {
         plan = await _details(ctx, executor, snap ?? executor.snapshot(), s);
       } on RunCancelled {
@@ -216,6 +226,91 @@ class ImplementStep implements RunStep {
       }
     }
     return sb.toString().trim();
+  }
+
+  /// The stable escalation signature of [questions] (normalized question texts, capped).
+  static String openQuestionsSignature(List<SkeletonOpenQuestion> questions) {
+    final joined = [
+      for (final q in questions) q.question.toLowerCase().replaceAll(RegExp(r'\s+'), ' ').trim(),
+    ].join('|');
+    return '$openQuestionsSignaturePrefix${joined.length > 400 ? joined.substring(0, 400) : joined}';
+  }
+
+  Future<bool> _askOpenQuestions(StepContext ctx, List<SkeletonOpenQuestion> questions) async {
+    final context = StringBuffer()
+      ..writeln('The derive skeleton lists ${questions.length} design choice(s) the binding decisions do not settle:')
+      ..writeln();
+    for (var i = 0; i < questions.length; i++) {
+      final q = questions[i];
+      context.writeln('${i + 1}. ${q.question}');
+      if (q.options.isNotEmpty) context.writeln('   options: ${q.options.join(' | ')}');
+      context.writeln('   recommendation: ${q.recommendation.isEmpty ? '(none)' : q.recommendation}');
+    }
+    context
+      ..writeln()
+      ..writeln(
+        'Proceed: answer with option `proceed`; your text (your decisions on the questions) is recorded as a constraint '
+        'decision before any details call - without text the recommendations are recorded.',
+      )
+      ..writeln('Abort: the implement step fails before any details call.');
+    final question =
+        'The derive skeleton left ${questions.length} design choice(s) open: '
+        '${questions.map((q) => q.question).join(' / ')}. Proceed (with your answer or the recommendations) or abort?';
+    final signature = openQuestionsSignature(questions);
+    final answer = await ctx.escalate(
+      Escalation(
+        escalationClass: EscalationClass.sharedVsSplit,
+        question: question,
+        context: context.toString(),
+        options: const [
+          EscalationOption(
+            id: 'proceed',
+            label: 'Proceed',
+            consequence: 'the answer text (or the recommendations) becomes a constraint decision; the details calls run',
+          ),
+          EscalationOption(id: 'abort', label: 'Abort', consequence: 'the implement step fails'),
+        ],
+        recommendation: 'proceed',
+        signature: signature,
+      ),
+    );
+    final option = (answer.optionId ?? '').trim().toLowerCase();
+    final text = answer.text.trim();
+    final bool proceed;
+    if (option.isNotEmpty) {
+      proceed = option == 'proceed';
+    } else {
+      proceed = text.isNotEmpty && text.toLowerCase() != 'abort';
+    }
+    if (!proceed) return false;
+    if (text.isEmpty || text.toLowerCase() == 'proceed') {
+      final recommendations = [
+        for (final q in questions)
+          '${q.question} -> ${q.recommendation.isEmpty ? '(no recommendation - decide in the work package)' : q.recommendation}',
+      ].join('; ');
+      final id = answer.escalationId.trim().isNotEmpty ? answer.escalationId.trim() : 'signature:$signature';
+      final before = ctx.state.decisions.length;
+      final decision = ctx.state.recordAnswerDecision(
+        escalationClass: EscalationClass.sharedVsSplit,
+        escalationId: id,
+        question: question,
+        optionId: answer.optionId,
+        text: 'Use the recommendations: $recommendations',
+      );
+      if (decision != null && ctx.state.decisions.length > before) {
+        ctx.persistState();
+        ctx.emit(RunEventType.info, {
+          'message': 'open questions: recommendations recorded as constraint decision ${decision.id}',
+          'decisionId': decision.id,
+          'escalationId': id,
+        });
+      }
+    }
+    ctx.emit(RunEventType.info, {
+      'message': 'open questions: a human chose to proceed with ${questions.length} question(s) decided',
+      'questions': [for (final q in questions) q.question],
+    });
+    return true;
   }
 
   void _recordFit(StepContext ctx, PlanConfig plan, List<_Oversized> over, int budget) {
@@ -373,19 +468,24 @@ class ImplementStep implements RunStep {
       goal: run.intent,
       file: '${ctx.folder.path}/$skeletonFile',
     );
-    ctx.folder.writeJson(skeletonFile, skeleton.raw);
+    ctx.folder.writeJson(skeletonFile, {
+      ...skeleton.raw,
+      if (skeleton.openQuestions.isNotEmpty) 'openQuestions': [for (final q in skeleton.openQuestions) q.toJson()],
+    });
     for (final issue in skeleton.issues) {
       ctx.emit(RunEventType.warning, {'message': 'derived skeleton: $issue'});
     }
     ctx.emit(RunEventType.info, {
       'message':
           'derived skeleton: ${skeleton.plan.workPackages.length} work package(s): '
-          '${skeleton.plan.workPackages.map((w) => 'WP ${w.index} ${w.title}').join('; ')}',
+          '${skeleton.plan.workPackages.map((w) => 'WP ${w.index} ${w.title}').join('; ')}'
+          '${skeleton.openQuestions.isEmpty ? '' : '; ${skeleton.openQuestions.length} open question(s)'}',
       'file': skeletonFile,
       'workPackages': [
         for (final w in skeleton.plan.workPackages)
           {'index': w.index, 'title': w.title, 'files': w.files, 'covers': w.covers},
       ],
+      if (skeleton.openQuestions.isNotEmpty) 'openQuestions': [for (final q in skeleton.openQuestions) q.question],
     });
     return skeleton;
   }

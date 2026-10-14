@@ -3,6 +3,9 @@ library;
 
 import '../config/validation.dart' show RunDecision, kDecisionKindConstraint;
 
+/// The source of a decision recorded by a rescue (`rN`).
+const String kRescueDecisionSource = 'rescue';
+
 /// `$1.23` for [usd] with [digits] decimals.
 String formatUsd(double usd, {int digits = 2}) => '\$${usd.toStringAsFixed(digits)}';
 
@@ -13,6 +16,12 @@ double _doubleOf(Object? v, double fallback) => v is num ? v.toDouble() : double
 DateTime? _dateOf(Object? v) => v == null ? null : DateTime.tryParse('$v')?.toUtc();
 
 String? _strOrNull(Object? v) => v == null || '$v'.isEmpty ? null : '$v';
+
+Map<String, String> _labelsOf(Object? raw) => {
+  if (raw is Map)
+    for (final e in raw.entries)
+      if (e.value != null) '${e.key}': '${e.value}',
+};
 
 /// The lifecycle status of a run.
 enum RunStatus {
@@ -129,9 +138,13 @@ class RunState {
     this.activeMillis = 0,
     List<String>? estimateNotes,
     List<RunDecision>? decisions,
+    Map<String, String>? routeOverrides,
+    Map<String, String>? wpRouteOverrides,
   }) : stepResults = stepResults ?? <StepResult>[],
        estimateNotes = estimateNotes ?? <String>[],
-       decisions = decisions ?? <RunDecision>[];
+       decisions = decisions ?? <RunDecision>[],
+       routeOverrides = routeOverrides ?? <String, String>{},
+       wpRouteOverrides = wpRouteOverrides ?? <String, String>{};
 
   /// A fresh queued state; [decisions] are the run file decisions.
   factory RunState.fresh({
@@ -199,8 +212,14 @@ class RunState {
   /// How the estimate was computed (printed in the report).
   final List<String> estimateNotes;
 
-  /// Persisted run decisions: run file decisions plus decisions recorded from answers, in order.
+  /// Persisted run decisions: run file decisions plus decisions recorded from answers and rescues, in order.
   final List<RunDecision> decisions;
+
+  /// Run-wide routing overrides from call_failure answers (role to `providerId:model`).
+  final Map<String, String> routeOverrides;
+
+  /// WP-scoped routing overrides from call_failure answers (`role#wp` to `providerId:model`).
+  final Map<String, String> wpRouteOverrides;
 
   /// Parses state.json.
   factory RunState.fromJson(Map<String, dynamic> json) {
@@ -235,10 +254,12 @@ class RunState {
           for (final d in rawDecisions)
             if (d is Map) RunDecision.fromJson(Map<String, dynamic>.from(d)),
       ],
+      routeOverrides: _labelsOf(json['routeOverrides']),
+      wpRouteOverrides: _labelsOf(json['wpRouteOverrides']),
     );
   }
 
-  /// JSON representation (state.json).
+  /// JSON representation (state.json); the routing override keys only appear when set.
   Map<String, Object?> toJson() => {
     'runId': runId,
     'status': status.jsonName,
@@ -255,6 +276,8 @@ class RunState {
     'activeMillis': activeMillis,
     'estimateNotes': estimateNotes,
     'decisions': [for (final d in decisions) d.toJson()],
+    if (routeOverrides.isNotEmpty) 'routeOverrides': Map<String, String>.of(routeOverrides),
+    if (wpRouteOverrides.isNotEmpty) 'wpRouteOverrides': Map<String, String>.of(wpRouteOverrides),
   };
 
   /// Replaces (or adds) the result of step [StepResult.index].
@@ -303,7 +326,7 @@ class RunState {
       }
     }
     final ids = {for (final d in decisions) d.id};
-    var n = decisions.where((d) => d.fromAnswer).length + 1;
+    var n = decisions.where((d) => d.fromAnswer && d.source != kRescueDecisionSource).length + 1;
     while (ids.contains('a$n')) {
       n++;
     }
@@ -317,6 +340,26 @@ class RunState {
       kind: kDecisionKindConstraint,
     );
     decisions.add(decision);
+    return decision;
+  }
+
+  /// Records the decided approach of a rescued work package [wp] as constraint
+  /// decision `rN` (source rescue, text `WP N approach: ...`); a rescue of the
+  /// same WP again replaces it (resume-safe).
+  RunDecision recordRescueDecision({required int wp, required String approach}) {
+    final id = 'r$wp';
+    final decision = RunDecision(
+      id: id,
+      text: 'WP $wp approach: ${approach.replaceAll(RegExp(r'\s+'), ' ').trim()}',
+      source: kRescueDecisionSource,
+      kind: kDecisionKindConstraint,
+    );
+    final i = decisions.indexWhere((d) => d.id == id);
+    if (i >= 0) {
+      decisions[i] = decision;
+    } else {
+      decisions.add(decision);
+    }
     return decision;
   }
 

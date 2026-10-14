@@ -122,7 +122,11 @@
         "mode": {"enum": ["plan", "derive"]},
         "perWpGates": {"type": "array", "items": {"type": "string"}},
         "fixAttempts": {"type": "integer", "minimum": 0},
-        "contextBudgetTokens": {"type": "integer", "minimum": 1000}
+        "contextBudgetTokens": {"type": "integer", "minimum": 1000},
+        "rescue": {
+          "enum": ["ask", "auto", "off"],
+          "description": "How an implement call that exhausts its output is rescued: ask (default, offered in the call_failure escalation), auto (rescued unasked, once per WP) or off."
+        }
       }
     },
     "gate": {

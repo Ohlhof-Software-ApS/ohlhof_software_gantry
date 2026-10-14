@@ -1,9 +1,27 @@
 import 'package:ohlhof_software_gantry/gantry.dart';
 import 'package:test/test.dart';
 
-const _major = ReviewFinding(severity: 'major', text: 'a path check that can never fail', citation: 'pkg/lib/a.dart:3');
-const _blocker = ReviewFinding(severity: 'blocker', text: 'build breaks', citation: 'pkg/lib/a.dart:1');
+const _major = ReviewFinding(
+  severity: 'major',
+  text: 'a path check that can never fail',
+  citation: 'pkg/lib/a.dart:3',
+  triggerKind: 'reachable',
+  trigger: 'every normal path check',
+);
+const _blocker = ReviewFinding(
+  severity: 'blocker',
+  text: 'build breaks',
+  citation: 'pkg/lib/a.dart:1',
+  triggerKind: 'reachable',
+  trigger: 'every build',
+);
 const _minor = ReviewFinding(severity: 'minor', text: 'naming nit', citation: 'pkg/lib/a.dart:2');
+
+/// A major without any trigger fields (legacy mapper output).
+const _legacyMajor = ReviewFinding(severity: 'major', text: 'legacy finding', citation: 'pkg/lib/a.dart:7');
+
+/// A blocker without any trigger fields (legacy mapper output).
+const _legacyBlocker = ReviewFinding(severity: 'blocker', text: 'legacy blocker', citation: 'pkg/lib/a.dart:8');
 
 const _hypothetical = ReviewFinding(
   severity: 'major',
@@ -123,18 +141,45 @@ void main() {
   });
 
   group('trigger rule', () {
-    test('a hypothetical major and a trigger-less blocker are downgraded to minor', () {
-      final out = applyTriggerRule(const [_hypothetical, _noTrigger, _reachable, _major]);
+    test('hypothetical, empty and absent triggers are downgraded to minor; reachable ones are kept', () {
+      final out = applyTriggerRule(const [_hypothetical, _noTrigger, _reachable, _legacyMajor, _legacyBlocker]);
       expect(out[0].severity, 'minor');
       expect(out[0].downgradedFrom, 'major');
       expect(out[0].toPromptLine(), contains('downgraded from major: hypothetical trigger'));
       expect(out[1].severity, 'minor');
       expect(out[1].downgradedFrom, 'blocker');
       expect(out[2].severity, 'major');
-      expect(out[3].severity, 'major', reason: 'no trigger fields reported - legacy finding is kept');
+      expect(out[3].severity, 'minor', reason: 'no trigger fields reported - treated like an empty trigger');
+      expect(out[3].downgradedFrom, 'major');
+      expect(out[3].toPromptLine(), contains('downgraded from major: no realistic trigger given'));
+      expect(out[4].severity, 'minor');
+      expect(out[4].downgradedFrom, 'blocker');
 
-      expect(computeReviewVerdict(finalGatesRed: false, findings: const [_hypothetical, _noTrigger]).passed, isTrue);
+      expect(
+        computeReviewVerdict(finalGatesRed: false, findings: const [_hypothetical, _noTrigger, _legacyMajor, _legacyBlocker]).passed,
+        isTrue,
+      );
       expect(computeReviewVerdict(finalGatesRed: false, findings: const [_reachable]).passed, isFalse);
+    });
+
+    test('a finding without trigger fields has an unreachable trigger and enforce downgrades it', () {
+      expect(_legacyMajor.triggerKind, isNull);
+      expect(_legacyMajor.hasUnreachableTrigger, isTrue);
+      expect(_reachable.hasUnreachableTrigger, isFalse);
+
+      final f = ReviewFinding.fromJson({
+        'severity': 'major',
+        'text': 'old mapper output',
+        'citation': 'pkg/lib/a.dart:1',
+      }, project: 'pkg');
+      expect(f.triggerKind, isNull);
+      expect(f.hasUnreachableTrigger, isTrue);
+      final e = ReviewReduceOutput.parse(_reducer(followUps: [
+        {'title': '[major] fix it'},
+      ])).enforce(finalGatesRed: false, findings: [f]);
+      expect(e.passed, isTrue);
+      expect(e.toolNotes.join(' '), contains('downgraded to minor'));
+      expect(e.followUps, isEmpty);
     });
 
     test('fromJson reads the trigger fields and enforce notes the downgrade', () {

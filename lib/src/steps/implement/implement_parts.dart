@@ -20,6 +20,14 @@ List<String> _strings(Object? raw) => [
 /// The doc-comment lint rule every stage instruction carries (unintended_html_in_doc_comment).
 const String kDocCommentRule = 'In Dart doc comments never write angle-bracket text; use backticks.';
 
+/// The pragmatism rule of the shared preamble: no speculative structure.
+const String kPragmatismRule =
+    'Prefer the simplest code that satisfies the decisions. No new abstraction, interface, dependency-injection layer or config option unless a decision or an existing pattern requires it.';
+
+/// The exemplar-first rule of the derive skeleton prompt (repetitive work).
+const String kExemplarRule =
+    'Exemplar first: when several packages apply the same pattern, the first package establishes it on one or two files (the exemplar) and every later package states \'follow WP n\' in its goal and only applies that pattern to its own files.';
+
 /// Budget role of the derive skeleton call (output tokens including reasoning).
 const String kDeriveSkeletonBudgetRole = 'derive_skeleton';
 
@@ -34,6 +42,8 @@ I (Frank, 36, senior software developer and entrepreneur, German, living in Denm
 Gantry writes your files into isolated git worktrees on a run branch, runs the gates (analyze, tests) against a baseline, commits per work package, and I review the branch before anything is merged - so be bold with whole-file replacements but exact with paths. Gantry writes TEXT files only and never runs commands from your output: commands come from my stack profiles only.
 
 Manual tasks (env variables, server changes, package installs, assets, testing) are never done mid work package: you assume they are done, continue, and list them so I do all of them after the run.
+
+Pragmatism: $kPragmatismRule
 
 Lint trap: $kDocCommentRule
 
@@ -122,6 +132,9 @@ Sizing and order:
 - 3-8 files per work package, fewer when the files are big. A small change is 1-2 packages - do not inflate.
 - Exclusive ownership: a file is in the files list of exactly one package. Files several packages touch additively (a router, a barrel, a page that wires things) go into hubFiles.
 - Foundation and seams first (types, DTOs, contracts), then the packages that reach the intent, cleanup last.
+- $kExemplarRule
+Open questions:
+- openQuestions: list every design choice the binding decisions do not settle and that would change the code (question, options, recommendation). Never guess them and never circle on them - list them and plan the packages so they work with the recommendation. Gantry asks me before any package is detailed. Empty when there is none.
 Every package carries:
 - index (1..n), title and goal (one line each), deliverable (verifiable: compiles / a test passes / ...),
 - files and hubFiles: exact paths starting with the project folder, inside a writable scope with an allowed extension (see WRITE POLICY); existing paths verbatim from the surface map, new files next to their neighbours,
@@ -132,6 +145,7 @@ changeSummary: a short markdown list - how many packages, what each delivers, wh
 [/tasks]
 [output]
 workPackages => sequential packages (index, title, goal, deliverable, files, hubFiles, acceptance, covers);
+openQuestions => design choices the decisions leave open (question, options, recommendation); empty when none;
 changeSummary => short markdown;
 [/output]
 ''';
@@ -241,6 +255,36 @@ class UnchangedFile {
 
   /// JSON representation.
   Map<String, Object?> toJson() => {'path': path, 'reason': reason};
+}
+
+/// One design choice the binding decisions leave open, as the derive skeleton listed it.
+class SkeletonOpenQuestion {
+  /// Creates an open question.
+  const SkeletonOpenQuestion({required this.question, this.options = const [], this.recommendation = ''});
+
+  /// The question.
+  final String question;
+
+  /// The options the skeleton saw.
+  final List<String> options;
+
+  /// The option the skeleton recommends ('' when none).
+  final String recommendation;
+
+  /// Parses the `openQuestions` array; entries without a question are dropped.
+  static List<SkeletonOpenQuestion> parseList(Object? raw) => [
+    if (raw is List)
+      for (final item in raw)
+        if (item is Map && _s(item['question']).isNotEmpty)
+          SkeletonOpenQuestion(
+            question: _s(item['question']),
+            options: List.unmodifiable(_strings(item['options'])),
+            recommendation: _s(item['recommendation']),
+          ),
+  ];
+
+  /// JSON representation.
+  Map<String, Object?> toJson() => {'question': question, 'options': options, 'recommendation': recommendation};
 }
 
 /// Which binding decisions the work packages of a plan cover.
@@ -600,15 +644,21 @@ class ImplementPart implements StructuredCallPart {
 }
 
 /// The result of a derive call: the plan, its raw JSON (written as
-/// derived.plan.json) and the parse warnings.
+/// derived.plan.json), the parse warnings and the open questions of a skeleton.
 class DerivedPlan {
   /// Creates the record.
-  const DerivedPlan({required this.plan, required this.raw, this.issues = const [], this.changeSummary = ''});
+  const DerivedPlan({
+    required this.plan,
+    required this.raw,
+    this.issues = const [],
+    this.changeSummary = '',
+    this.openQuestions = const [],
+  });
 
   /// The parsed plan.
   final PlanConfig plan;
 
-  /// The plan as JSON.
+  /// The plan as JSON (never carries the open questions).
   final Map<String, Object?> raw;
 
   /// Warnings of the tolerant parse.
@@ -616,6 +666,9 @@ class DerivedPlan {
 
   /// The model's change summary.
   final String changeSummary;
+
+  /// Design choices the skeleton left open (empty for details and single-call derives).
+  final List<SkeletonOpenQuestion> openQuestions;
 }
 
 /// Stage `derive` (single call, kept for compatibility): intent + dossier + surface map -> work packages in the plan shape; also the shared input builder and parser of the two-phase derive.
@@ -774,7 +827,9 @@ class DerivePart implements StructuredCallPart {
   };
 
   /// Parses the model JSON into a plan (titleless WPs dropped, broken
-  /// indexes renumbered by the tolerant plan parser; covers kept).
+  /// indexes renumbered by the tolerant plan parser; covers kept); optional
+  /// `openQuestions` are parsed into [DerivedPlan.openQuestions] and never
+  /// enter the raw plan.
   static DerivedPlan parse(
     Map<String, dynamic> json, {
     required String name,
@@ -796,11 +851,12 @@ class DerivePart implements StructuredCallPart {
       raw: {...raw, 'changeSummary': summary},
       issues: List.unmodifiable(issues),
       changeSummary: summary,
+      openQuestions: List.unmodifiable(SkeletonOpenQuestion.parseList(json['openQuestions'])),
     );
   }
 }
 
-/// Stage `derive_skeleton`: intent + dossier + surface map -> work packages without details (titles, goals, files, hub files, acceptance, covers, order).
+/// Stage `derive_skeleton`: intent + dossier + surface map -> work packages without details (titles, goals, files, hub files, acceptance, covers, order) plus the open design questions.
 class DeriveSkeletonPart implements StructuredCallPart {
   /// Creates the part.
   const DeriveSkeletonPart();
@@ -833,6 +889,15 @@ class DeriveSkeletonPart implements StructuredCallPart {
         'covers': ArrayProperty('covers', itemsType: JsonPropertyType.string),
       },
     ),
+    ArrayProperty(
+      'openQuestions',
+      itemsType: JsonPropertyType.object,
+      objectProperties: {
+        'question': StringProperty('question'),
+        'options': ArrayProperty('options', itemsType: JsonPropertyType.string),
+        'recommendation': StringProperty('recommendation'),
+      },
+    ),
     StringProperty('changeSummary'),
   ];
 
@@ -841,7 +906,7 @@ class DeriveSkeletonPart implements StructuredCallPart {
 
   @override
   String get outputDescription =>
-      'The skeleton of sequential work packages (no details): titles, goals, deliverables, files, hub files, acceptance, covered decision ids, plus a change summary.';
+      'The skeleton of sequential work packages (no details): titles, goals, deliverables, files, hub files, acceptance, covered decision ids, open design questions, plus a change summary.';
 
   /// The skeleton input (see DerivePart.buildInput): the budget of this call, the per-package implement budget and an optional split proposal.
   static String buildInput({
