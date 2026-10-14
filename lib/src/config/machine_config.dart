@@ -1,6 +1,7 @@
 import 'package:ohlhof_software_ai_core/providers.dart' show kProviderKinds;
 import 'package:ohlhof_software_ai_core/usage.dart';
 
+import 'model_profile.dart';
 import 'validation.dart';
 
 /// Runner kinds a machine can declare.
@@ -222,7 +223,7 @@ class MailSpec {
 }
 
 /// `machine/machine.yaml`: what this machine has (providers, toolchains,
-/// runners, limits, prices).
+/// runners, limits, prices, model profiles).
 class MachineConfig {
   /// The file this config was loaded from.
   final String file;
@@ -254,6 +255,9 @@ class MachineConfig {
   /// Price overrides by model prefix.
   final Map<String, TokenPrice> prices;
 
+  /// Model profiles keyed by `providerId:model` (exact route) or `providerId` (provider default).
+  final Map<String, ModelProfile> models;
+
   /// Creates a machine config.
   const MachineConfig({
     required this.file,
@@ -266,6 +270,7 @@ class MachineConfig {
     this.pathDirs = const [],
     this.mail,
     this.prices = const {},
+    this.models = const {},
   });
 
   /// Toolchain name -> command, for gate template rendering.
@@ -273,6 +278,16 @@ class MachineConfig {
 
   /// Built-in prices merged with this machine's overrides.
   PriceTable get priceTable => PriceTable.defaults().merge(prices);
+
+  /// The profile of [route] (`providerId:model`): the exact route entry, else the provider default, else the built-ins.
+  ModelProfile profileFor(String route) {
+    final r = route.trim();
+    final exact = models[r];
+    if (exact != null) return exact;
+    final idx = r.indexOf(':');
+    final provider = (idx < 0 ? r : r.substring(0, idx)).trim();
+    return models[provider] ?? ModelProfile.builtIn;
+  }
 
   /// Parses `machine.yaml`; null when unusable (issues recorded).
   static MachineConfig? fromMap(Map<String, dynamic> map, String file, List<ValidationIssue> issues) {
@@ -289,6 +304,7 @@ class MachineConfig {
       'pathDirs',
       'mail',
       'prices',
+      'models',
     ]);
     final name = r.str('name', required: true);
     final home = r.str('home', required: true);
@@ -310,6 +326,29 @@ class MachineConfig {
       if (input == null || output == null) return null;
       return TokenPrice(input, output);
     }, simpleKeys: false);
+    final rawProviders = map['providers'];
+    final providerIds = rawProviders is Map ? {for (final k in rawProviders.keys) '$k'} : providers.keys.toSet();
+    final models = r.mapOf<ModelProfile>('models', (key, v, kp) {
+      final idx = key.indexOf(':');
+      final providerId = (idx < 0 ? key : key.substring(0, idx)).trim();
+      final model = idx < 0 ? '' : key.substring(idx + 1).trim();
+      if (providerId.isEmpty || (idx >= 0 && model.isEmpty)) {
+        issues.add(ValidationIssue.error(file, kp, 'must be keyed by "providerId:model" or "providerId", got "$key"'));
+        return null;
+      }
+      if (!providerIds.contains(providerId)) {
+        final known = providerIds.toList()..sort();
+        issues.add(
+          ValidationIssue.error(
+            file,
+            kp,
+            'unknown provider "$providerId" (machine providers: ${known.isEmpty ? '(none)' : known.join(', ')})',
+          ),
+        );
+        return null;
+      }
+      return ModelProfile.fromValue(key, v, file, kp, issues);
+    }, simpleKeys: false);
     if (name == null || home == null) return null;
     return MachineConfig(
       file: file,
@@ -322,6 +361,7 @@ class MachineConfig {
       pathDirs: List.unmodifiable(pathDirs),
       mail: mail,
       prices: Map.unmodifiable(prices),
+      models: Map.unmodifiable(models),
     );
   }
 }

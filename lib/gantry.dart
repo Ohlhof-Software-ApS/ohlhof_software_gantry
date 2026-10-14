@@ -12,6 +12,7 @@ export 'src/cli/doctor.dart';
 export 'src/config/builtin_stacks.dart';
 export 'src/config/config_bundle.dart';
 export 'src/config/machine_config.dart';
+export 'src/config/model_profile.dart';
 export 'src/config/plan_config.dart';
 export 'src/config/run_config.dart';
 export 'src/config/stack_profile.dart';

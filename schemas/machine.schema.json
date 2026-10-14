@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/Ohlhof-Software-ApS/ohlhof_software_gantry/schemas/machine.schema.json",
   "title": "Gantry machine.yaml",
-  "description": "What one machine has: providers (API key env NAMES only), toolchains, runners, limits, mail, prices. Mirrors MachineConfig.fromMap.",
+  "description": "What one machine has: providers (API key env NAMES only), toolchains, runners, limits, mail, prices, model profiles. Mirrors MachineConfig.fromMap.",
   "type": "object",
   "required": ["gantry", "name", "home"],
   "additionalProperties": false,
@@ -38,6 +38,12 @@
       "type": "object",
       "description": "Model prefix -> $ per million tokens.",
       "additionalProperties": {"$ref": "#/$defs/price"}
+    },
+    "models": {
+      "type": "object",
+      "description": "Model profiles keyed by 'providerId:model' (exact route) or 'providerId' (provider default). Lookup: exact route, then provider default, then built-ins. The providerId must be a key of providers.",
+      "propertyNames": {"pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*(:.+)?$"},
+      "additionalProperties": {"$ref": "#/$defs/modelProfile"}
     }
   },
   "$defs": {
@@ -116,6 +122,50 @@
       "required": ["in", "out"],
       "additionalProperties": false,
       "properties": {"in": {"type": "number", "minimum": 0}, "out": {"type": "number", "minimum": 0}}
+    },
+    "budgetRole": {"enum": ["investigate", "derive_skeleton", "derive_details", "implement", "triage", "review"]},
+    "modelProfile": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "maxOutputTokens": {"type": "integer", "minimum": 1, "description": "Output cap of the model including reasoning; budgets above it are clamped with a warning."},
+        "budgets": {
+          "type": "object",
+          "description": "Per-role planned output tokens (reasoning included). Missing roles use the built-ins: investigate 16000, derive_skeleton 8000, derive_details 8000, implement 20000, triage 12000, review 12000.",
+          "additionalProperties": false,
+          "properties": {
+            "investigate": {"type": "integer", "minimum": 1},
+            "derive_skeleton": {"type": "integer", "minimum": 1},
+            "derive_details": {"type": "integer", "minimum": 1},
+            "implement": {"type": "integer", "minimum": 1},
+            "triage": {"type": "integer", "minimum": 1},
+            "review": {"type": "integer", "minimum": 1}
+          }
+        },
+        "watchdog": {
+          "description": "Stream repetition watchdog (openai_compatible only): a boolean or thresholds; unset thresholds use the core defaults.",
+          "oneOf": [
+            {"type": "boolean"},
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "enabled": {"type": "boolean"},
+                "checkEveryChars": {"type": "integer", "minimum": 1},
+                "windowChars": {"type": "integer", "minimum": 1},
+                "maxUnitLength": {"type": "integer", "minimum": 1},
+                "minRepeats": {"type": "integer", "minimum": 2}
+              }
+            }
+          ]
+        },
+        "extraBody": {
+          "type": "object",
+          "description": "Extra request parameters by 'default' or budget role (merged default first, then the role); only the openai_compatible provider merges them and reserved keys are dropped.",
+          "propertyNames": {"enum": ["default", "investigate", "derive_skeleton", "derive_details", "implement", "triage", "review"]},
+          "additionalProperties": {"type": "object"}
+        }
+      }
     }
   }
 }
