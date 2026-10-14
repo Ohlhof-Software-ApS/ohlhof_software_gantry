@@ -1,107 +1,122 @@
 # GANTRY.md — Gantry: what it is, how to drive it, what we learned
 
 > **Purpose.** Everything an AI sparring partner (or Frank after a break) needs to
-> operate Gantry WITHOUT seeing its code: write workspace/run/plan files, give the
-> exact CLI commands, read run results, and know the traps. CONCEPT.md is the design
-> history (why); this file is the current truth (what and how). ROADMAP.md holds the
-> next steps. Status: 2026-10-11, Gantry 0.1.0 on ohlhof_software_ai_core v0.1.2.
+> operate Gantry WITHOUT seeing its code: write workspace/run/plan files, give exact
+> CLI commands, answer escalations, read results, know the traps. CONCEPT.md = design
+> history (why); this file = current truth (what and how); ROADMAP.md = next steps;
+> gantry_workspaces/EXPERIMENT-LOG.md = measured runs.
+> Status: 2026-10-14 · Gantry v1.3 (builds 0, 1, 1b, 2a, 2b-1 merged) on
+> ohlhof_software_ai_core v0.1.5.
 
 ---
 
 ## 0. For the AI reading this
 
-You help Frank run Gantry. Your output is (a) config files as complete file contents
-with their exact path below `gantry_workspaces/`, and (b) copyable CLI blocks.
+You help Frank run Gantry. Output: (a) complete config files with their path below
+`gantry_workspaces/`, (b) copyable CLI blocks, (c) concrete escalation answers.
 
 Rules:
-1. Use only the keys and step types documented in §4-§5. Unknown keys are warnings,
-   unknown step types are errors. Never invent a step type.
-2. Never write secrets into any file. Config files hold env variable NAMES only.
-3. Every command block starts with `gantry validate` (or `doctor`) before `run`.
-4. Plans name files as `<project>/<path>` inside the project's write scopes, never
-   manifests (`pubspec.yaml`, `package.json`). Packages become manual tasks.
-5. For unknown or cross-repo changes, propose an investigate-only run first
-   (`investigate` + `report`), then write the plan from its `dossier.md`.
-6. When you need code to write plan details, ask for the files or a dossier. Never guess paths.
-7. Commands in `capture` steps or `commands:` need `--accept-commands`. Gantry never
-   executes commands from model output.
-8. Merge is `manual` unless Frank says otherwise (see §7 on local repos).
+1. Only keys and step types documented here. Unknown keys warn, unknown steps error.
+2. Never write secrets. Config files hold env variable NAMES only.
+3. Every command block for a run starts with `gantry validate`.
+4. Plans name files as `<project>/<path>` inside write scopes, never manual files
+   (manifests, locks, analysis_options). Packages become manual tasks.
+5. Unknown or cross-repo change: investigate-only run first, or let derive plan it.
+6. Never guess paths or APIs. Ask for files, a dossier, or a grep.
+7. Decisions: one testable rule per `deliverable` decision; run-wide guardrails are
+   `kind: constraint`. Resolve known trade-offs IN the decisions (open trade-offs make
+   flash models spiral).
+8. A decision that changes existing behaviour must name (own) the tests that assert
+   the old behaviour; WPs must own the test helpers their tests need.
+9. Merge is `manual`. Gantry is driven from Frank's Mac.
+10. Pragmatism: never plan abstractions, interfaces, DI layers, config options or test
+    layers "for later". Structure only when a measurement demands it.
 
 ---
 
-## 1. What Gantry is
+## 1. What Gantry is, and its principles
 
-A run-file driven AI build engine: a Dart library + the `gantry` CLI + a small shelf
-server. It runs **bounded loops under a human-authored contract**:
+A run-file driven AI build engine: Dart library + `gantry` CLI + small shelf server.
+Bounded loops under a human-authored contract, every loop with budget, stop rule and
+written trail; decisions Gantry may not make are escalated, never decided silently.
 
-- A `*.run.yaml` lists steps from a fixed vocabulary.
-- Every loop has a budget, a stop condition and a written trail (the run folder).
-- Decisions Gantry may not make are **escalated** (the run pauses and asks), never
-  decided silently.
+**Iron Man suit, not droid army.** Frank picks targets (intent + decisions) and answers
+escalations; Gantry executes, verifies, diagnoses, reports.
 
-Thesis: *context-assembled multi-call instead of context-complete single call*.
-Retrieval is an explicit step (`investigate`). Gates compare against a baseline
-("gates inform, never mislead"). Everything is config-as-code.
-
-Stance: Iron Man suit, not droid army. Frank thinks, decides and is accountable;
-Gantry executes, verifies, diagnoses, reports.
+Design principles (all measured in this project):
+1. **Optimise reliability per human hour.** Cost and speed are recorded, not optimised,
+   until runs are reliable. A $100 run that does a day's work reliably is a win.
+2. **Bounded calls.** Every AI call is planned to need at most about a quarter of the
+   model's output cap (reasoning included). The cap is a fuse, never the plan.
+   Workspace growth increases the number of calls, never the size of one call.
+3. **Decisions before calls.** A call must not have to resolve an open trade-off.
+   Gantry surfaces open questions before implementing.
+4. **Judged by gates + decision coverage + a constant reviewer**, never by run status.
+5. **Measured triggers only.** Structure (splits, module boundaries, new mechanisms) is
+   proposed when a measurement crosses a threshold, as an escalation. MonolithFirst.
+6. **Model independence.** Any role can run on any provider; per-model profiles adapt
+   budgets. Today: building runs fully on Lyceum (DeepSeek flash + Kimi fallback);
+   review still needs Claude (see §9).
 
 ---
 
-## 2. Repos and how they relate
+## 2. Repos
 
 | Repo | Role |
 |---|---|
-| `ohlhof_software_gantry` | The engine (CLI + server). Docs: GANTRY.md, ROADMAP.md, CONCEPT.md, README.md, `schemas/`, `examples/hello`. |
-| `ohlhof_software_ai_core` | Shared pure-Dart AI core: providers (Claude, Gemini, OpenAI, OpenAI-compatible/Lyceum), retry, usage/prices, StageRunner, ScopedPathGuard, ShellRunner. Also used by the production draft API. |
-| `gantry_workspaces` | **The config root** (private): machine, stacks, workspaces, plans, run files, findings ledger. |
-| `ohlhof_software_project_draft_api` | Production API, runs on core since W0b (2026-10). Not part of Gantry. |
-| `ai_project_shaper` | The old macOS tool (Mega Shaper). Untouched, still usable for greenfield bursts. |
+| `ohlhof_software_gantry` | Engine. Docs: GANTRY.md, ROADMAP.md, CONCEPT.md, README.md, `schemas/` |
+| `ohlhof_software_ai_core` | Shared core: providers (Claude, Gemini, OpenAI, openai-compatible/Lyceum), retry, usage/prices, StageRunner, StreamWatchdog, ScopedPathGuard, ShellRunner. Also used by the production draft API (pinned v0.1.2). |
+| `gantry_workspaces` | Config root (private): machine, stacks, workspaces, plans, runs, findings, EXPERIMENT-LOG |
+| `ai_project_shaper` | The old Mega Shaper. Untouched. |
 
-Core is a git dependency pinned to a tag (`ref: v0.1.2`). Locally a gitignored
-`pubspec_overrides.yaml` points to `../ohlhof_software_ai_core`. Any resolve outside
-the Mac (Docker, CI) must be allowed to re-resolve core with credentials (see §11).
+**Core pinning.** Gantry depends on core via git `ref: v0.1.5`. Locally a gitignored
+`pubspec_overrides.yaml` points to `../ohlhof_software_ai_core`. The **committed
+`pubspec.lock` is the git-resolved one** (so Gantry worktrees do not drift); the local
+path flip is hidden with `git update-index --skip-worktree pubspec.lock`. To change
+dependencies: `--no-skip-worktree`, move the override aside, `pub get`, commit, restore.
 
----
-
-## 3. Two roots on Frank's Mac
-
-| Root | Path | Versioned | Content |
-|---|---|---|---|
-| Config root | `/Users/frankohlhof/Development/ai_projects/gantry_workspaces` | yes (private repo) | what humans/AI write |
-| Gantry home | `/Users/frankohlhof/gantry-home` | no | `runs/<runId>/` (every run's trail) and `repos/` (Gantry's own clones) |
-
-Recommended invocation: compile once (recompile after Gantry updates) and alias:
-
-```
-(cd /Users/frankohlhof/Development/ai_projects/ohlhof_software_gantry && mkdir -p build && fvm dart compile exe bin/gantry.dart -o build/gantry)
-```
-
-```
-echo "alias gantry='/Users/frankohlhof/Development/ai_projects/ohlhof_software_gantry/build/gantry --config-root /Users/frankohlhof/Development/ai_projects/gantry_workspaces'" >> ~/.zshrc && source ~/.zshrc
-```
-
-Without the alias, from `ohlhof_software_gantry/`:
-`fvm dart run bin/gantry.dart --config-root ../gantry_workspaces <command>`.
-All examples below use `gantry ...`.
+Core release routine: merge → bump `version` + CHANGELOG → `git tag vX && git push
+origin main vX` → bump Gantry `ref:` → re-resolve lock in git mode → test → compile.
 
 ---
 
-## 4. The config files (all declare `gantry: 0`)
+## 3. Two roots and setup
+
+| Root | Path | Content |
+|---|---|---|
+| Config root | `/Users/frankohlhof/Development/ai_projects/gantry_workspaces` (versioned) | what humans/AI write |
+| Gantry home | `/Users/frankohlhof/gantry-home` (not versioned) | `runs/<runId>/`, `repos/` (Gantry's clones) |
+
+First-time setup (the alias does not exist until you create it):
+
+```
+cd /Users/frankohlhof/Development/ai_projects/ohlhof_software_gantry && fvm dart pub get && mkdir -p build && fvm dart compile exe bin/gantry.dart -o build/gantry
+```
+
+```
+grep -q "alias gantry=" ~/.zshrc || echo "alias gantry='/Users/frankohlhof/Development/ai_projects/ohlhof_software_gantry/build/gantry --config-root /Users/frankohlhof/Development/ai_projects/gantry_workspaces'" >> ~/.zshrc
+```
+
+**The binary is a snapshot: recompile after every merge into Gantry.** `build/` is
+gitignored. API keys live in the Keychain and are exported in `~/.zshrc`; the run
+terminal needs them (`source ~/.zshrc`).
+
+---
+
+## 4. Config files (all declare `gantry: 0`)
 
 ```
 gantry_workspaces/
   machine/machine.yaml
-  stacks/<stack>.stack.yaml            overrides of built-in stacks
+  stacks/<stack>.stack.yaml
   workspaces/<ws>/workspace.yaml
-  workspaces/<ws>/plans/*.plan.json    optional
+  workspaces/<ws>/plans/*.plan.json
   workspaces/<ws>/runs/*.run.yaml
-  workspaces/<ws>/findings.jsonl       written by Gantry (append-only, committed, merge=union)
+  workspaces/<ws>/findings.jsonl        (written by Gantry, merge=union)
+  EXPERIMENT-LOG.md
 ```
 
-JSON Schemas for all five live in `ohlhof_software_gantry/schemas/`.
-
-### 4.1 machine.yaml (Frank's current file)
+### 4.1 machine.yaml
 
 ```yaml
 gantry: 0
@@ -112,6 +127,13 @@ providers:
   claude: {kind: anthropic, keyEnv: CLAUDE_API_KEY}
   gemini: {kind: gemini, keyEnv: GEMINI_API_KEY}
   lyceum: {kind: openai_compatible, baseUrl: https://api.lyceum.technology/openai/v1, keyEnv: LYCEUM_API_KEY, streaming: true}
+models:
+  lyceum:
+    maxOutputTokens: 65536
+    watchdog: {enabled: true}
+  claude:
+    maxOutputTokens: 128000
+    budgets: {investigate: 24000, derive_skeleton: 12000, derive_details: 12000, implement: 48000, triage: 16000, review: 24000}
 toolchains:
   npm: {cmd: npm, versionCmd: npm --version}
   flutter: {cmd: fvm flutter, versionCmd: fvm flutter --version}
@@ -124,45 +146,30 @@ limits: {maxConcurrentRuns: 1, commandTimeout: 20m}
 mail: {hostEnv: SMTP_HOST, portEnv: SMTP_PORT, userEnv: SMTP_USERNAME, passEnv: SMTP_PASSWORD, to: frank.ohlhof@gmail.com, from: frank-ole@ohlhof-software.dk}
 ```
 
-Keys:
-- `name`, `home`: required.
-- `pathDirs`: **folders** (not binaries). Child processes get ONLY these plus
-  `/usr/local/bin:/usr/bin:/bin`. PATH is never inherited.
-- `providers.<id>`: `kind` (anthropic | gemini | openai | openai_compatible), `keyEnv`
-  (an env NAME), `baseUrl` (required for openai_compatible), `streaming`.
-- `toolchains.<name>`: a command string or `{cmd, versionCmd}`. The name is the gate
-  placeholder `{name}`.
-- `runners.<id>`: `kind` local | codemagic (`tokenEnv` required), `labels`, `baseUrl`.
-  `local` always exists.
-- `limits`: `maxConcurrentRuns` (2), `maxRunWallTime` (6h), `commandTimeout` (20m).
-- `mail`: every `*Env` is an env NAME. Mail is sent only for events listed in a run's `notify`.
-- `prices`: `<model prefix>: {in, out}` in $ per million tokens (overrides core defaults).
+- `pathDirs`: folders, not binaries. PATH is never inherited.
+- `models.<key>`: key = `<providerId>:<model>` (exact route) or `<providerId>`
+  (provider default). Lookup: exact route → provider default → built-ins. Keys:
+  `maxOutputTokens` (the fuse sent as max_tokens), `budgets` (planned output per role
+  incl. reasoning; roles investigate, derive_skeleton, derive_details, implement,
+  triage, review; built-in defaults 16k/8k/8k/20k/12k/12k; clamped to
+  maxOutputTokens), `watchdog` (`{enabled, ...thresholds}`, openai-compatible only),
+  `extraBody` (`{default: {...}, <role>: {...}}`, merged into openai-compatible payloads;
+  reserved keys are never overridden).
+- Measured: Lyceum caps output at ~65k incl. reasoning; DeepSeek flash ignores
+  `reasoning_effort` (do not send it).
+- Profiles are read at run start.
 
-Secrets live in the macOS Keychain and are exported in `~/.zshrc` via
-`security find-generic-password -a "$USER" -s <NAME> -w`. Check a shell:
+### 4.2 Stacks (Frank's overrides replace built-ins entirely)
 
-```
-for v in CLAUDE_API_KEY GEMINI_API_KEY LYCEUM_API_KEY SMTP_PASSWORD; do [ -n "${(P)v}" ] && echo "$v set" || echo "$v missing"; done
-```
+| stack | gates | writeExtensions |
+|---|---|---|
+| dart | `static: "{dart} pub get && {dart} analyze --fatal-infos"`, `unit: "{dart} pub get && {dart} test"` | `[.dart, .json]` |
+| flutter | `static: "{flutter} pub get && {flutter} analyze"`, `unit: "{flutter} pub get && {flutter} test"` | `[.dart]` |
+| vite-react | `static: "{npm} ci && {npx} tsc -p tsconfig.app.json --noEmit"`, `build: "{npm} ci && {npm} run build"` | built-in |
+| node-lab | none | built-in |
 
-### 4.2 Stack profiles
-
-Built in: `flutter`, `dart`, `vite-react`, `node-lab` (no gates). An override file
-replaces a built-in entirely; the file name stem must equal `stack:`. Frank's
-overrides add `pub get` / `npm ci`, because fresh worktrees have no
-`.dart_tool`/`node_modules`:
-
-| stack | gates (Frank's overrides) |
-|---|---|
-| dart | `static: "{dart} pub get && {dart} analyze --fatal-infos"`, `unit: "{dart} pub get && {dart} test"` |
-| flutter | `static: "{flutter} pub get && {flutter} analyze"`, `unit: "{flutter} pub get && {flutter} test"` |
-| vite-react | `static: "{npm} ci && {npx} tsc -p tsconfig.app.json --noEmit"`, `build: "{npm} ci && {npm} run build"` |
-| node-lab | none (built-in) |
-
-Other keys: `detect`, `toolchain`, `manifest` (always read-only), `importCheck`
-dart|ts|none, `surface` dart|ts|none, `writeExtensions`, `envPatterns` (output
-fragments that classify a failure as an environment failure, never sent to a model).
-Gate templates are the **only** source of gate commands.
+A file type a plan names must be in `writeExtensions`, otherwise its change silently
+becomes a manual task. The flutter override drops the built-in `integration` level.
 
 ### 4.3 workspace.yaml
 
@@ -170,102 +177,102 @@ Gate templates are the **only** source of gate commands.
 gantry: 0
 workspace: efh
 projects:
-  - name: efh_campus_core              # = folder name (path deps resolve by it, see §7)
-    repo: /Users/frankohlhof/Development/ai_projects/efh_campus_core   # git URL or absolute local path
-    # branch: develop                  # optional; default = the remote HEAD, never assumed
+  - name: efh_campus_server            # = folder name (path deps resolve by it)
+    repo: /Users/frankohlhof/Development/ai_projects/efh_campus_server
+    # branch: bench-base               # optional; default = remote HEAD
     stack: dart
-    scopes: {write: [lib, test]}
-    # runners: {integration: mac}      # gate level -> machine runner
-    # codemagic: {appId: <id>, workflow: gantry-gate}
-edges:                                 # declared dependencies (path deps are auto-detected)
-  - {from: efh_campus_web, to: efh_campus_server, kind: http_contract, files: [efh_campus_web/src/api/types.ts, efh_campus_core/lib/src/json/campus_json.dart]}
-seams:                                 # files that must change together
+    scopes: {write: [bin, lib, test, migrations]}
+edges:
+  - {from: efh_campus_web, to: efh_campus_server, kind: http_contract, files: [efh_campus_web/src/api/types.ts, efh_campus_core/lib/src/json/campus_json.dart, efh_campus_core/lib/src/json/heft_json.dart]}
+seams:                                 # pairs; all-or-nothing per entry
   - [efh_campus_web/src/lib/chatText.ts, efh_campus_core/lib/src/chat/chat_threads.dart]
-knowledge: []                          # attached to EVERY call; prefer per-run sections
 manualFiles: [pubspec.yaml, pubspec.lock, package.json, package-lock.json, analysis_options.yaml, Info.plist, Podfile]
 ```
 
-Existing workspaces: `efh` (app flutter, core dart, server dart, web vite-react, lab
-node-lab; all local repo paths; knowledge in `efh_ai_campus_app/SHAPER.md`).
+Workspaces today: `efh` (5 projects, live branches), `efh-bench` (same, all pinned to
+`branch: bench-base` = pre-A3 state: core 98e74cb, server 354b8c1), `gantry` (Gantry +
+core). Write scopes double as read scopes; removing a project removes it from blast
+radius too.
 
-### 4.4 plan.json (Shaper work-plan shape)
+### 4.4 plan.json
 
 ```json
 {
-  "gantry": 0,
-  "name": "Web delete/move",
-  "goal": "markdown",
-  "valueMoment": "what Frank sees when it worked",
-  "coreRisk": "assumption a1",
+  "gantry": 0, "name": "...", "goal": "...", "valueMoment": "...", "coreRisk": "a1: ...",
   "assumptions": [{"id": "a1", "text": "...", "recommendation": "...", "status": "confirmed", "userNote": ""}],
+  "decisions": [],
   "workPackages": [{
-    "index": 1,
-    "title": "Core gateway methods",
-    "goal": "one line",
-    "deliverable": "verifiable",
-    "files": ["efh_campus_core/lib/src/gateway/on_device_gateway.dart"],
-    "hubFiles": ["efh_campus_core/lib/efh_campus_core.dart"],
-    "details": "self-contained instructions: what to add, data flow, what to reuse, what NOT to touch",
+    "index": 1, "title": "...", "goal": "...", "deliverable": "...",
+    "files": ["<project>/<path>"], "hubFiles": ["<project>/<path>"],
+    "covers": ["decisionId"],
+    "details": "self-contained instructions incl. evidence and what NOT to touch",
     "manualTasks": [],
-    "acceptance": [
-      {"kind": "test", "project": "efh_campus_core", "command": "unit", "text": "..."},
-      {"kind": "code", "text": "checkable by reading code"}
-    ]
+    "acceptance": [{"kind": "test", "project": "<project>", "command": "unit", "text": "..."}]
   }]
 }
 ```
 
-- `files` are owned exclusively by one WP. `hubFiles` are touched additively by several.
-- `acceptance.kind: test` names a **gate level** of that project's stack, never a command.
-- `validate` rejects paths outside write scopes and manual files.
-- 3-8 files per WP; foundations/contracts first.
+- `files` exclusive per WP; `hubFiles` additive. New files allowed; deletion via
+  implement output `deleteFiles`.
+- Every deliverable decision must be covered by some WP (`validate` warns, implement
+  escalates). Constraints are exempt.
+- `acceptance.command` names a gate level of that project's stack.
+- WP sizing: Gantry estimates output locally (owned files written whole + 30% of hub
+  files + overhead) and escalates WPs over the implement budget. Whole-file writes
+  make big files expensive: a 75k-char file costs ~19k output tokens per touch.
 
 ### 4.5 run.yaml
 
 ```yaml
 gantry: 0
-run: web-delete-move                   # becomes part of the run folder name
+run: bench-bff-deepseek
 intent: >
-  One paragraph: what this run achieves, what must stay unaffected.
-workspace: efh
-plan: ../plans/web-delete-move.plan.json   # relative to THIS file; optional
+  What the run achieves, what must stay unaffected.
+workspace: efh-bench
+# plan: ../plans/x.plan.json          # omit for derive mode
+decisions:
+  - {id: debugoff, text: "One testable rule."}
+  - {id: stable, kind: constraint, text: "Run-wide guardrail."}
 knowledge:
   - file: efh_ai_campus_app/SHAPER.md
-    sections: ["6. Der Campus", "7. Gelernte Lektionen"]   # heading text, case-insensitive, prefix ok
-  # - efh_campus_core/README.md        # plain string = whole file
-routing:                               # <providerId>:<model>; default is required
-  default: "claude:claude-opus-5-5"
-  investigate: "claude:claude-opus-5-5"
-  # implement / triage / review route separately (derive uses implement)
-merge: manual                          # manual | auto
+    sections: ["12. Web-Frontend-PoC"]  # any heading level, prefix ok, includes sub-sections
+routing:
+  default: "lyceum:deepseek/deepseek-v4.1-flash"
+  review: "claude:claude-opus-5-5"
+merge: manual
 notify: [done, failed, needs_you]
-stopRules: {noProgressRounds: 2, sameErrorTwice: stop, envFailure: escalate_once, costFuse: 3x_estimate}
+stopRules: {noProgressRounds: 2, sameErrorTwice: stop, envFailure: escalate_once, costFuse: 10x_estimate}
 steps:
-  - investigate: {question: "...", scope: [efh_campus_core/lib, efh_campus_web/src], maxRounds: 8}
-  - implement: {perWpGates: [static], fixAttempts: 2}
-  - gate: {levels: [static, unit]}
-  - triage: {escalate: [contract_change, shared_vs_split, security_rule]}
-  - review: {}
+  - investigate: {question: "...", scope: [<project>/<prefix>], maxRounds: 8}
+  - implement: {mode: derive, perWpGates: [static, unit], fixAttempts: 2, rescue: auto}
+  - gate: {levels: [static, unit, build]}
+  - triage: {escalate: [contract_change, security_rule, shared_vs_split]}
+  - review: {}                          # failOn: [blocker, major] (default), fixRounds: 1
   - report: {}
 ```
 
+- `costFuse`: `<n>x_estimate` (default 10x) or `<n>usd`.
+- Routable roles: default, investigate, implement, triage, review (derive and rescue
+  run on implement).
+- `rescue`: `ask | auto | off` (default ask).
+- Escalation answers with text are recorded as constraint decisions (`a<n>`) and reach
+  every later prompt.
+
 ---
 
-## 5. Step vocabulary (fixed)
+## 5. Steps
 
-| step | options (defaults) | what it does |
-|---|---|---|
-| `investigate` | `question` (req), `scope` (project-prefixed prefixes; empty = whole workspace), `maxRounds` (6), `stopIf` | Read-only tool loop (list/read/grep/surface/refs) → `dossier.md`/`dossier.json`. Facts graded measured/assumed. **Unmeasured external behaviour escalates** (capture / proceed / abort) unless a later `capture` step exists. Stops on done, maxRounds, token budget (6× implement context budget) or 2 rounds without a new file. |
-| `capture` | `command` (req, consented), `runner` (local), `approve` human\|none, `outputs` (globs relative to `runs/<id>/ws`) | Asks approval, runs ONE command in `runs/<id>/ws` (all worktrees as siblings), copies outputs to `runs/<id>/captures/`. |
-| `implement` | `mode` plan\|derive (plan when `plan:` set), `perWpGates` ([]), `fixAttempts` (2), `contextBudgetTokens` (150000) | Per WP: budgeted context (owned+hub+dossier+contract+imports full, rest as surface map), whole files through the write guard, per-WP gates, fix loop under stop rules, one commit per WP. Derive writes `derived.plan.json`. |
-| `gate` | `levels`, `blastRadius` auto\|off, `extra` [{project, gate}] | Baseline-aware gates on touched projects + dependents (path deps + edges) + plan acceptance tests; import-vs-manifest check; seam check; red-first for new tests. |
-| `triage` | `escalate` (classes Frank always decides) | Only when red. Root causes with validated `path:line` evidence; mechanical → fix WP; semantic → escalation; re-evaluates gates, max 2 cycles. |
-| `review` | `mode` map_reduce, `autoFix` (false) | One mapper per touched project (that project in full), reducer checks seams. Red final gate = NOT PASSED. Follow-ups only for blocker/major. |
-| `report` | — | `REPORT.md` (11 sections) for the next sparring conversation. Always last. |
+| step | what it does |
+|---|---|
+| `investigate` | Read-only tool loop (list/read/grep/surface/refs), capped surface → `dossier.md/json`. Unmeasured items carry `dependsOnAnswer`/`coveredBy`; only dependent AND uncovered items escalate; covered ones land in "Assumptions (not escalated)". Always set `scope` (surface is truncated alphabetically). |
+| `implement` | Derive mode: **skeleton call** (WPs, files, covers, acceptance, **openQuestions**, exemplar-first) → open questions escalate once → **one details call per WP**. Fit check against the implement budget (one re-skeleton, then escalation; plan mode escalates directly). Per WP: budgeted context, whole files through the write guard, per-WP gates, fix loop, **completeness check** (every owned file written or listed unchanged with a reason), scoped commit (only written/deleted paths). **Rescue** on an output-exhausted call: diagnosis → constraint decision `r<wp>` → parts `<n>a`/`<n>b` → REPORT flag. |
+| `gate` | Baseline-aware gates on touched projects + dependents; parses the FULL output (summary block + [E] lines + failure counter); unparsed output is never green; import-vs-manifest (directive prologue only), seam check, red-first. |
+| `triage` | Only when red. Root causes with validated path:line; mechanical → fix WP (index 110+); semantic → escalation. Self-heals reliably (fixture/decision mismatches). |
+| `review` | Mapper per touched project (project in full; see §8 trap), reducer with seam check and a **coverage table per deliverable decision**. Verdict NOT PASSED on red gates, findings in `failOn`, uncovered or partial decisions. Hypothetical or trigger-less majors are downgraded. Red → `review_red`: fix (fix WPs 201+, sized before running, re-gate, **convergent re-review**: only follow-ups + fix diff count) / accept / stop. |
+| `report` | REPORT.md: outcome, 2a Decisions, steps, files, gates, findings, 6a Assumptions, escalations, manual tasks, cost incl. failed calls, §10 lessons only (code facts dropped). Always last. |
 
-Escalation classes: contract_change, shared_vs_split, unmeasured_external_behaviour,
-security_rule, env_failure, manifest_change, ci_config_change, capture_approval,
-cost_fuse, merge_conflict, other.
+Run statuses: succeeded, failed, cancelled, interrupted, waiting_human,
+**needs_changes** (gates green, review left red by human choice).
 
 ---
 
@@ -273,119 +280,128 @@ cost_fuse, merge_conflict, other.
 
 ```
 gantry validate <run.yaml> [--accept-commands]
-gantry doctor [--workspace <ws>] [--gates]       # --gates runs pub get/npm ci + static gate in throwaway sibling worktrees
-gantry run <run.yaml> [--accept-commands]        # foreground; tails run.log; Ctrl-C CANCELS
-gantry status [runId]                            # list / step details; shows "waiting: <escalationId>"
-gantry logs <runId> [--follow]                   # second terminal; Ctrl-C here only stops watching
-gantry answer <escalationId> --option <id> [--text "..."]   # positional option id also works
+gantry doctor [--workspace <ws>] [--gates]       # --gates runs static + unit + build in throwaway worktrees; red unit = WARN with test names
+gantry run <run.yaml> [--accept-commands]        # foreground; Ctrl-C cancels
+gantry status [runId]                            # shows waiting escalation id and class
+gantry logs <runId> [--follow]
+gantry answer <escalationId> --option <id> [--text "..."]
 gantry cancel <runId>
-gantry resume <runId> [--accept-commands]        # restarts at the first unfinished step, reuses worktrees and stored answers
-gantry submit <run.yaml> --server <url>          # server queue (GANTRY_SERVER_TOKEN)
+gantry resume <runId>                            # reuses worktrees and answers; do not resume runs from older binaries
+gantry submit <run.yaml> --server <url>
 ```
 
-Standard flow for a run:
-
-```
-gantry validate /Users/frankohlhof/Development/ai_projects/gantry_workspaces/workspaces/efh/runs/<name>.run.yaml
-```
-
-```
-gantry run /Users/frankohlhof/Development/ai_projects/gantry_workspaces/workspaces/efh/runs/<name>.run.yaml
-```
-
-Second terminal while it runs: `gantry status <runId>`, read
-`~/gantry-home/runs/<runId>/escalations/*.md`, then `gantry answer ...`.
-The run terminal must have the API keys; the second terminal doesn't.
+Never put `<` before an escalation id in zsh (input redirect).
 
 ---
 
-## 7. Behaviour and traps (all learned the hard way)
+## 7. Escalation playbook
 
-- **Only committed state exists for Gantry.** It clones your repos into `~/gantry-home/repos/`
-  and works in worktrees `runs/<id>/ws/<project>` on branch `gantry/<runId>`. Commit
-  (SHAPER.md, fixtures, code) before a run.
-- **Local repo paths:** `merge: manual` pushes `gantry/<runId>` into your local repo as a
-  branch (review/merge it there). `merge: auto` pushes into the target branch, which
-  **fails for a non-bare local repo with that branch checked out**. Auto-merge needs GitHub
-  remotes. Auto-merge is all-or-nothing across repos.
-- **Project name = folder name.** Path deps (`path: ../efh_campus_core`) resolve through
-  the sibling layout and feed blast radius.
-- **Child environment is explicit:** PATH (from `pathDirs`), HOME, PUB_CACHE,
-  FVM_CACHE_PATH, CI=true, LANG. Nothing else. A capture command that needs credentials
-  must reference them explicitly (e.g. `LAB_ACCOUNTS=/abs/path/accounts.json npm run ...`
-  in the consented command). Never put secret values into run files.
-- **Gitignored files are absent in worktrees** (`.env`, `accounts.json`, `out/`).
-- **Captured outputs land in `runs/<id>/captures/`** and are NOT readable by a later
-  `investigate` (v1 gap). Durable route: commit sanitized fixtures + knowledge facts, then re-run.
-- **Escalations pause the run** (status `waiting_human`, active time paused). There is no
-  timeout auto-decision. With `notify: [needs_you]` a mail arrives.
-- **Answer `capture` on an unmeasured-behaviour escalation = the run ends `failed`.** That
-  is intended: it stopped instead of guessing.
-- **Missing provider key** = a warning at validate; the run fails at the first AI call
-  after preparing worktrees (cheap but annoying; fix on the roadmap).
-- **Cost estimate** is a rough heuristic (investigate 40k in/round). Real runs often exceed
-  it; the 3× fuse then escalates. `continue` is fine.
-- **pathDirs with nvm** contains the Node version. A Node update breaks `doctor` until the
-  path is edited.
-- **Flutter**: only `static`/`unit` are gated. Integration, live contract and E2E are not
-  gates (no Codemagic yet). The Codemagic runner is implemented but **never verified**.
-- **findings.jsonl** is committed with `merge=union` (`.gitattributes`).
+| class | options | how to answer |
+|---|---|---|
+| `unmeasured_external_behaviour` | capture / proceed / abort | Rare since build 1. capture only if a code path depends on the answer and a capture route exists. capture ends the run `failed` (intended). |
+| `shared_vs_split` (open questions) | proceed / abort | **Check each recommendation against the decisions** (one of three conflicted in the first live run). Answer `proceed` with your choices in `--text`; they become constraints. |
+| `other` (coverage) | proceed / abort | Uncovered constraint-like decision → proceed. Real uncovered deliverable → abort, fix `covers`. |
+| `other` (output fit) | proceed / abort | Large-cap model (Opus) → proceed (completeness check guards). Flash model → abort and split. |
+| `call_failure` | retry / reroute / reroute_wp / abort (+ rescue in ask mode) | Inside a WP: `reroute_wp` to a fallback (`lyceum:moonshotai/kimi-k3`), keeping the cheap model on other WPs. `reroute` is run-wide. Recommendation text may say `reroute`; prefer `reroute_wp`. |
+| `review_red` (1st) | fix / accept / stop | `fix` |
+| `review_red` (2nd) | accept / stop | `accept` if only notes/variance remain, `stop` if a follow-up is still open |
+| `env_failure` | retry / abort | Read the tail. Fix the environment, then retry. |
+| `cost_fuse` | continue / abort | `continue` unless a loop is visible |
 
 ---
 
-## 8. Reading a run
+## 8. Behaviour and traps
 
-`~/gantry-home/runs/<yyyy-mm-dd_hhmm>_<ws>_<run>/`:
-`REPORT.md` (paste into sparring), `run.log` (one line per event), `events.jsonl`,
-`dossier.md`, `investigate/round_*.json` (what the model asked for and why),
-`wps/` (every WP attempt), `gates/` (baselines and reports), `calls/` (every AI call,
-redacted), `escalations/` + `answers/`, `review.md`, `triage/`, `env.json`, `ws/<project>`.
-
-For AI debugging: paste `REPORT.md`; on errors add the tail of `run.log`.
+- **Only committed state exists.** Gantry clones into `~/gantry-home/repos/`, works in
+  `runs/<id>/ws/<project>` on branch `gantry/<runId>`. Commit before a run.
+- **Self-hosting trap.** A Gantry-on-Gantry run is judged by the OLD binary's gates,
+  derive, review and checkers. New behaviour shows only after merge + recompile.
+- **Review mapper reads the touched project in full.** Gantry itself is ~600k tokens:
+  even Opus then misses existing tests ("partial: no test cited"). Treat those rows as
+  "verify by grep", not as missing tests. Only Claude can review large projects today.
+- **Fixtures that assert old behaviour** turn red when a decision changes it; triage
+  fixes them, but plans should own those tests.
+- **Gitignored files are absent in worktrees** (`.env`, `accounts.json`). Captures land
+  in `runs/<id>/captures/` and are not readable by investigate.
+- **Local repo paths:** `merge: manual` pushes the run branch into your local repo;
+  `merge: auto` fails for a non-bare repo with that branch checked out.
+- **Benchmark base:** `bench-base` branches are frozen; never re-point them after a
+  merge. Check with `git merge-base --is-ancestor`.
+- **nvm path in pathDirs** breaks on Node updates.
+- **Flutter:** only static/unit gated. No integration, device or E2E gates.
+- **Failed calls stream the full cap** before dying (~4–6 min each on DeepSeek); failed
+  calls are recorded in `calls/*_FAILED.json` with usage, finish reason and a 12k tail
+  (implement) / 4k (other roles).
+- **Run branches accumulate** in the repo cache (no prune command yet).
 
 ---
 
-## 9. Proven vs. unproven (2026-10-11)
+## 9. Models (measured on the EFH bff-hardening benchmark and Gantry builds)
 
-| Proven live | Only unit-tested / never live |
+| Model | Investigate | Derive | Implement | Review |
+|---|---|---|---|---|
+| Claude Opus 5.5 | Strong, fast | Strong | Strong; ~49k output per WP call without quiet truncation | The only working reviewer for large projects |
+| Kimi k3 | Deep, slow | Works | Viable; recurring blind spot: hollow tests, self-referential safety checks. **Reliable fallback for DeepSeek spirals.** | not tested |
+| DeepSeek v4.1 flash | **Best dossiers** | Works with two-phase derive (failed 4/4 before) | 7 of 9 WPs + 2 of 3 fix WPs; spirals on WPs with open decisions or heavy verification topics | not possible (call size) |
+| Gemini flash | Correct but shallow | — | — | — |
+
+Flash failure modes and cures: circling on an open trade-off → decisions/open questions;
+drafting the whole plan in reasoning → two-phase derive; repetition loop → stream
+watchdog; verification spiral / open decision inside a WP → rescue, fallback model.
+Observed "exemplar effect": once a stronger model wrote the hard foundation WP,
+DeepSeek built the following WPs quickly by following the established code.
+
+---
+
+## 10. Reading a run
+
+`~/gantry-home/runs/<yyyy-mm-dd_hhmm>_<ws>_<run>/`: `REPORT.md` (paste into sparring),
+`run.log`, `events.jsonl`, `dossier.md`, `derived.plan.json`, `wps/`, `gates/`
+(baselines + reports), `calls/` (incl. `*_FAILED.json`), `escalations/`, `answers/`,
+`review.md`, `triage/`, `ws/<project>`.
+
+Useful one-liners:
+
+```
+cd ~/gantry-home/runs/<runId> && jq -r 'select(.type=="call_finished") | [.step, .data.role, .data.ok, .data.inputTokens, .data.outputTokens, .data.costUsd] | @tsv' events.jsonl
+```
+
+```
+cd ~/gantry-home/runs/<runId> && jq '{request, rawResponseTail: (.rawResponseTail // "" | .[-2000:])}' calls/<file>_FAILED.json
+```
+
+---
+
+## 11. Proven vs. unproven (2026-10-14)
+
+| Proven live | Not yet live |
 |---|---|
-| hello: implement → gate (baseline, fix loop) → report → run branch push | implement on a multi-repo workspace (EFH) |
-| doctor + `--gates` on all 5 EFH projects | triage, review, capture in a real run |
-| investigate on EFH with 6 models, escalation + answer flow | auto-merge; mail; server mode end to end; Codemagic |
-| core in production (draft API, golden payload tests) | deepen/ensemble investigate (not built) |
+| investigate (6 models), classifier (0 unnecessary escalations since build 1) | capture step in a real run |
+| two-phase derive (Opus, DeepSeek), open questions, fit check | auto-merge, server mode, mail, Codemagic |
+| implement plan + derive, completeness check (never fired, no quiet truncation seen), scoped commits, deleteFiles | review on a non-Claude model |
+| baseline gates with full-output parsing, blast radius into app/web | sliced review (not built) |
+| triage self-heal | fallback chains (manual `reroute_wp` only) |
+| review coverage, review_red fix/accept/stop, convergent re-review | |
+| call_failure retry/reroute/reroute_wp, rescue (1 success on DeepSeek, 3 needed Kimi) | |
+| decision kinds, answers as decisions, profiles, failed-call pricing | |
 
 ---
 
-## 10. Investigate benchmark (EFH delete/move, n = 1 per model)
+## 12. Lessons (keep)
 
-| Model | Cost | Time | Verdict |
-|---|---|---|---|
-| Claude Opus 5.5 | $1.00 | 1.8 min | A−: best measurement plan and decision framing, fastest; skipped some files |
-| DeepSeek v4.1 flash | $0.43 | 5.8 min | A: most implementation-ready; ghost-conversation find |
-| Kimi k3 | $2.23 | 19.5 min | A: deepest mechanisms (cache resurrection, mirrors); slowest, most expensive |
-| DeepSeek v4 pro | $1.05 | 2.3 min | A−: complete cited inventory |
-| Qwen 3.8 | $0.98 | 4.4 min | A−: broad, strong cross-session reasoning |
-| Gemini 3.8 flash | $0.37 | 2.4 min | B: correct but shallow (synthesis, not reading, is the gap) |
-
-Learnings:
-- Externalized retrieval makes investigate **correct** on any model and **deep** on
-  good models. Depth tracked output volume, except for Claude.
-- Strong models have different blind spots. Two dossiers contradicted each other
-  with citations, so merging needs a verification step.
-- Default routing for investigate: Claude; DeepSeek flash as the cheap vendor-independent option.
-
----
-
-## 11. Lessons from building Gantry (keep)
-
-1. Stream "done" must be captured at listen time (ShellRunner drain bug: 3 s per command).
-2. fvm parses pubspec.yaml itself: one YAML indentation error kills every fvm command.
-3. With `pubspec_overrides.yaml` the lock flips path↔git. Every resolve outside the Mac
-   must re-resolve with credentials (Docker: secret on BOTH `pub get` steps, no `--offline`).
-4. Environment differences produce false reds (doctor sibling layout, inherited PATH,
-   global git config). Checks must reproduce the run's environment.
-5. `pathDirs` entries are folders; `*Env` values are names. Both mistakes happened.
-6. `export` lives per shell; keys belong in the Keychain + `~/.zshrc`.
-7. Self-written tests can assert the wrong thing (flaky tail test). Red-first applies to tests too.
-8. Never `<variable>` in Dart doc comments (`unintended_html_in_doc_comment`); use backticks.
-9. Repo transfers to the org migrate Actions secrets with a delay. Wait before re-creating them.
+1. Stream "done" must be captured at listen time (ShellRunner drain bug).
+2. fvm parses pubspec.yaml itself: one YAML error kills every fvm command.
+3. With `pubspec_overrides.yaml` the lock flips path↔git; commit the git-resolved lock.
+4. Checks must reproduce the run's environment (sibling layout, PATH, git config).
+5. `pathDirs` are folders; `*Env` values are names.
+6. A new test counts only after it was red once (L40); self-written tests can assert the wrong thing.
+7. Never `<identifier>` in Dart doc comments; use backticks.
+8. An oracle that parses a truncated log is blind exactly when work grows: parse full output, store the tail.
+9. A red baseline must be visible before a run (doctor runs every gate level).
+10. Measure before claiming: check gate reports before calling a gate blind.
+11. Unit tests prove parts, not wiring: every new state mutation needs a production call site and an engine-path test.
+12. Review finds what gates cannot (credential leaks, tautological guards, untested wiring) and its verdict must fail on majors.
+13. A re-review is a fresh draw: bound it to follow-ups and the fix diff.
+14. Open trade-offs in a spec make flash models spiral; resolve them before the call.
+15. Code facts in knowledge go stale on merge; knowledge holds lessons, decisions and external facts only.
+16. Whole-file writes make file size the cost driver; big files need budgets.

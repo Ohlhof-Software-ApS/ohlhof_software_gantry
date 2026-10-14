@@ -1,69 +1,75 @@
 # ROADMAP.md — Gantry
 
-Stand: 2026-10-11 · v1 built (WP1-15) · core v0.1.2 in production via draft API ·
-Gantry used locally on the Mac only. GANTRY.md = how it works; this file = what's next.
+Stand: 2026-10-14 · v1.3 (builds 0, 1, 1b, 2a, 2b-1) on core v0.1.5 · building runs on
+Lyceum (DeepSeek flash + Kimi fallback), review on Claude. GANTRY.md = how it works.
 
-Legend: ⬜ open · 🔶 in progress · ✅ done · 🅿️ parked · 🔬 experiment
+Legend: ⬜ open · 🔶 in progress · ✅ done · 🅿️ parked
 
-## Now — close v1 (small)
-- ⬜ Fix `run:` in `delete-move-investigate-gemini.run.yaml` (still says kimi)
-- ⬜ Core CHANGELOG: add 0.1.1 (ShellRunner drain fix) and 0.1.2
-- ⬜ Delete `w0b-core` branch in the API; delete local `.core_read_token`
-- ⬜ Push `gantry_workspaces` to the org (private) if not done
-- ⬜ Compile `build/gantry` + shell alias (GANTRY.md §3)
-- ⬜ `benchmarks/efh-delete-move/expected.md` in gantry_workspaces: union checklist,
-  cost table, "disputed" section (app dedup across folders, draft handover, trash in app folder set)
-- 🔬 optional: mail test (hello run with `notify: [done, failed]`)
+Backlog filter (pragmatism): add a mechanism only if a failure (a) kills or stalls runs,
+(b) costs repeated human time, or (c) repeats across models and would escape manual QA.
 
-## Next — core risk a1, second half: implement on EFH
-1. ⬜ EFH sparring: Lab task `capture-mail-actions` (self-sent test message only, pinned
-   recipient, counts before/after, detail URL after move, outgoing message, bogus id,
-   grep `nachrichten.js` first, CSRF/hidden fields)
-2. ⬜ Run it by hand; commit sanitized fixtures to `efh_campus_core/test/fixtures/` and
-   measured facts to SHAPER.md §6
-3. ⬜ Decisions (proposed): delete = move to trash only; reading pane only; eviction inside
-   the gateway (memory + disk); no delete in chat; ChatThreadPage must survive an emptied thread
-4. ⬜ Investigate-only rerun (Claude) on the committed state → `plan.json` in sparring
-5. ⬜ Gantry run: investigate → implement (plan) → gate (blast radius into app) → triage →
-   review → report, `merge: manual`
-6. ⬜ Review the branch, device-test, REPORT.md into sparring; promote lessons
+## Now (small, manual)
+- ⬜ Commit the Claude profile in machine.yaml (implement 48k, per GANTRY.md §4.1)
+- ⬜ EFH SHAPER.md §3: Gantry replaces Shaper as the implementation tool; point to GANTRY.md
+- ⬜ Decide: merge one benchmark branch into EFH `main` or keep EFH frozen (frozen so far)
+- ⬜ Optional cleanup of old `gantry/*` branches in local repos and the repo cache
 
-Small fixes worth doing before step 5 (one Mega Shaper or Gantry run):
-- ⬜ `run`/`resume` refuse to start when a routed provider has no key
-- ⬜ Heartbeat line during long AI calls (`onDelta`)
-- ⬜ Doc-comment rule (`<x>` → backticks) into `kGantryPreamble`
-- ⬜ `captures/` readable by investigate (pseudo-project, read-only)
-- ⬜ REPORT: show red-first results; count unique files written
+## 2b-2 — Lyceum autopilot and review flight modes (next)
+- ⬜ **Fallback chains** per role: `routing.fallback.implement: [lyceum:moonshotai/kimi-k3, ...]`,
+  applied per WP on call_failure or failed rescue part; escalate only when exhausted;
+  REPORT lists which WPs needed which model
+- ⬜ **Rescue v2**: every part green on its own (no "red until remainder"); narrow context
+  (owned files + direct imports + approach + dossier summary); split by concern, not by
+  file; optional rescue by the next model in the chain as scaffold builder
+- ⬜ **Ownership rule in derive**: WPs own the tests/helpers asserting behaviour they change,
+  or list them as `mayTouch`; ownership doubts become open questions
+- ⬜ Open-question recommendations checked against decisions ("⚠ conflicts with [id]")
+- ⬜ call_failure inside a WP recommends `reroute_wp`
+- ⬜ **Review flight modes**: Full / Sliced (one mapper per decision: covering WPs, changed
+  files, their tests, importers; plus a seam mapper) / Instruments (deterministic checks
+  only) / Manual (checklist in REPORT). Mode chosen by measured fit, declared in verdict
+  and REPORT §2. Sliced makes non-Claude review possible.
+- ⬜ Manual-task dedupe: drop "none"/"None" entries
 
-## v1.1 — investigate quality (data-backed)
-- ⬜ Scratchpad / compact dossier memory that survives history collapse
-- ⬜ Dossier honesty check (high relevance ⇒ actually read; no directory entries)
-- ⬜ `outOfScopeNeeded` output field (scope suggestions)
-- ⬜ Critic pass ("what breaks after this that you haven't checked?")
-- ⬜ Verifier/contradiction pass for assumed and conflicting facts
-- 🔬 3× DeepSeek flash on the benchmark (variance; does the union beat Claude?)
-- 🅿️ `mode: deepen` (lens passes, saturation) and `mode: ensemble`
+## 2b-3 — Large intents
+- ⬜ Split-as-escalation: oversized intent → "do slice A now, park B and C (integration +
+  original-intent check) in `backlog.yaml`"; later slices re-planned from the merged state
+- ⬜ Fit escalation offers `split` (apply the proposal) besides proceed/abort
 
-## v1.1 — operations
-- ⬜ doctor: pathDirs entry is a file → FAIL; duplicate origin URLs → WARN;
-  path dep folder ≠ project name → WARN
-- ⬜ Cost estimate from actual snapshot size
-- ⬜ Credentials pattern for Lab captures (absolute accounts path, documented in GANTRY.md)
+## 2c — Structure by measurement (off by default)
+- ⬜ Module budgets in workspace.yaml (`modules:` path, budget 150k tokens, public surface);
+  doctor/preflight measure; extraction escalation at the limit
+- ⬜ File budgets (warn above ~40k chars; next touching WP may split along sections)
+- ⬜ Dogfood: split Gantry into a pub workspace (config, engine, context, steps, cli)
+- 🅿️ Edit mode (search/replace) for large files, only if file budgets are not enough
 
-## Later — blocks needing their own sparring session
-- ⬜ **Codemagic + deployment + infrastructure** (trigger: Gantry should run remotely or the
-  public PoC gets concrete):
-  - verify Codemagic API fields against current docs; `gantry-gate` workflow in the app repo
-  - multi-repo path-dep question for Codemagic (it clones one repo)
-  - Gantry Dockerfile: secret on both `pub get` steps; git-capable runtime
-  - hypothesis: Gantry server on its own box (it runs AI-written code), not on the prod API box
-  - backup restore gate (see OPEN-THOUGHTS)
-- ⬜ **Campaign mode** (queue of dependent runs): needs GitHub remotes for auto-merge,
-  run dependencies, "stop chain on red" rule
-- 🅿️ Client-facing interface (David) — only after Gantry works well for Frank
+## 2d — Independence from chat quality
+- ⬜ Cold critique before flight: context-free model checks intent vs. decisions vs.
+  dossier; flags conflicts, gaps, bundled decisions
+- ⬜ `gantry draft "<prose>"` → run file with intent, decisions, open questions
+- ⬜ Bounded tiered surface map for implement/derive (35 full files per WP today)
+- ⬜ Parallel derive details calls (speed, after reliability)
+
+## Core
+- ⬜ Reasoning-without-content watchdog (abort spirals before the 65k cap) — only if
+  fallback chains leave real time waste
+- ⬜ Verify Claude/Gemini truncation shapes against a real cap hit
+
+## Later — own sparring sessions
+- ⬜ Codemagic + deployment + infrastructure (separate box for Gantry, backup restore gate)
+- ⬜ Campaign mode (queue of dependent runs, auto-merge with GitHub remotes)
+- ⬜ Prod flow: client bug report → reproducing test → fix → Frank approves
+- 🅿️ Client-facing interface (David) — after CLI + sparring mode is stable
 
 ## Done log
-- ✅ 2026-10-09..11 WP1-15: core extracted, Gantry engine/steps/server/runners built,
-  draft API migrated (golden payload tests), deployed to production
-- ✅ Investigate benchmark on EFH with 6 models (GANTRY.md §10)
-- ✅ doctor `--gates` sibling layout; ShellRunner drain fix (core v0.1.1+)
+- ✅ 2026-10-09..11 v1: core extracted, engine/steps/server/runners, draft API migrated
+- ✅ 2026-10-12/13 Phase A on EFH: investigate lazy vs scoped, full run Opus/Kimi/DeepSeek
+- ✅ build 0: honest test gates (summary parser, count check, doctor runs unit)
+- ✅ build 1 + 1b: never die on one call, binding decisions, traceability, review_red,
+  unmeasured classifier, scoped commits, full-output gates, honest REPORT
+- ✅ core v0.1.5: OUTPUT_TRUNCATED, stream watchdog, extraBody
+- ✅ build 2a: profiles, two-phase derive, output estimate, completeness, fix sizing,
+  convergent re-review, decision kinds, §10 filter
+- ✅ build 2b-1: rescue, reroute_wp, open questions, exemplar-first, pragmatism rule,
+  trigger fix, decision-granularity warning
+- ✅ EFH benchmark: DeepSeek + Kimi built the full task, Opus judged: 5/5 covered
