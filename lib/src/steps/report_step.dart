@@ -56,6 +56,12 @@ abstract final class ReportBuilder {
 
   static final RegExp _workspaceCitation = RegExp(r'(^|[\s,;(])[A-Za-z0-9_.-]+/[^\s,;:]+:\d+');
 
+  static final RegExp _codeSegment = RegExp(r'(^|[^A-Za-z0-9_])(lib|test|src)/');
+
+  static final RegExp _lineRef = RegExp(r':\d+');
+
+  static const List<String> _codeMarkers = ['grep', 'surface map', 'knowledge §'];
+
   /// The status the run will end with as far as known while the report
   /// step runs (the merge hook rewrites it with the final status).
   static String provisionalStatus(StepContext ctx) => provisional(ctx).status.jsonName;
@@ -75,6 +81,23 @@ abstract final class ReportBuilder {
 
   /// True when [source] looks like a workspace code citation (`project/path:line`).
   static bool looksLikeWorkspacePath(String source) => _workspaceCitation.hasMatch(source.trim());
+
+  /// True when [text] (a proposal's source and text) is a code fact: it names a workspace project of
+  /// [projects], a lib/, test/ or src/ path segment, a colon line reference, grep, the surface map or a
+  /// knowledge section reference; such facts go stale the moment the branch merges.
+  static bool isCodeFact(String text, {Iterable<String> projects = const []}) {
+    final t = text.trim();
+    if (t.isEmpty) return false;
+    if (looksLikeWorkspacePath(t) || _codeSegment.hasMatch(t) || _lineRef.hasMatch(t)) return true;
+    final lower = t.toLowerCase();
+    if (_codeMarkers.any(lower.contains)) return true;
+    for (final p in projects) {
+      final name = p.trim();
+      if (name.isEmpty) continue;
+      if (RegExp('(^|[^A-Za-z0-9_])${RegExp.escape(name)}([^A-Za-z0-9_]|\$)').hasMatch(t)) return true;
+    }
+    return false;
+  }
 
   static PlanConfig? _planOf(StepContext ctx) {
     final bundled = ctx.bundle.plan;
@@ -558,20 +581,26 @@ abstract final class ReportBuilder {
       ..writeln()
       ..writeln('## 10. Proposed knowledge updates')
       ..writeln();
+    final projects = ctx.bundle.workspace.projectNames;
     final proposals = _list(bb['knowledgeProposals']);
     final kept = <String>[];
     var droppedFacts = 0;
     for (final p in proposals) {
       if (p is Map) {
         final source = '${p['source'] ?? ''}';
+        final text = '${p['text'] ?? p['proposal'] ?? ''}';
         final lesson = source == 'review' || p['kind'] == 'lesson';
-        if (!lesson && looksLikeWorkspacePath(source)) {
+        if (!lesson && isCodeFact('$source\n$text', projects: projects)) {
           droppedFacts++;
           continue;
         }
         final file = '${p['file'] ?? ''}';
-        kept.add('- ${file.isEmpty ? '' : '$file: '}${p['text'] ?? p['proposal'] ?? p}');
+        kept.add('- ${file.isEmpty ? '' : '$file: '}${text.isEmpty ? p : text}');
       } else {
+        if (isCodeFact('$p', projects: projects)) {
+          droppedFacts++;
+          continue;
+        }
         kept.add('- $p');
       }
     }
@@ -585,7 +614,9 @@ abstract final class ReportBuilder {
     if (droppedFacts > 0) {
       sb
         ..writeln()
-        ..writeln('($droppedFacts code fact(s) with a workspace path:line source left out - they live in the dossier, not in the knowledge)');
+        ..writeln(
+          '($droppedFacts code fact(s) left out - they cite workspace code and go stale on merge; they live in the dossier, not in the knowledge)',
+        );
     }
 
     // 11. Pointers
