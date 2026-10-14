@@ -14,6 +14,12 @@ DateTime? _dateOf(Object? v) => v == null ? null : DateTime.tryParse('$v')?.toUt
 
 String? _strOrNull(Object? v) => v == null || '$v'.isEmpty ? null : '$v';
 
+Map<String, String> _labelsOf(Object? raw) => {
+  if (raw is Map)
+    for (final e in raw.entries)
+      if (e.value != null) '${e.key}': '${e.value}',
+};
+
 /// The lifecycle status of a run.
 enum RunStatus {
   /// Prepared, not executing yet.
@@ -129,9 +135,13 @@ class RunState {
     this.activeMillis = 0,
     List<String>? estimateNotes,
     List<RunDecision>? decisions,
+    Map<String, String>? routeOverrides,
+    Map<String, String>? wpRouteOverrides,
   }) : stepResults = stepResults ?? <StepResult>[],
        estimateNotes = estimateNotes ?? <String>[],
-       decisions = decisions ?? <RunDecision>[];
+       decisions = decisions ?? <RunDecision>[],
+       routeOverrides = routeOverrides ?? <String, String>{},
+       wpRouteOverrides = wpRouteOverrides ?? <String, String>{};
 
   /// A fresh queued state; [decisions] are the run file decisions.
   factory RunState.fresh({
@@ -202,6 +212,12 @@ class RunState {
   /// Persisted run decisions: run file decisions plus decisions recorded from answers, in order.
   final List<RunDecision> decisions;
 
+  /// Run-wide routing overrides from call_failure answers (role to `providerId:model`).
+  final Map<String, String> routeOverrides;
+
+  /// WP-scoped routing overrides from call_failure answers (`role#wp` to `providerId:model`).
+  final Map<String, String> wpRouteOverrides;
+
   /// Parses state.json.
   factory RunState.fromJson(Map<String, dynamic> json) {
     final now = DateTime.now().toUtc();
@@ -235,10 +251,12 @@ class RunState {
           for (final d in rawDecisions)
             if (d is Map) RunDecision.fromJson(Map<String, dynamic>.from(d)),
       ],
+      routeOverrides: _labelsOf(json['routeOverrides']),
+      wpRouteOverrides: _labelsOf(json['wpRouteOverrides']),
     );
   }
 
-  /// JSON representation (state.json).
+  /// JSON representation (state.json); the routing override keys only appear when set.
   Map<String, Object?> toJson() => {
     'runId': runId,
     'status': status.jsonName,
@@ -255,6 +273,8 @@ class RunState {
     'activeMillis': activeMillis,
     'estimateNotes': estimateNotes,
     'decisions': [for (final d in decisions) d.toJson()],
+    if (routeOverrides.isNotEmpty) 'routeOverrides': Map<String, String>.of(routeOverrides),
+    if (wpRouteOverrides.isNotEmpty) 'wpRouteOverrides': Map<String, String>.of(wpRouteOverrides),
   };
 
   /// Replaces (or adds) the result of step [StepResult.index].

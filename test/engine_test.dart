@@ -186,6 +186,21 @@ _FnStep _aiStep(String type, {String input = 'What exists?'}) => _FnStep(type, (
 
 _FnStep _okStep(String type) => _FnStep(type, (_) async => const StepOutcome.succeeded());
 
+/// A step that runs implement calls tagged WP 1 attempt 1, WP 1 attempt 2 and WP 2 attempt 1, recording the answers.
+_FnStep _wpCallsStep(List<String> seen) => _FnStep('investigate', (ctx) async {
+  final runner = ctx.stageRunner('implement');
+  for (final t in const [(1, 1), (1, 2), (2, 1)]) {
+    final r = await runner.execute(
+      stage: 'implement',
+      part: _Part(),
+      input: 'WP ${t.$1} attempt ${t.$2}',
+      tags: {'wp': t.$1, 'attempt': t.$2},
+    );
+    seen.add('${r.json['summary']}');
+  }
+  return const StepOutcome.succeeded();
+});
+
 List<String> _types(RunFolder folder) => [
   for (final e in folder.readEvents())
     if (e.type != RunEventType.info && e.type != RunEventType.warning) e.type,
@@ -216,6 +231,14 @@ Future<Escalation> _answerNext(
   });
   store.writeAnswer(EscalationAnswer(escalationId: escalation.id, optionId: optionId, text: text, at: DateTime.now()));
   return escalation;
+}
+
+void _resetForResume(RunFolder folder) {
+  final state = folder.readState()!;
+  state.currentStepIndex = 0;
+  state.stepResults.clear();
+  state.status = RunStatus.interrupted;
+  folder.writeState(state);
 }
 
 void main() {
@@ -681,7 +704,7 @@ void main() {
 
     final escalation = await _answerNext(folder, EscalationClass.callFailure, 'abort');
     expect(escalation.recommendation, 'reroute');
-    expect(escalation.options.map((o) => o.id), ['retry', 'reroute', 'abort']);
+    expect(escalation.options.map((o) => o.id), ['retry', 'reroute', 'reroute_wp', 'abort']);
     expect(escalation.step, 'investigate');
     expect(escalation.context, contains('input 1000, output 128000'));
     expect(escalation.context, isNot(contains('v0.1.')));
@@ -826,12 +849,10 @@ void main() {
     expect(backup.requests.single.maxTokens, 128000);
     expect(folder.readArtifacts()['dossier'], 'rerouted');
     expect(folder.readRoutingOverrides(), {'investigate': 'backup:gpt-5'});
+    expect(folder.readState()!.routeOverrides, {'investigate': 'backup:gpt-5'});
+    expect(folder.readState()!.wpRouteOverrides, isEmpty);
 
-    final state = folder.readState()!;
-    state.currentStepIndex = 0;
-    state.stepResults.clear();
-    state.status = RunStatus.interrupted;
-    folder.writeState(state);
+    _resetForResume(folder);
 
     final reopened = await RunFolder.open(fx.home, folder.runId);
     final claude2 = FakeProvider('claude', const []);
@@ -848,6 +869,125 @@ void main() {
     expect(claude2.requests, isEmpty);
     expect(backup2.requests.single.model, 'gpt-5');
     expect(reopened.readArtifacts()['dossier'], 'again');
+  });
+
+  test('reroute_wp moves only the failing WP (all its attempts), the next WP keeps its route, also after resume', () async {
+    final bundle = await fx.load();
+    final claude = FakeProvider('claude', [
+      BadRequestException('invalid request'),
+      {'summary': 'wp2 on claude'},
+    ]);
+    final backup = FakeProvider('backup', [
+      {'summary': 'wp1 a1 on backup'},
+      {'summary': 'wp1 a2 on backup'},
+    ]);
+    final seen = <String>[];
+    final engine = _engine(
+      bundle,
+      [_wpCallsStep(seen), _okStep('triage')],
+      provider: claude,
+      extraProviders: {'backup': backup},
+    );
+    final folder = await engine.prepare(fx.home);
+    final running = engine.execute(folder);
+
+    final escalation = await _answerNext(folder, EscalationClass.callFailure, 'reroute_wp', text: 'backup:gpt-5');
+    expect(escalation.options.map((o) => o.id), contains('reroute_wp'));
+    expect(escalation.context, contains('Work package: 1'));
+    expect(escalation.context, contains('reroute_wp'));
+    expect(escalation.question, contains('WP 1'));
+    expect(await running, RunStatus.succeeded);
+
+    expect(seen, ['wp1 a1 on backup', 'wp1 a2 on backup', 'wp2 on claude']);
+    expect(claude.requests, hasLength(2));
+    expect(backup.requests.map((r) => r.model), ['gpt-5', 'gpt-5']);
+    expect(folder.readRoutingOverrides(), isEmpty);
+    final state = folder.readState()!;
+    expect(state.routeOverrides, isEmpty);
+    expect(state.wpRouteOverrides, {'implement#1': 'backup:gpt-5'});
+
+    _resetForResume(folder);
+    final reopened = await RunFolder.open(fx.home, folder.runId);
+    final claude2 = FakeProvider('claude', [
+      {'summary': 'wp2 again on claude'},
+    ]);
+    final backup2 = FakeProvider('backup', [
+      {'summary': 'wp1 a1 again'},
+      {'summary': 'wp1 a2 again'},
+    ]);
+    final seen2 = <String>[];
+    final resumed = _engine(
+      bundle,
+      [_wpCallsStep(seen2), _okStep('triage')],
+      provider: claude2,
+      extraProviders: {'backup': backup2},
+    );
+    expect(await resumed.execute(reopened), RunStatus.succeeded);
+    expect(seen2, ['wp1 a1 again', 'wp1 a2 again', 'wp2 again on claude']);
+    expect(claude2.requests, hasLength(1));
+    expect(backup2.requests, hasLength(2));
+    expect(EscalationStore(reopened).list(), hasLength(1));
+  });
+
+  test('reroute_wp outside a work package reroutes the repeated call only', () async {
+    final bundle = await fx.load();
+    final claude = FakeProvider('claude', [
+      BadRequestException('invalid request'),
+      {'summary': 'second on claude'},
+    ]);
+    final backup = FakeProvider('backup', [
+      {'summary': 'first on backup'},
+    ]);
+    final seen = <String>[];
+    final step = _FnStep('investigate', (ctx) async {
+      for (var i = 0; i < 2; i++) {
+        final r = await ctx.stageRunner('investigate').execute(stage: 'investigate', part: _Part(), input: 'call $i');
+        seen.add('${r.json['summary']}');
+      }
+      return const StepOutcome.succeeded();
+    });
+    final engine = _engine(bundle, [step, _okStep('triage')], provider: claude, extraProviders: {'backup': backup});
+    final folder = await engine.prepare(fx.home);
+    final running = engine.execute(folder);
+
+    final escalation = await _answerNext(folder, EscalationClass.callFailure, 'reroute_wp', text: 'backup:gpt-5');
+    expect(escalation.context, contains('repeated call only'));
+    expect(await running, RunStatus.succeeded);
+
+    expect(seen, ['first on backup', 'second on claude']);
+    expect(backup.requests.single.model, 'gpt-5');
+    expect(folder.readRoutingOverrides(), isEmpty);
+    expect(folder.readState()!.wpRouteOverrides, isEmpty);
+    expect(folder.readState()!.routeOverrides, isEmpty);
+  });
+
+  test('RunStageResolver looks up the WP override, then the run override, then the routing', () async {
+    final bundle = await fx.load();
+    final resolver = RunStageResolver(bundle.run.routing, bundle.machine);
+    resolver.setWpOverride(const RouteSpec(role: 'implement', providerId: 'backup', model: 'gpt-5'), 2);
+    expect(resolver.routeFor('implement', wp: 2)!.label, 'backup:gpt-5');
+    expect(resolver.routeFor('implement', wp: 3)!.label, 'claude:claude-opus-5-5');
+    expect(resolver.routeFor('implement')!.label, 'claude:claude-opus-5-5');
+    expect(resolver.routeFor('review', wp: 2)!.label, 'claude:claude-opus-5-5');
+    expect(resolver.configFor('implement', wp: 2).providerId, 'backup');
+
+    resolver.setOverride(const RouteSpec(role: 'implement', providerId: 'backup', model: 'gpt-4'));
+    expect(resolver.routeFor('implement', wp: 3)!.label, 'backup:gpt-4');
+    expect(resolver.routeFor('implement', wp: 2)!.label, 'backup:gpt-5');
+    expect(resolver.wpOverrideLabels, {'implement#2': 'backup:gpt-5'});
+
+    final restored = RunStageResolver.wpOverridesFromLabels({
+      'implement#2': 'backup:gpt-5',
+      'broken': 'backup:gpt-5',
+      'implement#x': 'backup:gpt-5',
+    });
+    expect(restored.keys, ['implement#2']);
+    expect(restored['implement#2']!.role, 'implement');
+
+    final seeded = RunStageResolver(bundle.run.routing, bundle.machine)
+      ..seedLabels(run: {'review': 'backup:gpt-4'}, wp: {'implement#1': 'backup:gpt-5'});
+    expect(seeded.routeFor('review')!.label, 'backup:gpt-4');
+    expect(seeded.routeFor('implement', wp: 1)!.label, 'backup:gpt-5');
   });
 
   test('a failing review-mapper call escalates call_failure instead of failing directly', () async {

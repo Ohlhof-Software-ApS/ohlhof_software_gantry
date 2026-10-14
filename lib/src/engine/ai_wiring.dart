@@ -146,13 +146,22 @@ Map<String, StructuredProvider> withRouteProviderAliases(
 }
 
 /// Resolves a role to provider/model/maxTokens/extraBody from the run's routing
-/// (`overrides[role] ?? routing[role] ?? routing.default`) and the machine's model profiles.
+/// (`wpOverrides[role#wp] ?? overrides[role] ?? routing[role] ?? routing.default`)
+/// and the machine's model profiles.
 class RunStageResolver implements StageConfigResolver {
-  /// Creates a resolver; [overrides] are per-run reroutes from call_failure answers.
-  RunStageResolver(this.routing, this.machine, {Map<String, RouteSpec>? overrides})
-    : overrides = overrides ?? <String, RouteSpec>{};
+  /// Creates a resolver; [overrides] are run-wide reroutes, [wpOverrides] WP-scoped reroutes from call_failure answers.
+  RunStageResolver(
+    this.routing,
+    this.machine, {
+    Map<String, RouteSpec>? overrides,
+    Map<String, RouteSpec>? wpOverrides,
+  }) : overrides = overrides ?? <String, RouteSpec>{},
+       wpOverrides = wpOverrides ?? <String, RouteSpec>{};
 
   static final RegExp _routePattern = RegExp(r'([A-Za-z0-9._-]+):(\S+)');
+
+  /// Separator between role and WP index in a WP override key (`implement#3`).
+  static const String wpKeySeparator = '#';
 
   /// Role -> route of the run file.
   final Map<String, RouteSpec> routing;
@@ -163,14 +172,32 @@ class RunStageResolver implements StageConfigResolver {
   /// Role -> route chosen by a human for the rest of the run (mutable).
   final Map<String, RouteSpec> overrides;
 
-  /// The route of [role]: an override first, then the run file, then `default`.
-  RouteSpec? routeFor(String role) => overrides[role] ?? routing[role] ?? routing['default'];
+  /// `role#wp` -> route chosen by a human for one work package only (mutable).
+  final Map<String, RouteSpec> wpOverrides;
+
+  /// The WP override key of [role] and work package [wp] (`role#wp`).
+  static String wpKey(String role, int wp) => '$role$wpKeySeparator$wp';
+
+  /// The route of [role]: the override of work package [wp] first, then the run-wide override, the run file, `default`.
+  RouteSpec? routeFor(String role, {int? wp}) {
+    if (wp != null) {
+      final scoped = wpOverrides[wpKey(role, wp)];
+      if (scoped != null) return scoped;
+    }
+    return overrides[role] ?? routing[role] ?? routing['default'];
+  }
 
   /// Switches [RouteSpec.role] to [route] for the rest of the run.
   void setOverride(RouteSpec route) => overrides[route.role] = route;
 
+  /// Switches [RouteSpec.role] to [route] for work package [wp] only.
+  void setWpOverride(RouteSpec route, int wp) => wpOverrides[wpKey(route.role, wp)] = route;
+
   /// The overrides as role -> `providerId:model` (persisted in the run folder).
   Map<String, String> get overrideLabels => {for (final e in overrides.entries) e.key: e.value.label};
+
+  /// The WP overrides as `role#wp` -> `providerId:model` (persisted in the run state).
+  Map<String, String> get wpOverrideLabels => {for (final e in wpOverrides.entries) e.key: e.value.label};
 
   /// The first `providerId:model` token of [text] as a route of [role], or null.
   static RouteSpec? parseRoute(String role, String text) {
@@ -189,22 +216,47 @@ class RunStageResolver implements StageConfigResolver {
     return out;
   }
 
-  /// The stage config of routing [role]: the provider key of the route (its
-  /// route-specific instance when an exact-route profile sets a watchdog),
-  /// maxTokens from the route profile's maxOutputTokens (else the
-  /// provider-kind default), extraBody from the profile for [profileRole]
-  /// (default: [role]; role entry merged over default); throws StateError
-  /// without a route.
-  StageConfig configFor(String role, {String? profileRole}) {
-    final route = routeFor(role);
-    if (route == null) {
+  /// Parses persisted `role#wp` -> `providerId:model` labels (invalid keys or routes are dropped).
+  static Map<String, RouteSpec> wpOverridesFromLabels(Map<String, String> labels) {
+    final out = <String, RouteSpec>{};
+    for (final e in labels.entries) {
+      final idx = e.key.lastIndexOf(wpKeySeparator);
+      if (idx <= 0) continue;
+      final role = e.key.substring(0, idx).trim();
+      final wp = int.tryParse(e.key.substring(idx + 1).trim());
+      if (role.isEmpty || wp == null) continue;
+      final route = parseRoute(role, e.value);
+      if (route != null) out[wpKey(role, wp)] = route;
+    }
+    return out;
+  }
+
+  /// Adds persisted [run] and [wp] labels that are not known yet (live overrides win).
+  void seedLabels({Map<String, String> run = const {}, Map<String, String> wp = const {}}) {
+    for (final e in overridesFromLabels(run).entries) {
+      overrides.putIfAbsent(e.key, () => e.value);
+    }
+    for (final e in wpOverridesFromLabels(wp).entries) {
+      wpOverrides.putIfAbsent(e.key, () => e.value);
+    }
+  }
+
+  /// The stage config of routing [role] (for work package [wp], or on the
+  /// explicit [route]): the provider key of the route (its route-specific
+  /// instance when an exact-route profile sets a watchdog), maxTokens from
+  /// the route profile's maxOutputTokens (else the provider-kind default),
+  /// extraBody from the profile for [profileRole] (default: [role]; role
+  /// entry merged over default); throws StateError without a route.
+  StageConfig configFor(String role, {String? profileRole, int? wp, RouteSpec? route}) {
+    final resolved = route ?? routeFor(role, wp: wp);
+    if (resolved == null) {
       throw StateError('no route for role "$role" and no default route in the run file');
     }
-    final kind = machine.providers[route.providerId]?.kind;
-    final profile = machine.profileFor(route.label);
+    final kind = machine.providers[resolved.providerId]?.kind;
+    final profile = machine.profileFor(resolved.label);
     return StageConfig(
-      providerId: providerKeyForRoute(machine, route),
-      model: route.model,
+      providerId: providerKeyForRoute(machine, resolved),
+      model: resolved.model,
       maxTokens: profile.maxOutputTokens ?? kDefaultMaxTokensByKind[kind] ?? 0,
       extraBody: profile.extraBodyFor(profileRole ?? role),
     );
@@ -227,12 +279,19 @@ class FixedRoleResolver implements StageConfigResolver {
   /// The role all stages map to.
   final String role;
 
+  /// The work package of the next resolved call (null outside a work package).
+  int? wp;
+
+  /// A route for the next resolved call only (a reroute_wp outside a work package); null uses the routing.
+  RouteSpec? callRoute;
+
   /// The profile role of [stage]: the stage itself for a budget role that is no routing role, else [role].
   String profileRoleFor(String stage) =>
       kBudgetRoles.contains(stage) && !kRoutingRoles.contains(stage) ? stage : role;
 
   @override
-  Future<StageConfig> resolve(String stage) async => inner.configFor(role, profileRole: profileRoleFor(stage));
+  Future<StageConfig> resolve(String stage) async =>
+      inner.configFor(role, profileRole: profileRoleFor(stage), wp: wp, route: callRoute);
 }
 
 /// Size metadata of one request, recorded when the call fails.
@@ -616,6 +675,9 @@ enum CallFailureChoice {
   /// The role switches to a new route for the rest of the run; the call runs again.
   reroute,
 
+  /// Only the current work package (or, outside one, the repeated call) switches to a new route; the call runs again.
+  rerouteWp,
+
   /// The error is rethrown; the step fails as without the escalation.
   abort,
 }
@@ -623,7 +685,9 @@ enum CallFailureChoice {
 /// A StageRunner that turns a finally failed call (non-retryable or after the
 /// core retries) into a call_failure escalation: retry repeats the call,
 /// reroute switches the role's route for the rest of the run (persisted in
-/// the run folder), abort rethrows. RunCancelled always propagates.
+/// the run folder), reroute_wp switches it for the current work package only
+/// (the `wp` call tag; outside a work package for the repeated call only),
+/// abort rethrows. RunCancelled always propagates.
 class CallFailureStageRunner extends StageRunner {
   /// Creates the runner for [role] on the shared [runResolver]; route-specific provider keys missing from [providers] alias the provider-default instance.
   CallFailureStageRunner({
@@ -655,6 +719,11 @@ class CallFailureStageRunner extends StageRunner {
   /// True when the run is cancelled (a failure then propagates unasked).
   final bool Function()? isCancelled;
 
+  /// Called after a reroute or a WP reroute changed the overrides of [runResolver] (the step context persists them in the run state).
+  void Function(RunStageResolver resolver)? onRoutesChanged;
+
+  FixedRoleResolver get _fixed => resolver as FixedRoleResolver;
+
   static const List<String> _contextMarkers = [
     'context length',
     'context_length',
@@ -672,6 +741,15 @@ class CallFailureStageRunner extends StageRunner {
   ];
 
   static const Set<String> _truncationFinishReasons = {'length', 'max_tokens', 'max_output_tokens'};
+
+  /// The work package index of the call [tags] (`wp`), or null outside a work package.
+  static int? wpOf(Map<String, Object?> tags) {
+    final raw = tags['wp'];
+    if (raw == null) return null;
+    if (raw is int) return raw;
+    if (raw is num) return raw.toInt();
+    return int.tryParse('$raw'.trim());
+  }
 
   /// The recommended option for [error]: retry for OUTPUT_DEGENERATE (checked
   /// first), reroute for OUTPUT_TRUNCATED, a truncation finish reason or
@@ -716,8 +794,13 @@ class CallFailureStageRunner extends StageRunner {
       contextSections: contextSections,
       images: images,
     );
+    final wp = wpOf(tags);
+    RouteSpec? callRoute;
     while (true) {
       callSink.prepareRequest(meta);
+      _fixed
+        ..wp = wp
+        ..callRoute = callRoute;
       try {
         return await super.execute(
           stage: stage,
@@ -733,30 +816,39 @@ class CallFailureStageRunner extends StageRunner {
         rethrow;
       } catch (error) {
         if (isCancelled?.call() ?? false) rethrow;
-        final choice = await _decide(stage, error);
-        if (choice == CallFailureChoice.abort) rethrow;
+        final decision = await _decide(stage, error, wp);
+        switch (decision.choice) {
+          case CallFailureChoice.abort:
+            rethrow;
+          case CallFailureChoice.retry:
+            break;
+          case CallFailureChoice.reroute:
+            callRoute = null;
+          case CallFailureChoice.rerouteWp:
+            callRoute = wp == null ? decision.route : null;
+        }
       }
     }
   }
 
-  Future<CallFailureChoice> _decide(String stage, Object error) async {
+  Future<({CallFailureChoice choice, RouteSpec? route})> _decide(String stage, Object error, int? wp) async {
     final failure = callSink.lastFailure;
     final recommendation = recommendationFor(error);
     var note = '';
     while (true) {
-      final answer = await escalate(_escalation(stage, error, failure, recommendation, note));
-      final option = (answer.optionId ?? '').trim().toLowerCase();
+      final answer = await escalate(_escalation(stage, error, failure, recommendation, note, wp));
+      final option = (answer.optionId ?? '').trim().toLowerCase().replaceAll('-', '_');
       final text = answer.text.trim();
       final route = RunStageResolver.parseRoute(role, text);
       final choice = option.isNotEmpty ? option : (route != null ? 'reroute' : text.toLowerCase());
       if (choice == 'retry') {
         _emit(RunEventType.info, {'message': 'call_failure: retrying the $role call', 'role': role, 'stage': stage});
-        return CallFailureChoice.retry;
+        return (choice: CallFailureChoice.retry, route: null);
       }
-      if (choice == 'reroute') {
+      if (choice == 'reroute' || choice == 'reroute_wp') {
         if (route == null) {
-          note = 'The previous answer chose reroute but gave no route ("$text"). Give it as providerId:model.';
-          _emit(RunEventType.warning, {'message': 'call_failure: reroute without a route - asking again', 'role': role});
+          note = 'The previous answer chose $choice but gave no route ("$text"). Give it as providerId:model.';
+          _emit(RunEventType.warning, {'message': 'call_failure: $choice without a route - asking again', 'role': role});
           continue;
         }
         if (!runResolver.machine.providers.containsKey(route.providerId)) {
@@ -770,25 +862,54 @@ class CallFailureStageRunner extends StageRunner {
           });
           continue;
         }
-        runResolver.setOverride(route);
-        callSink.folder.writeRoutingOverrides(runResolver.overrideLabels);
-        _emit(RunEventType.info, {
-          'message': 'call_failure: role $role rerouted to ${route.label} for the rest of the run',
-          'role': role,
-          'route': route.label,
-          'stage': stage,
-        });
-        return CallFailureChoice.reroute;
+        if (choice == 'reroute') {
+          runResolver.setOverride(route);
+          callSink.folder.writeRoutingOverrides(runResolver.overrideLabels);
+          onRoutesChanged?.call(runResolver);
+          _emit(RunEventType.info, {
+            'message': 'call_failure: role $role rerouted to ${route.label} for the rest of the run',
+            'role': role,
+            'route': route.label,
+            'stage': stage,
+          });
+          return (choice: CallFailureChoice.reroute, route: route);
+        }
+        if (wp != null) {
+          runResolver.setWpOverride(route, wp);
+          onRoutesChanged?.call(runResolver);
+          _emit(RunEventType.info, {
+            'message': 'call_failure: role $role rerouted to ${route.label} for WP $wp only',
+            'role': role,
+            'route': route.label,
+            'stage': stage,
+            'wp': wp,
+          });
+        } else {
+          _emit(RunEventType.info, {
+            'message': 'call_failure: the repeated $role call runs on ${route.label} (this call only)',
+            'role': role,
+            'route': route.label,
+            'stage': stage,
+          });
+        }
+        return (choice: CallFailureChoice.rerouteWp, route: route);
       }
       _emit(RunEventType.info, {'message': 'call_failure: abort - the step fails', 'role': role, 'stage': stage});
-      return CallFailureChoice.abort;
+      return (choice: CallFailureChoice.abort, route: null);
     }
   }
 
-  Escalation _escalation(String stage, Object error, CallFailureInfo? failure, String recommendation, String note) {
+  Escalation _escalation(
+    String stage,
+    Object error,
+    CallFailureInfo? failure,
+    String recommendation,
+    String note,
+    int? wp,
+  ) {
     final described = describeCallError(error);
     final message = capText('${described['message'] ?? error}'.replaceAll(RegExp(r'\s+'), ' ').trim(), 300);
-    final routeLabel = failure?.routeLabel ?? runResolver.routeFor(role)?.label ?? '(no route)';
+    final routeLabel = failure?.routeLabel ?? runResolver.routeFor(role, wp: wp)?.label ?? '(no route)';
     final file = failure?.file ?? '(not recorded)';
     final usage = usageOfError(error);
     final usageLine = usage == null
@@ -796,7 +917,9 @@ class CallFailureStageRunner extends StageRunner {
         : 'input ${usage.inputTokens}, output ${usage.outputTokens}, thoughts ${usage.thoughtsTokens} tokens';
     final context = StringBuffer()
       ..writeln('- Step: ${callSink.step}')
-      ..writeln('- Role: $role (stage $stage)')
+      ..writeln('- Role: $role (stage $stage)');
+    if (wp != null) context.writeln('- Work package: $wp');
+    context
       ..writeln('- Route: $routeLabel')
       ..writeln('- Attempts: ${failure?.attempts ?? 0}')
       ..writeln('- Error: ${described['class']} code=${described['detailsCode']} '
@@ -807,8 +930,20 @@ class CallFailureStageRunner extends StageRunner {
       ..writeln('- Usage on failure: $usageLine')
       ..writeln()
       ..writeln('Machine providers: ${runResolver.machine.providers.keys.join(', ')}')
-      ..writeln("Reroute: answer with option `reroute` and the new route as text, e.g. `--text 'providerId:model'`. "
+      ..writeln("Reroute (run-wide): answer with option `reroute` and the new route as text, e.g. `--text 'providerId:model'`. "
           'The role keeps that route for the rest of the run (also after resume).');
+    if (wp != null) {
+      context.writeln(
+        'Reroute this WP: answer with option `reroute_wp` and the new route as text. Only work package $wp '
+        '(all its further attempts and fix rounds) runs on that route, also after resume; '
+        "later work packages keep the role's route.",
+      );
+    } else {
+      context.writeln(
+        'Reroute this call: no work package is involved, so option `reroute_wp` with the new route as text '
+        "reroutes the repeated call only; later calls keep the role's route.",
+      );
+    }
     if (note.isNotEmpty) {
       context
         ..writeln()
@@ -817,10 +952,10 @@ class CallFailureStageRunner extends StageRunner {
     return Escalation(
       escalationClass: EscalationClass.callFailure,
       question:
-          'The $role call of step ${callSink.step} on $routeLabel failed for good: $message. '
-          'Retry, reroute or abort? (failed call: $file)',
+          'The $role call of step ${callSink.step}${wp == null ? '' : ' (WP $wp)'} on $routeLabel failed for good: $message. '
+          'Retry, reroute (run-wide), reroute_wp (this ${wp == null ? 'call' : 'WP'} only) or abort? (failed call: $file)',
       context: context.toString(),
-      options: kCallFailureOptions,
+      options: kCallFailureEscalationOptions,
       recommendation: recommendation,
     );
   }

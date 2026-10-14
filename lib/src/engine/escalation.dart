@@ -36,7 +36,7 @@ abstract final class EscalationClass {
   /// An all-or-nothing merge hit a conflict.
   static const String mergeConflict = 'merge_conflict';
 
-  /// An AI call failed for good (retry, reroute or abort).
+  /// An AI call failed for good (retry, reroute, reroute_wp or abort).
   static const String callFailure = 'call_failure';
 
   /// A review left open findings it fails on (fix, accept or stop).
@@ -88,14 +88,43 @@ class EscalationOption {
   Map<String, Object?> toJson() => {'id': id, 'label': label, 'consequence': consequence};
 }
 
-/// The options of a call_failure escalation; reroute expects the new route as `--text 'providerId:model'`.
+/// The run-wide options of a call_failure escalation (retry, reroute, abort); reroute expects the new route as
+/// `--text 'providerId:model'`. The escalation itself offers [kCallFailureEscalationOptions].
 const List<EscalationOption> kCallFailureOptions = [
   EscalationOption(id: 'retry', label: 'Retry', consequence: 'the same call runs again on the same route'),
   EscalationOption(
     id: 'reroute',
     label: 'Reroute',
-    consequence: "the call runs again on the route given with --text 'providerId:model'",
+    consequence:
+        "the role switches to the route given with --text 'providerId:model' for the rest of the run (also after resume); the call runs again",
   ),
+  EscalationOption(
+    id: 'abort',
+    label: 'Abort',
+    consequence: 'the step fails; remaining steps are skipped (a report step still runs)',
+  ),
+];
+
+/// The WP-scoped reroute option of a call_failure escalation: only the current work package (or, outside one, the
+/// repeated call) runs on the route given with `--text 'providerId:model'`.
+const EscalationOption kCallFailureRerouteWpOption = EscalationOption(
+  id: 'reroute_wp',
+  label: 'Reroute this WP',
+  consequence:
+      "only the current work package (all its further attempts) runs on the route given with --text 'providerId:model'; "
+      'outside a work package only the repeated call; later work packages keep the role route',
+);
+
+/// The options a call_failure escalation offers: retry, reroute (run-wide), reroute_wp (this WP only) and abort.
+const List<EscalationOption> kCallFailureEscalationOptions = [
+  EscalationOption(id: 'retry', label: 'Retry', consequence: 'the same call runs again on the same route'),
+  EscalationOption(
+    id: 'reroute',
+    label: 'Reroute',
+    consequence:
+        "the role switches to the route given with --text 'providerId:model' for the rest of the run (also after resume); the call runs again",
+  ),
+  kCallFailureRerouteWpOption,
   EscalationOption(
     id: 'abort',
     label: 'Abort',
