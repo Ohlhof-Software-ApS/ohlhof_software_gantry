@@ -4,8 +4,10 @@ import 'dart:io';
 
 import 'package:ohlhof_software_ai_core/call.dart';
 import 'package:ohlhof_software_ai_core/failures.dart';
-import 'package:ohlhof_software_ai_core/providers.dart' show StructuredProvider;
+import 'package:ohlhof_software_ai_core/providers.dart'
+    show OpenAiCompatibleProvider, StructuredProvider, kOutputDegenerateCode;
 import 'package:ohlhof_software_ai_core/schema.dart';
+import 'package:ohlhof_software_ai_core/usage.dart' show CallUsage;
 import 'package:ohlhof_software_gantry/gantry.dart';
 import 'package:test/test.dart';
 
@@ -14,7 +16,7 @@ import 'support/fake_provider.dart';
 const _secret = 'sk-ant-test-SECRET-0042';
 const _env = {'GANTRY_TEST_CLAUDE_KEY': _secret};
 
-String _machine(String home) => '''
+String _machine(String home, {String extra = ''}) => '''
 gantry: 0
 name: test-mac
 home: "$home"
@@ -29,6 +31,14 @@ toolchains:
   dart: fvm dart
 prices:
   claude-opus-5-5: {in: 4, out: 20}
+$extra''';
+
+const _profileModels = '''
+models:
+  "claude:claude-opus-5-5":
+    maxOutputTokens: 64000
+    extraBody:
+      default: {temperature: 0.1}
 ''';
 
 const _workspace = '''
@@ -264,10 +274,58 @@ void main() {
     expect(record['model'], 'claude-opus-5-5');
     expect(record['input'], 'What exists?');
     expect(provider.requests.single.maxTokens, 128000);
+    expect(provider.requests.single.extraBody, isNull);
 
     expect(folder.readArtifacts()['dossier'], 'ok');
     expect(File(folder.reportPath).readAsStringSync(), contains('Status: succeeded'));
     expect(notifier.kinds, ['done']);
+  });
+
+  test('a models profile sends its maxOutputTokens and extraBody with the request', () async {
+    fx.write('machine/machine.yaml', _machine('${tmp.path}/home', extra: _profileModels));
+    final bundle = await fx.load();
+    final provider = FakeProvider('claude', [
+      {'summary': 'ok'},
+    ]);
+    final engine = _engine(bundle, [_aiStep('investigate'), _okStep('triage')], provider: provider);
+    final folder = await engine.prepare(fx.home);
+    expect(await engine.execute(folder), RunStatus.succeeded);
+
+    final request = provider.requests.single;
+    expect(request.maxTokens, 64000);
+    expect(request.extraBody, {'temperature': 0.1});
+    final started = folder.readEvents().firstWhere((e) => e.type == RunEventType.callStarted);
+    expect(started.data['maxTokens'], 64000);
+  });
+
+  test('buildProviders passes the provider-default profile watchdog to createProvider', () {
+    final machine = MachineConfig(
+      file: 'machine.yaml',
+      name: 'm',
+      home: '/tmp/gantry-home',
+      providers: const {
+        'lyceum': ProviderSpec(
+          id: 'lyceum',
+          kind: 'openai_compatible',
+          keyEnv: 'GANTRY_TEST_LYCEUM_KEY',
+          baseUrl: 'https://example.invalid/v1',
+        ),
+        'plain': ProviderSpec(
+          id: 'plain',
+          kind: 'openai_compatible',
+          keyEnv: 'GANTRY_TEST_LYCEUM_KEY',
+          baseUrl: 'https://example.invalid/v1',
+        ),
+      },
+      models: const {'lyceum': ModelProfile(key: 'lyceum', watchdog: WatchdogProfile(enabled: false))},
+    );
+    final built = buildProviders(machine, {'GANTRY_TEST_LYCEUM_KEY': 'k-1234567890'});
+    expect(built.warnings, isEmpty);
+    final lyceum = built.providers['lyceum'] as OpenAiCompatibleProvider;
+    expect(lyceum.watchdog, isNotNull);
+    expect(lyceum.watchdog!.enabled, isFalse);
+    final plain = built.providers['plain'] as OpenAiCompatibleProvider;
+    expect(plain.watchdog, isNull);
   });
 
   test('a missing step fails the run; resume continues at currentStepIndex with monotonic seq', () async {
@@ -509,7 +567,7 @@ void main() {
     expect(tripped.data['limitUsd'], 2.0);
   });
 
-  test('a truncated call is recorded as FAILED and escalates; abort fails the step as before', () async {
+  test('a truncated call with usage is recorded as FAILED with usage and cost and recommends reroute', () async {
     final bundle = await fx.load();
     final raw = '${'x' * 5000}{"stop_reason":"max_tokens"}';
     final provider = FakeProvider('claude', [
@@ -520,6 +578,14 @@ void main() {
         failureCategory: AiFailureCategory.parseFailure,
         phase: 'response_parse',
         detailsCode: 'OUTPUT_TRUNCATED',
+        finishReason: 'max_tokens',
+        usage: const CallUsage(
+          provider: 'claude',
+          model: 'claude-opus-5-5',
+          inputTokens: 1000,
+          outputTokens: 128000,
+          durationMs: 5,
+        ),
       ),
     ]);
     final triage = _okStep('triage');
@@ -531,6 +597,8 @@ void main() {
     expect(escalation.recommendation, 'reroute');
     expect(escalation.options.map((o) => o.id), ['retry', 'reroute', 'abort']);
     expect(escalation.step, 'investigate');
+    expect(escalation.context, contains('input 1000, output 128000'));
+    expect(escalation.context, isNot(contains('v0.1.')));
     expect(await running, RunStatus.failed);
     expect(triage.runs, 0);
     expect(provider.requests, hasLength(1));
@@ -541,6 +609,8 @@ void main() {
     );
     final file = failedEvent.data['file'] as String;
     expect(file, 'calls/${failedEvent.seq.toString().padLeft(4, '0')}_investigate_investigate_FAILED.json');
+    expect(failedEvent.data['costUsd'], closeTo(2.564, 1e-9));
+    expect(failedEvent.data['finishReason'], 'max_tokens');
     expect(escalation.question, contains(file));
     expect(escalation.context, contains('OUTPUT_TRUNCATED'));
 
@@ -553,6 +623,7 @@ void main() {
     final error = record['error'] as Map<String, dynamic>;
     expect(error['class'], 'AiApiException');
     expect(error['detailsCode'], 'OUTPUT_TRUNCATED');
+    expect(error['finishReason'], 'max_tokens');
     expect(error['phase'], 'response_parse');
     expect(error['retryable'], isFalse);
     expect(error['failureCategory'], 'parseFailure');
@@ -565,9 +636,60 @@ void main() {
     expect(request['userTokensEstimate'], greaterThan(0));
     expect((record['rawResponseTail'] as String).length, 4000);
     expect(record['rawResponseTail'], endsWith('"max_tokens"}'));
+    final usage = record['usage'] as Map<String, dynamic>;
+    expect(usage['inputTokens'], 1000);
+    expect(usage['outputTokens'], 128000);
+    expect(record['usageNote'], isNull);
+    expect(record['costUsd'], closeTo(2.564, 1e-9));
+    expect(folder.readState()!.spentUsd, closeTo(2.564, 1e-9));
+  });
+
+  test('a degenerate stream without usage recommends retry and notes the missing usage', () async {
+    final bundle = await fx.load();
+    ResponseParseException degenerate() => ResponseParseException(
+      'output degenerated into a repetition loop (stream aborted early)',
+      retryable: true,
+      detailsCode: kOutputDegenerateCode,
+    );
+    final provider = FakeProvider('claude', [degenerate(), degenerate(), degenerate()]);
+    final engine = _engine(bundle, [_aiStep('investigate'), _okStep('triage')], provider: provider);
+    final folder = await engine.prepare(fx.home);
+    final running = engine.execute(folder);
+
+    final escalation = await _answerNext(folder, EscalationClass.callFailure, 'abort');
+    expect(escalation.recommendation, 'retry');
+    expect(escalation.context, contains('Usage on failure: not reported by the provider'));
+    expect(await running, RunStatus.failed);
+    expect(provider.requests, hasLength(3));
+
+    final failedEvent = folder.readEvents().firstWhere(
+      (e) => e.type == RunEventType.callFinished && e.data['ok'] == false,
+    );
+    final record =
+        jsonDecode(File('${folder.path}/${failedEvent.data['file']}').readAsStringSync()) as Map<String, dynamic>;
+    expect(record['attempts'], 3);
+    expect((record['error'] as Map)['detailsCode'], kOutputDegenerateCode);
     expect(record['usage'], isNull);
-    expect(record['usageNote'], 'not exposed by core v0.1.2');
+    expect(record['usageNote'], 'not reported by the provider');
+    expect(record['costUsd'], isNull);
     expect(folder.readState()!.spentUsd, 0);
+  });
+
+  test('recommendationFor follows the core codes', () {
+    String rec(Object e) => CallFailureStageRunner.recommendationFor(e);
+    expect(
+      rec(ResponseParseException('loop - max_tokens truncated text', detailsCode: kOutputDegenerateCode)),
+      'retry',
+    );
+    expect(rec(ResponseParseException('cut', retryable: false, detailsCode: 'OUTPUT_TRUNCATED')), 'reroute');
+    expect(rec(AiApiException(200, 'stopped', finishReason: 'length')), 'reroute');
+    expect(rec(AiApiException(200, 'stopped', finishReason: 'MAX_TOKENS')), 'reroute');
+    expect(rec(BadRequestException('maximum context length exceeded')), 'reroute');
+    expect(rec(NetworkException('socket closed')), 'retry');
+    expect(rec(UnexpectedResponseException(502, 'bad gateway')), 'retry');
+    expect(rec(TimeoutException('slow')), 'retry');
+    expect(rec(BadRequestException('invalid request')), 'abort');
+    expect(rec(UnauthorizedException('nope')), 'abort');
   });
 
   test('retry repeats the same call after a final 5xx failure', () async {

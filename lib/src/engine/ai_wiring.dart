@@ -3,9 +3,10 @@ import 'dart:async';
 import 'package:http/http.dart' as http;
 import 'package:ohlhof_software_ai_core/call.dart';
 import 'package:ohlhof_software_ai_core/failures.dart';
-import 'package:ohlhof_software_ai_core/providers.dart' show StructuredProvider, createProvider;
+import 'package:ohlhof_software_ai_core/providers.dart'
+    show StructuredProvider, createProvider, kOutputDegenerateCode;
 import 'package:ohlhof_software_ai_core/routing.dart';
-import 'package:ohlhof_software_ai_core/usage.dart' show PriceTable;
+import 'package:ohlhof_software_ai_core/usage.dart' show CallUsage, PriceTable;
 
 import '../config/machine_config.dart';
 import '../config/run_config.dart';
@@ -33,16 +34,20 @@ const int kCallSectionCapChars = 100000;
 /// Chars of the raw provider response kept in a FAILED call record (the tail).
 const int kFailedRawTailChars = 4000;
 
-/// Why a FAILED call record carries no usage.
-const String kUsageNotExposedNote = 'not exposed by core v0.1.2';
+/// Why a FAILED call record carries no usage: the provider reported none on the failure.
+const String kUsageNotReportedNote = 'not reported by the provider';
+
+/// Former name of [kUsageNotReportedNote], kept for existing callers.
+const String kUsageNotExposedNote = kUsageNotReportedNote;
 
 /// [text] cut to [maxChars] with a truncation note.
 String capText(String text, int maxChars) =>
     text.length <= maxChars ? text : '${text.substring(0, maxChars)}\n[... truncated ${text.length - maxChars} chars ...]';
 
 /// The providers of [machine] whose API key is set in [env]; providers with
-/// a missing key (or an invalid spec) are omitted with a warning. Keys are
-/// never logged.
+/// a missing key (or an invalid spec) are omitted with a warning. Each
+/// provider gets the watchdog of its provider-default model profile (null
+/// keeps the core default). Keys are never logged.
 ({Map<String, StructuredProvider> providers, List<String> warnings}) buildProviders(
   MachineConfig machine,
   Map<String, String> env, {
@@ -64,6 +69,7 @@ String capText(String text, int maxChars) =>
         baseUrl: spec.baseUrl,
         streaming: spec.streaming,
         httpClient: httpClient,
+        watchdog: machine.models[spec.id]?.streamWatchdog,
       );
     } on ArgumentError catch (error) {
       warnings.add('provider "${spec.id}" omitted: $error');
@@ -72,8 +78,8 @@ String capText(String text, int maxChars) =>
   return (providers: providers, warnings: warnings);
 }
 
-/// Resolves a role to provider/model/maxTokens from the run's routing
-/// (`overrides[role] ?? routing[role] ?? routing.default`).
+/// Resolves a role to provider/model/maxTokens/extraBody from the run's routing
+/// (`overrides[role] ?? routing[role] ?? routing.default`) and the machine's model profiles.
 class RunStageResolver implements StageConfigResolver {
   /// Creates a resolver; [overrides] are per-run reroutes from call_failure answers.
   RunStageResolver(this.routing, this.machine, {Map<String, RouteSpec>? overrides})
@@ -84,7 +90,7 @@ class RunStageResolver implements StageConfigResolver {
   /// Role -> route of the run file.
   final Map<String, RouteSpec> routing;
 
-  /// The machine (for the provider kind).
+  /// The machine (provider kind and model profiles).
   final MachineConfig machine;
 
   /// Role -> route chosen by a human for the rest of the run (mutable).
@@ -116,14 +122,22 @@ class RunStageResolver implements StageConfigResolver {
     return out;
   }
 
-  /// The stage config of [role]; throws StateError without a route.
+  /// The stage config of [role]: maxTokens from the route profile's
+  /// maxOutputTokens (else the provider-kind default), extraBody from the
+  /// profile (role entry merged over default); throws StateError without a route.
   StageConfig configFor(String role) {
     final route = routeFor(role);
     if (route == null) {
       throw StateError('no route for role "$role" and no default route in the run file');
     }
     final kind = machine.providers[route.providerId]?.kind;
-    return StageConfig(providerId: route.providerId, model: route.model, maxTokens: kDefaultMaxTokensByKind[kind] ?? 0);
+    final profile = machine.profileFor(route.label);
+    return StageConfig(
+      providerId: route.providerId,
+      model: route.model,
+      maxTokens: profile.maxOutputTokens ?? kDefaultMaxTokensByKind[kind] ?? 0,
+      extraBody: profile.extraBodyFor(role),
+    );
   }
 
   @override
@@ -258,13 +272,14 @@ class CallFailureInfo {
   String get routeLabel => providerId == null ? '(unresolved route)' : '$providerId:$model';
 }
 
-/// The error fields a FAILED record carries; non-core errors get nulls.
+/// The error fields a FAILED record carries (including the provider finish reason); non-core errors get nulls.
 Map<String, Object?> describeCallError(Object error) {
   if (error is AiApiException) {
     return {
       'class': error.runtimeType.toString(),
       'statusCode': error.statusCode,
       'detailsCode': error.detailsCode,
+      'finishReason': error.finishReason,
       'phase': error.phase,
       'retryable': error.retryable,
       'failureCategory': error.failureCategory.name,
@@ -275,12 +290,16 @@ Map<String, Object?> describeCallError(Object error) {
     'class': error.runtimeType.toString(),
     'statusCode': null,
     'detailsCode': null,
+    'finishReason': null,
     'phase': null,
     'retryable': null,
     'failureCategory': null,
     'message': capText('$error', 4000),
   };
 }
+
+/// The usage the provider reported for the failed call [error], or null.
+CallUsage? usageOfError(Object error) => error is AiApiException ? error.usage : null;
 
 /// The last [kFailedRawTailChars] chars of the raw response of [error], or null.
 String? rawResponseTailOf(Object error) {
@@ -292,8 +311,8 @@ String? rawResponseTailOf(Object error) {
 
 /// Writes every AI call into the run trail: call_started / call_retry /
 /// call_finished events, `calls/seq_step_role.json` records (and
-/// `_FAILED.json` records for failed calls), cost accounting and
-/// cost_update events.
+/// `_FAILED.json` records for failed calls), cost accounting (also for
+/// failed calls whose usage the provider reported) and cost_update events.
 class EventCallLogSink extends CallLogSink {
   /// Creates a sink.
   EventCallLogSink({
@@ -348,6 +367,28 @@ class EventCallLogSink extends CallLogSink {
   String _callFile({String suffix = ''}) =>
       'calls/${folder.nextSeq.toString().padLeft(4, '0')}_${_safe(step)}_${_safe(role)}$suffix.json';
 
+  void _warnUnpriced(CallUsage usage, double? costUsd) {
+    if (costUsd == null && (usage.inputTokens > 0 || usage.billableOutputTokens > 0) && _unpriced.add(usage.model)) {
+      folder.append(RunEventType.warning, {
+        'message': 'no price known for model "${usage.model}" - its calls count as \$0 against the cost fuse',
+        'model': usage.model,
+      }, step: step);
+    }
+  }
+
+  void _addCost(double callCost) {
+    cost.add(callCost);
+    folder.append(RunEventType.costUpdate, {
+      'callCostUsd': callCost,
+      'spentUsd': cost.spentUsd,
+      'estimateUsd': cost.estimateUsd,
+      'fuseLimitUsd': cost.fuseLimitUsd,
+      'fuseTripped': cost.isFuseTripped,
+    }, step: step);
+    final callback = onCostUpdate;
+    if (callback != null) callback(callCost);
+  }
+
   @override
   void onStarted(String stage, StageConfig c, Map<String, Object?> tags) {
     folder.append(RunEventType.callStarted, {
@@ -374,12 +415,7 @@ class EventCallLogSink extends CallLogSink {
     _pending = null;
     final usage = r.result.usage;
     final costUsd = priceTable.costUsd(usage);
-    if (costUsd == null && (usage.inputTokens > 0 || usage.billableOutputTokens > 0) && _unpriced.add(usage.model)) {
-      folder.append(RunEventType.warning, {
-        'message': 'no price known for model "${usage.model}" - its calls count as \$0 against the cost fuse',
-        'model': usage.model,
-      }, step: step);
-    }
+    _warnUnpriced(usage, costUsd);
     final file = _callFile();
     folder.writeJson(file, redactor.redactJson(_record(r, costUsd)));
     folder.append(RunEventType.callFinished, {
@@ -395,17 +431,7 @@ class EventCallLogSink extends CallLogSink {
       'costUsd': costUsd,
       'file': file,
     }, step: step);
-    final callCost = costUsd ?? 0;
-    cost.add(callCost);
-    folder.append(RunEventType.costUpdate, {
-      'callCostUsd': callCost,
-      'spentUsd': cost.spentUsd,
-      'estimateUsd': cost.estimateUsd,
-      'fuseLimitUsd': cost.fuseLimitUsd,
-      'fuseTripped': cost.isFuseTripped,
-    }, step: step);
-    final callback = onCostUpdate;
-    if (callback != null) callback(callCost);
+    _addCost(costUsd ?? 0);
   }
 
   @override
@@ -414,6 +440,17 @@ class EventCallLogSink extends CallLogSink {
     _pending = null;
     final file = _callFile(suffix: '_FAILED');
     final described = describeCallError(error);
+    final usage = usageOfError(error);
+    final costUsd = usage == null ? null : priceTable.costUsd(usage);
+    if (usage != null) _warnUnpriced(usage, costUsd);
+    final String costNote;
+    if (usage == null) {
+      costNote = 'unknown - the provider reported no usage for this failed call, so it adds no cost';
+    } else if (costUsd == null) {
+      costNote = 'no price known for model "${usage.model}" - the reported usage counts as \$0';
+    } else {
+      costNote = 'computed from the usage the provider reported for the failed call';
+    }
     folder.writeJson(
       file,
       redactor.redactJson({
@@ -429,10 +466,10 @@ class EventCallLogSink extends CallLogSink {
         'error': described,
         'request': pending?.toJson(maxOutputTokens: c?.maxTokens),
         'rawResponseTail': rawResponseTailOf(error),
-        'usage': null,
-        'usageNote': kUsageNotExposedNote,
-        'costUsd': null,
-        'costNote': 'unknown - the core exposes no usage for failed calls, so they add no cost',
+        'usage': usage?.toJson(),
+        'usageNote': usage == null ? kUsageNotReportedNote : null,
+        'costUsd': costUsd,
+        'costNote': costNote,
       }),
     );
     _lastFailure = CallFailureInfo(
@@ -451,13 +488,19 @@ class EventCallLogSink extends CallLogSink {
       'attempts': attempts,
       'errorClass': described['class'],
       'detailsCode': described['detailsCode'],
-      'costUsd': null,
+      'finishReason': described['finishReason'],
+      'inputTokens': usage?.inputTokens,
+      'outputTokens': usage?.outputTokens,
+      'thoughtsTokens': usage?.thoughtsTokens,
+      'costUsd': costUsd,
       'file': file,
     }, step: step);
+    if (usage != null) _addCost(costUsd ?? 0);
   }
 
   Map<String, Object?> _record(CallRecord r, double? costUsd) {
     final request = r.request;
+    final extra = r.config.extraBody;
     return {
       'stage': r.stage,
       'step': step,
@@ -465,6 +508,7 @@ class EventCallLogSink extends CallLogSink {
       'provider': r.config.providerId,
       'model': r.config.model,
       'maxTokens': r.config.maxTokens,
+      if (extra != null && extra.isNotEmpty) 'extraBodyKeys': extra.keys.toList(),
       'attempts': r.attempts,
       'tags': {for (final e in r.tags.entries) e.key: '${e.value}'},
       'outputName': request.part.outputName,
@@ -528,29 +572,40 @@ class CallFailureStageRunner extends StageRunner {
   /// True when the run is cancelled (a failure then propagates unasked).
   final bool Function()? isCancelled;
 
-  static const List<String> _truncationMarkers = [
-    'output_truncated',
-    'max_tokens',
-    'max_output_tokens',
-    'maxtokens',
+  static const List<String> _contextMarkers = [
     'context length',
     'context_length',
     'context window',
     'too many tokens',
     'prompt is too long',
+  ];
+
+  static const List<String> _truncationMarkers = [
+    'output_truncated',
+    'max_tokens',
+    'max_output_tokens',
+    'maxtokens',
     'truncated',
   ];
 
-  /// The recommended option for [error]: reroute for truncation and context
-  /// length, retry for transport and 5xx/408/429, abort otherwise.
+  static const Set<String> _truncationFinishReasons = {'length', 'max_tokens', 'max_output_tokens'};
+
+  /// The recommended option for [error]: retry for OUTPUT_DEGENERATE (checked
+  /// first), reroute for OUTPUT_TRUNCATED, a truncation finish reason or
+  /// context length, retry for transport and 5xx/408/429, abort otherwise.
   static String recommendationFor(Object error) {
-    final code = error is AiApiException ? (error.detailsCode ?? '').toLowerCase() : '';
+    final api = error is AiApiException ? error : null;
+    final code = (api?.detailsCode ?? '').trim().toLowerCase();
+    final finish = (api?.finishReason ?? '').trim().toLowerCase();
     final text = '$error'.toLowerCase();
+    if (code == kOutputDegenerateCode.toLowerCase() || code.contains('output_degenerate')) return 'retry';
+    if (code.contains('output_truncated') || _truncationFinishReasons.contains(finish)) return 'reroute';
+    if (_contextMarkers.any((m) => code.contains(m) || text.contains(m))) return 'reroute';
     if (_truncationMarkers.any((m) => code.contains(m) || text.contains(m))) return 'reroute';
     if (error is TimeoutException) return 'retry';
-    if (error is AiApiException) {
-      final s = error.statusCode;
-      if (error.failureCategory == AiFailureCategory.networkFailure || s >= 500 || s == 408 || s == 429) {
+    if (api != null) {
+      final s = api.statusCode;
+      if (api.failureCategory == AiFailureCategory.networkFailure || s >= 500 || s == 408 || s == 429) {
         return 'retry';
       }
     }
@@ -652,16 +707,21 @@ class CallFailureStageRunner extends StageRunner {
     final message = capText('${described['message'] ?? error}'.replaceAll(RegExp(r'\s+'), ' ').trim(), 300);
     final routeLabel = failure?.routeLabel ?? runResolver.routeFor(role)?.label ?? '(no route)';
     final file = failure?.file ?? '(not recorded)';
+    final usage = usageOfError(error);
+    final usageLine = usage == null
+        ? kUsageNotReportedNote
+        : 'input ${usage.inputTokens}, output ${usage.outputTokens}, thoughts ${usage.thoughtsTokens} tokens';
     final context = StringBuffer()
       ..writeln('- Step: ${callSink.step}')
       ..writeln('- Role: $role (stage $stage)')
       ..writeln('- Route: $routeLabel')
       ..writeln('- Attempts: ${failure?.attempts ?? 0}')
-      ..writeln('- Error: ${described['class']} code=${described['detailsCode']} phase=${described['phase']} '
+      ..writeln('- Error: ${described['class']} code=${described['detailsCode']} '
+          'finishReason=${described['finishReason']} phase=${described['phase']} '
           'retryable=${described['retryable']} status=${described['statusCode']}')
       ..writeln('- Message: $message')
       ..writeln('- Failed call record: $file')
-      ..writeln('- Usage on failure: $kUsageNotExposedNote')
+      ..writeln('- Usage on failure: $usageLine')
       ..writeln()
       ..writeln('Machine providers: ${runResolver.machine.providers.keys.join(', ')}')
       ..writeln("Reroute: answer with option `reroute` and the new route as text, e.g. `--text 'providerId:model'`. "
