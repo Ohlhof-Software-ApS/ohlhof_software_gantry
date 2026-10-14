@@ -103,6 +103,9 @@ String _coveringPlan(String covers) => '''
 }
 ''';
 
+/// A decision text over the bundle char limit, without sentence ends.
+final String _longDecisionText = ('Keep it short and simple ' * 13).trim();
+
 class _Fixture {
   final Directory root;
 
@@ -148,6 +151,9 @@ ValidationIssue? _find(
 
 List<ValidationIssue> _decisionIssues(ValidationResult result) =>
     [for (final i in result.issues) if (i.message.contains('decision')) i];
+
+List<ValidationIssue> _bundleIssues(ValidationResult result) =>
+    [for (final i in result.issues) if (i.message.contains('bundles several rules')) i];
 
 const _lyceumMachine = MachineConfig(
   file: 'machine.yaml',
@@ -484,6 +490,107 @@ decisions:
       final issues = <ValidationIssue>[];
       PlanConfig.validateDecisionCoverage(plan, const [RunDecision(id: 'd1', text: 'x')], issues);
       expect(issues, isEmpty);
+    });
+  });
+
+  group('decision granularity', () {
+    test('sentence counting and the bundle heuristic', () {
+      expect(decisionSentenceCount(''), 0);
+      expect(decisionSentenceCount('Keep the API stable.'), 1);
+      expect(decisionSentenceCount('Use tokens. Cache them'), 2);
+      expect(decisionSentenceCount('Use tokens. Cache them. Expire hourly.'), 3);
+      expect(decisionBundlesRules('Use tokens. Cache them.'), isFalse);
+      expect(decisionBundlesRules('Use tokens. Cache them. Expire hourly.'), isTrue);
+      expect(_longDecisionText.length, greaterThan(kDecisionBundleMaxChars));
+      expect(decisionBundlesRules(_longDecisionText), isTrue);
+    });
+
+    test('a deliverable decision over 300 chars warns, never errors', () async {
+      fx.writeRun(_run(extra: '''
+decisions:
+  - {id: big, text: "$_longDecisionText"}
+'''));
+      final result = await fx.validate();
+      expect(result.hasErrors, isFalse, reason: result.format());
+      expect(
+        _find(
+          result,
+          severity: IssueSeverity.warning,
+          fileSuffix: 'hello.run.yaml',
+          keyPath: 'decisions[0].text',
+          contains: 'decision big bundles several rules; one testable rule per decision gives clearer coverage',
+        ),
+        isNotNull,
+        reason: result.format(),
+      );
+    });
+
+    test('a deliverable decision with more than two sentences warns; two sentences do not', () async {
+      fx.writeRun(_run(extra: '''
+decisions:
+  - {id: purge, text: "Use tokens. Cache them. Expire hourly."}
+  - {id: two, text: "Use tokens. Cache them."}
+'''));
+      final result = await fx.validate();
+      expect(
+        _find(
+          result,
+          severity: IssueSeverity.warning,
+          fileSuffix: 'hello.run.yaml',
+          keyPath: 'decisions[0].text',
+          contains: 'bundles several rules',
+        ),
+        isNotNull,
+        reason: result.format(),
+      );
+      expect(
+        _find(
+          result,
+          severity: IssueSeverity.warning,
+          fileSuffix: 'hello.run.yaml',
+          keyPath: 'decisions[1].text',
+          contains: 'bundles several rules',
+        ),
+        isNull,
+        reason: result.format(),
+      );
+    });
+
+    test('constraints are exempt from the granularity warning', () async {
+      fx.writeRun(_run(extra: '''
+decisions:
+  - {id: d1, text: Keep the API stable.}
+  - {id: stable, kind: constraint, text: "No new packages. No manifest edits. No CLI changes. $_longDecisionText"}
+'''));
+      final result = await fx.validate();
+      expect(result.hasErrors, isFalse, reason: result.format());
+      expect(_bundleIssues(result), isEmpty, reason: result.format());
+    });
+
+    test('plan decisions are checked too', () async {
+      fx.writePlan('''
+{
+  "gantry": 0,
+  "name": "Hello greet",
+  "decisions": [{"id": "tests", "text": "Test the greeting. Test the farewell. Test the errors."}],
+  "workPackages": [
+    {"index": 1, "title": "Greet", "files": ["hello_pkg/lib/greet.dart"], "covers": ["tests"]}
+  ]
+}
+''');
+      final result = await fx.validate();
+      expect(result.hasErrors, isFalse, reason: result.format());
+      expect(
+        _find(
+          result,
+          severity: IssueSeverity.warning,
+          fileSuffix: 'hello.plan.json',
+          keyPath: 'decisions[0].text',
+          contains: 'decision tests bundles several rules',
+        ),
+        isNotNull,
+        reason: result.format(),
+      );
     });
   });
 

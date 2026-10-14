@@ -178,17 +178,16 @@ class ReviewFinding {
   /// True for blocker and major findings.
   bool get isFollowUpWorthy => severity != 'minor';
 
-  /// True when trigger fields were reported and the trigger is hypothetical or empty.
+  /// True when the trigger is hypothetical or empty; absent trigger fields count as empty.
   bool get hasUnreachableTrigger {
-    final kind = triggerKind;
-    if (kind == null) return false;
+    final kind = triggerKind ?? '';
     return kind == 'hypothetical' || trigger.trim().isEmpty;
   }
 
   /// The path of the citation (or [path] when the citation does not parse).
   String get citedPath => CitationValidator.parse(citation)?.path ?? normalizeRelPath(path);
 
-  /// This finding after the trigger rule: a blocker or major with an unreachable trigger becomes minor.
+  /// This finding after the trigger rule: a blocker or major with an unreachable (or absent) trigger becomes minor.
   ReviewFinding withTriggerRule() {
     if (!isFollowUpWorthy || !hasUnreachableTrigger) return this;
     return ReviewFinding(

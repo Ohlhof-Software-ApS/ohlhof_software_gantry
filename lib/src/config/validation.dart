@@ -26,6 +26,27 @@ const String kDecisionKindConstraint = 'constraint';
 /// Every decision kind.
 const List<String> kDecisionKinds = [kDecisionKindDeliverable, kDecisionKindConstraint];
 
+/// A deliverable decision text longer than this many chars counts as bundling several rules.
+const int kDecisionBundleMaxChars = 300;
+
+/// A deliverable decision text with more sentences than this counts as bundling several rules.
+const int kDecisionBundleMaxSentences = 2;
+
+final RegExp _sentenceEnd = RegExp(r'[.!?]+(?=\s|$)');
+final RegExp _trailingSentenceEnd = RegExp(r'[.!?]$');
+
+/// The number of sentences of [text]: sentence ends (`.`, `!`, `?` before whitespace or the end) plus an unterminated tail.
+int decisionSentenceCount(String text) {
+  final t = text.trim();
+  if (t.isEmpty) return 0;
+  final ends = _sentenceEnd.allMatches(t).length;
+  return _trailingSentenceEnd.hasMatch(t) ? ends : ends + 1;
+}
+
+/// True when a decision [text] looks like several rules in one: longer than [kDecisionBundleMaxChars] or more than [kDecisionBundleMaxSentences] sentences.
+bool decisionBundlesRules(String text) =>
+    text.trim().length > kDecisionBundleMaxChars || decisionSentenceCount(text) > kDecisionBundleMaxSentences;
+
 /// How bad a [ValidationIssue] is.
 enum IssueSeverity {
   /// Blocks loading the bundle.
@@ -163,7 +184,8 @@ class RunDecision {
 
 /// Parses the optional decision list at [key] of [r] (items `{id, text, kind}`);
 /// invalid or duplicate ids are errors and the item is dropped, an unknown
-/// kind is an error.
+/// kind is an error, a deliverable decision that bundles several rules (see
+/// [decisionBundlesRules]) is a warning; constraints are exempt.
 List<RunDecision> parseDecisionList(FieldReader r, String key, {String source = ''}) {
   final out = <RunDecision>[];
   final seen = <String>{};
@@ -182,6 +204,9 @@ List<RunDecision> parseDecisionList(FieldReader r, String key, {String source = 
       continue;
     }
     if (text == null) continue;
+    if (kind == kDecisionKindDeliverable && decisionBundlesRules(text)) {
+      dr.warning('text', 'decision $id bundles several rules; one testable rule per decision gives clearer coverage');
+    }
     out.add(RunDecision(id: id, text: text, source: source, kind: kind));
   }
   return out;
