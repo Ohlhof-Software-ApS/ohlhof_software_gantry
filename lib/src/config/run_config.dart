@@ -18,6 +18,18 @@ const List<String> kDefaultReviewFailOn = ['blocker', 'major'];
 /// The default cost fuse multiple of the estimate.
 const double kDefaultCostFuseMultiple = 10;
 
+/// Rescue mode: the call_failure escalation offers the rescue of an exhausted implement call (default).
+const String kRescueAsk = 'ask';
+
+/// Rescue mode: an exhausted implement call is rescued without asking (once per WP).
+const String kRescueAuto = 'auto';
+
+/// Rescue mode: no rescue; an exhausted implement call escalates as before.
+const String kRescueOff = 'off';
+
+/// The rescue modes of an implement step.
+const List<String> kRescueModes = [kRescueAsk, kRescueAuto, kRescueOff];
+
 /// One routing entry: role -> `providerId:model`.
 class RouteSpec {
   /// The routed role.
@@ -254,8 +266,18 @@ final class ImplementSpec extends StepSpec {
   /// Token budget of the context selector.
   final int contextBudgetTokens;
 
+  /// ask | auto | off: how an implement call that exhausts its output is rescued (see [kRescueModes]).
+  final String rescue;
+
   /// Creates an implement step.
-  const ImplementSpec(super.index, {this.mode = 'plan', this.perWpGates = const [], this.fixAttempts = 2, this.contextBudgetTokens = 150000});
+  const ImplementSpec(
+    super.index, {
+    this.mode = 'plan',
+    this.perWpGates = const [],
+    this.fixAttempts = 2,
+    this.contextBudgetTokens = 150000,
+    this.rescue = kRescueAsk,
+  });
 
   @override
   String get type => 'implement';
@@ -579,7 +601,7 @@ class RunConfig {
   }
 
   static ImplementSpec _implement(int i, FieldReader r, bool hasPlan) {
-    r.warnUnknownKeys(const ['mode', 'perWpGates', 'fixAttempts', 'contextBudgetTokens']);
+    r.warnUnknownKeys(const ['mode', 'perWpGates', 'fixAttempts', 'contextBudgetTokens', 'rescue']);
     final mode = r.oneOf('mode', const ['plan', 'derive'], fallback: hasPlan ? 'plan' : 'derive') ?? 'derive';
     if (mode == 'plan' && !hasPlan) {
       r.error('mode', 'mode plan needs a plan file - set `plan:` in the run file or use mode derive');
@@ -590,6 +612,7 @@ class RunConfig {
       perWpGates: List.unmodifiable(r.stringList('perWpGates')),
       fixAttempts: r.intOr('fixAttempts', 2, min: 0),
       contextBudgetTokens: r.intOr('contextBudgetTokens', 150000, min: 1000),
+      rescue: r.oneOf('rescue', kRescueModes, fallback: kRescueAsk) ?? kRescueAsk,
     );
   }
 

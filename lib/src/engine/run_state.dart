@@ -3,6 +3,9 @@ library;
 
 import '../config/validation.dart' show RunDecision, kDecisionKindConstraint;
 
+/// The source of a decision recorded by a rescue (`rN`).
+const String kRescueDecisionSource = 'rescue';
+
 /// `$1.23` for [usd] with [digits] decimals.
 String formatUsd(double usd, {int digits = 2}) => '\$${usd.toStringAsFixed(digits)}';
 
@@ -209,7 +212,7 @@ class RunState {
   /// How the estimate was computed (printed in the report).
   final List<String> estimateNotes;
 
-  /// Persisted run decisions: run file decisions plus decisions recorded from answers, in order.
+  /// Persisted run decisions: run file decisions plus decisions recorded from answers and rescues, in order.
   final List<RunDecision> decisions;
 
   /// Run-wide routing overrides from call_failure answers (role to `providerId:model`).
@@ -323,7 +326,7 @@ class RunState {
       }
     }
     final ids = {for (final d in decisions) d.id};
-    var n = decisions.where((d) => d.fromAnswer).length + 1;
+    var n = decisions.where((d) => d.fromAnswer && d.source != kRescueDecisionSource).length + 1;
     while (ids.contains('a$n')) {
       n++;
     }
@@ -337,6 +340,26 @@ class RunState {
       kind: kDecisionKindConstraint,
     );
     decisions.add(decision);
+    return decision;
+  }
+
+  /// Records the decided approach of a rescued work package [wp] as constraint
+  /// decision `rN` (source rescue, text `WP N approach: ...`); a rescue of the
+  /// same WP again replaces it (resume-safe).
+  RunDecision recordRescueDecision({required int wp, required String approach}) {
+    final id = 'r$wp';
+    final decision = RunDecision(
+      id: id,
+      text: 'WP $wp approach: ${approach.replaceAll(RegExp(r'\s+'), ' ').trim()}',
+      source: kRescueDecisionSource,
+      kind: kDecisionKindConstraint,
+    );
+    final i = decisions.indexWhere((d) => d.id == id);
+    if (i >= 0) {
+      decisions[i] = decision;
+    } else {
+      decisions.add(decision);
+    }
     return decision;
   }
 
