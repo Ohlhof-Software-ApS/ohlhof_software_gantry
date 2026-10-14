@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:ohlhof_software_ai_core/providers.dart' show OpenAiCompatibleProvider;
 import 'package:ohlhof_software_gantry/gantry.dart';
 import 'package:test/test.dart';
 
@@ -147,6 +148,30 @@ ValidationIssue? _find(
 
 List<ValidationIssue> _decisionIssues(ValidationResult result) =>
     [for (final i in result.issues) if (i.message.contains('decision')) i];
+
+const _lyceumMachine = MachineConfig(
+  file: 'machine.yaml',
+  name: 'm',
+  home: '/tmp/gantry-home',
+  providers: {
+    'lyceum': ProviderSpec(
+      id: 'lyceum',
+      kind: 'openai_compatible',
+      keyEnv: 'GANTRY_TEST_LYCEUM_KEY',
+      baseUrl: 'https://lyceum.example/v1',
+    ),
+  },
+  models: {
+    'lyceum:quiet': ModelProfile(key: 'lyceum:quiet', watchdog: WatchdogProfile(enabled: false)),
+    'lyceum': ModelProfile(
+      key: 'lyceum',
+      extraBody: {
+        'default': {'temperature': 0.1},
+        'derive_skeleton': {'top_p': 0.5},
+      },
+    ),
+  },
+);
 
 void main() {
   late Directory tmp;
@@ -574,6 +599,44 @@ decisions:
       expect(constraint.toJson()['kind'], 'constraint');
       expect(RunDecision.fromJson(Map<String, dynamic>.from(constraint.toJson())).isConstraint, isTrue);
       expect(RunDecision.fromJson(const {'id': 'd2', 'text': 'z', 'kind': 'bogus'}).kind, kDecisionKindDeliverable);
+    });
+  });
+
+  group('model profiles reach the provider', () {
+    test('an exact-route watchdog gets its own provider instance and route', () {
+      final built = buildProviders(_lyceumMachine, const {'GANTRY_TEST_LYCEUM_KEY': 'test-key-not-real'});
+      final routeKey = routeProviderKey('lyceum', 'quiet');
+      expect(built.warnings, isEmpty);
+      expect(built.providers.keys, containsAll(['lyceum', routeKey]));
+      final routed = built.providers[routeKey] as OpenAiCompatibleProvider;
+      expect(routed.watchdog, isNotNull);
+      expect(routed.watchdog!.enabled, isFalse);
+      expect((built.providers['lyceum'] as OpenAiCompatibleProvider).watchdog, isNull);
+
+      final quiet = RunStageResolver(
+        const {'default': RouteSpec(role: 'default', providerId: 'lyceum', model: 'quiet')},
+        _lyceumMachine,
+      );
+      expect(quiet.configFor('implement').providerId, routeKey);
+      final fast = RunStageResolver(
+        const {'default': RouteSpec(role: 'default', providerId: 'lyceum', model: 'fast')},
+        _lyceumMachine,
+      );
+      expect(fast.configFor('implement').providerId, 'lyceum');
+    });
+
+    test('derive skeleton calls through the implement runner send the derive_skeleton extraBody', () async {
+      final resolver = RunStageResolver(
+        const {'default': RouteSpec(role: 'default', providerId: 'lyceum', model: 'fast')},
+        _lyceumMachine,
+      );
+      final fixed = FixedRoleResolver(resolver, 'implement');
+      final skeleton = await fixed.resolve(kDeriveSkeletonBudgetRole);
+      expect(skeleton.extraBody, containsPair('top_p', 0.5));
+      expect(skeleton.extraBody, containsPair('temperature', 0.1));
+      final implement = await fixed.resolve('implement');
+      expect(implement.extraBody, containsPair('temperature', 0.1));
+      expect(implement.extraBody!.containsKey('top_p'), isFalse);
     });
   });
 

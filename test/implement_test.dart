@@ -809,6 +809,56 @@ void main() {
     expect(File(ctx.folder.reportPath).readAsStringSync(), contains('## 11. Pointers'));
   });
 
+  test('REPORT section 9 prices failed calls with reported usage and counts the rest as unknown', () async {
+    final fx = _Fx(root);
+    final bundle = await fx.load();
+    final ctx = await fx.context(bundle, FakeProvider('claude', const []));
+    ctx.folder
+      ..append(RunEventType.callFinished, {
+        'role': 'implement',
+        'ok': true,
+        'model': 'claude-opus-5-5',
+        'attempts': 1,
+        'inputTokens': 500,
+        'outputTokens': 100,
+        'thoughtsTokens': 0,
+        'costUsd': 0.004,
+        'file': 'calls/0001_implement_implement.json',
+      })
+      ..append(RunEventType.callFinished, {
+        'role': 'implement',
+        'ok': false,
+        'model': 'claude-opus-5-5',
+        'attempts': 1,
+        'detailsCode': 'OUTPUT_TRUNCATED',
+        'inputTokens': 1000,
+        'outputTokens': 64000,
+        'thoughtsTokens': 0,
+        'costUsd': 1.284,
+        'file': 'calls/0002_implement_implement_FAILED.json',
+      })
+      ..append(RunEventType.callFinished, {
+        'role': 'implement',
+        'ok': false,
+        'model': 'claude-opus-5-5',
+        'attempts': 3,
+        'detailsCode': 'NETWORK_FAILURE',
+        'inputTokens': null,
+        'outputTokens': null,
+        'thoughtsTokens': null,
+        'costUsd': null,
+        'file': 'calls/0003_implement_implement_FAILED.json',
+      });
+
+    final md = await ReportBuilder.build(ctx);
+    final section = md.substring(md.indexOf('## 9. Cost and duration'), md.indexOf('## 10. Proposed knowledge updates'));
+    expect(section, contains('- AI calls: 1; 2 failed (1 with reported usage, priced; 1 without reported usage'));
+    expect(section, contains('| implement | claude-opus-5-5 | 1 (+1 failed) | 1500 | 64100 |'));
+    expect(section, contains('Failed calls whose usage the provider reported are priced'));
+    expect(section, contains('OUTPUT_TRUNCATED'));
+    expect(section, isNot(contains('no usage known')));
+  });
+
   group('MergeHook', () {
     test('one conflicting repo: nothing is merged anywhere and both run branches are pushed', () async {
       final (alpha, _) = await _remote(root, 'alpha', 'main');
