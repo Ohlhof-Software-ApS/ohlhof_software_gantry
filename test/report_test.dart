@@ -245,6 +245,8 @@ void main() {
     final cost = _section(report, '## 9. Cost and duration');
     expect(cost, contains('- AI calls: 1'));
     expect(cost, contains('1 failed'));
+    expect(cost, contains('1 without reported usage, cost unknown'));
+    expect(cost, isNot(contains('no usage known, counted as \$0')));
     expect(
       cost,
       contains('| implement | claude-opus-5-5 | false | 3 | OUTPUT_TRUNCATED | calls/0002_implement_implement_FAILED.json |'),
@@ -258,6 +260,56 @@ void main() {
     expect(knowledge, isNot(contains('Code fact Z')));
     expect(knowledge, isNot(contains('Code fact W')));
     expect(knowledge, contains('3 code fact(s)'));
+  });
+
+  test('section 9 prices a failed call that reports usage', () async {
+    final ctx = await _context(root);
+    ctx.folder.append(RunEventType.callFinished, {
+      'role': 'implement',
+      'ok': false,
+      'model': 'claude-opus-5-5',
+      'attempts': 1,
+      'errorClass': 'ResponseParseException',
+      'detailsCode': 'OUTPUT_TRUNCATED',
+      'finishReason': 'length',
+      'inputTokens': 2000,
+      'outputTokens': 65000,
+      'thoughtsTokens': 0,
+      'costUsd': 1.308,
+      'file': 'calls/0001_implement_implement_FAILED.json',
+    }, step: 'implement');
+
+    final report = await ReportBuilder.build(ctx);
+    final cost = _section(report, '## 9. Cost and duration');
+    final row = cost.split('\n').firstWhere((l) => l.startsWith('| implement | claude-opus-5-5 | 0'));
+    expect(row, contains('(+1 failed)'));
+    expect(row, contains('| 2000 |'));
+    expect(row, contains('| 65000 |'));
+    expect(row, contains('\$1.3080'));
+    expect(cost, contains('1 failed (1 with reported usage, priced)'));
+    expect(cost, contains('Failed calls whose usage the provider reported are priced'));
+    expect(cost, isNot(contains('no usage known, counted as \$0')));
+    expect(cost, contains('| implement | claude-opus-5-5 | false | 1 | OUTPUT_TRUNCATED |'));
+  });
+
+  test('section 10 drops non-lesson code facts and keeps a plain lesson', () async {
+    final ctx = await _context(root);
+    ctx.blackboard['knowledgeProposals'] = [
+      {'source': 'investigate', 'kind': 'candidate', 'text': 'hello_pkg sends bearer tokens on every call'},
+      {'source': 'investigate', 'kind': 'fact', 'text': 'The parser lives in main.dart:12'},
+      {'source': 'review', 'kind': 'lesson', 'text': 'Keep doc comments free of html-like text'},
+    ];
+    expect(
+      ReportBuilder.isCodeFact('investigate\nhello_pkg sends bearer tokens on every call', projects: const ['hello_pkg']),
+      isTrue,
+    );
+    expect(ReportBuilder.isCodeFact('investigate\nThe parser lives in main.dart:12'), isTrue);
+    final report = await ReportBuilder.build(ctx);
+    final knowledge = _section(report, '## 10. Proposed knowledge updates');
+    expect(knowledge, contains('Keep doc comments free of html-like text'));
+    expect(knowledge, isNot(contains('hello_pkg sends bearer tokens')));
+    expect(knowledge, isNot(contains('main.dart:12')));
+    expect(knowledge, contains('2 code fact(s)'));
   });
 
   test('code facts are recognized, lessons and doc facts are not', () {
@@ -306,6 +358,20 @@ void main() {
     ]);
     expect(ManualTask.normalizeText('Step 1: Run `dart pub get`!'), 'step run dart pub get');
     expect(ManualTask.tokenOverlap('Restart the API server', 'restart api server now'), 1.0);
+  });
+
+  test('section 8 lists a task with the same target and normalized-equal text once', () async {
+    final ctx = await _context(root);
+    ctx.blackboard[ManualTasks.blackboardKey] = [
+      ManualTask(kind: 'env', target: 'DEEPSEEK_KEY', text: 'Set DEEPSEEK_KEY in ~/.zshrc.', sources: [3]).toJson(),
+      ManualTask(kind: 'other', target: 'deepseek_key', text: 'set deepseek_key in zshrc', sources: [5]).toJson(),
+    ];
+    final report = await ReportBuilder.build(ctx);
+    final section = _section(report, '## 8. Parked manual tasks');
+    final lines = section.split('\n').where((l) => l.startsWith('- [')).toList();
+    expect(lines, hasLength(1));
+    expect(lines.single, contains('DEEPSEEK_KEY'));
+    expect(lines.single, contains('(WP 3, 5)'));
   });
 
   test('section 8 lists duplicate manual tasks once', () async {

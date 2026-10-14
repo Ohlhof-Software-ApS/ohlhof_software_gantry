@@ -42,14 +42,17 @@ Map<String, String> _stringMap(Object? raw) =>
 
 num _num(Object? v) => v is num ? v : num.tryParse('${v ?? ''}') ?? 0;
 
+bool _hasUsage(Map<String, Object?> data) =>
+    data['inputTokens'] != null || data['outputTokens'] != null || data['thoughtsTokens'] != null || data['costUsd'] != null;
+
 String _oneLine(String s, {int max = 300}) {
   final t = s.replaceAll(RegExp(r'\s+'), ' ').trim();
   return t.length <= max ? t : '${t.substring(0, max)}...';
 }
 
 /// Builds REPORT.md: intent, outcome, decisions, steps, files, gates,
-/// findings, assumptions, escalations, manual tasks, cost (with failed
-/// calls), lessons, pointers.
+/// findings, assumptions, escalations, manual tasks, cost (failed calls with
+/// reported usage priced), lessons, pointers.
 abstract final class ReportBuilder {
   /// Upper bound of the report size.
   static const int maxChars = 60000;
@@ -502,27 +505,49 @@ abstract final class ReportBuilder {
       }
     }
 
-    // 9. Cost and duration
+    // 9. Cost and duration: ok calls plus failed calls whose usage the provider reported
     final byKey = <String, List<num>>{};
     final failedCalls = <Map<String, Object?>>[];
     var calls = 0;
     var unpriced = 0;
+    var failedPriced = 0;
+    var failedNoPrice = 0;
+    var failedUnknown = 0;
     for (final e in ctx.folder.readEvents()) {
       if (e.type != RunEventType.callFinished) continue;
-      if (e.data['ok'] == false) {
+      final ok = e.data['ok'];
+      if (ok != true && ok != false) continue;
+      final failed = ok == false;
+      if (failed) {
         failedCalls.add(e.data);
-        continue;
+        if (!_hasUsage(e.data)) {
+          failedUnknown++;
+          continue;
+        }
+      } else {
+        calls++;
       }
-      if (e.data['ok'] != true) continue;
-      calls++;
       final key = '${e.data['role'] ?? '-'}|${e.data['model'] ?? '-'}';
-      final agg = byKey.putIfAbsent(key, () => <num>[0, 0, 0, 0]);
-      agg[0] += 1;
+      final agg = byKey.putIfAbsent(key, () => <num>[0, 0, 0, 0, 0]);
+      agg[failed ? 4 : 0] += 1;
       agg[1] += _num(e.data['inputTokens']);
       agg[2] += _num(e.data['outputTokens']) + _num(e.data['thoughtsTokens']);
-      if (e.data['costUsd'] == null) unpriced++;
+      if (e.data['costUsd'] == null) {
+        if (failed) {
+          failedNoPrice++;
+        } else {
+          unpriced++;
+        }
+      } else if (failed) {
+        failedPriced++;
+      }
       agg[3] += _num(e.data['costUsd']);
     }
+    final failedParts = [
+      if (failedPriced > 0) '$failedPriced with reported usage, priced',
+      if (failedNoPrice > 0) '$failedNoPrice with reported usage but no known price, counted as \$0',
+      if (failedUnknown > 0) '$failedUnknown without reported usage, cost unknown (adds \$0)',
+    ];
     sb
       ..writeln()
       ..writeln('## 9. Cost and duration')
@@ -534,8 +559,14 @@ abstract final class ReportBuilder {
       ..writeln('- Active wall time: ${(ctx.clock.activeMillis / 60000).toStringAsFixed(1)} min (waiting for humans excluded)')
       ..writeln(
         '- AI calls: $calls${unpriced == 0 ? '' : ' ($unpriced without a known price, counted as \$0)'}'
-        '${failedCalls.isEmpty ? '' : '; ${failedCalls.length} failed (no usage known, counted as \$0)'}',
+        '${failedCalls.isEmpty ? '' : '; ${failedCalls.length} failed (${failedParts.join('; ')})'}',
       );
+    if (failedCalls.isNotEmpty) {
+      sb.writeln(
+        '- Failed calls whose usage the provider reported are priced: their tokens and cost are in the table below '
+        'and in the spent total; failed calls without reported usage add no cost (unknown).',
+      );
+    }
     if (byKey.isNotEmpty) {
       sb
         ..writeln()
@@ -544,8 +575,9 @@ abstract final class ReportBuilder {
       for (final e in byKey.entries) {
         final parts = e.key.split('|');
         final v = e.value;
+        final callsCell = '${v[0].toInt()}${v[4] > 0 ? ' (+${v[4].toInt()} failed)' : ''}';
         sb.writeln(
-          '| ${parts.first} | ${parts.last} | ${v[0].toInt()} | ${v[1].toInt()} | ${v[2].toInt()} | '
+          '| ${parts.first} | ${parts.last} | $callsCell | ${v[1].toInt()} | ${v[2].toInt()} | '
           '${formatUsd(v[3].toDouble(), digits: 4)} |',
         );
       }
