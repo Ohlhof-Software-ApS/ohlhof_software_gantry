@@ -327,9 +327,14 @@ Map<String, Object?> _wp(
   'covers': covers,
 };
 
-/// A skeleton answer.
-Map<String, Object?> _skeleton(List<Map<String, Object?>> wps, {String summary = 'skeleton'}) => {
+/// A skeleton answer; [openQuestions] adds the optional key when given.
+Map<String, Object?> _skeleton(
+  List<Map<String, Object?>> wps, {
+  String summary = 'skeleton',
+  List<Object?>? openQuestions,
+}) => {
   'workPackages': wps,
+  'openQuestions': ?openQuestions,
   'changeSummary': summary,
 };
 
@@ -354,6 +359,13 @@ Map<String, Object?> _implemented(String file, String code) => {
   'decisionNotes': <Object?>[],
   'deleteFiles': <Object?>[],
   'summary': 'done',
+};
+
+/// One open question of a skeleton answer.
+Map<String, Object?> _question(String question, String recommendation) => {
+  'question': question,
+  'options': ['shared helper', 'one helper per caller'],
+  'recommendation': recommendation,
 };
 
 /// New owned files enough to exceed the built-in implement output budget.
@@ -755,6 +767,164 @@ void main() {
       expect(escalation.escalationClass, EscalationClass.other);
       expect(escalation.signature, 'output_fit:plan:1');
       expect(escalation.context, contains('part 1'));
+    });
+  });
+
+  group('open questions and prompt rules', () {
+    test('open questions escalate once before any details call; the answer reaches the details prompt', () async {
+      final fx = _Fx(root);
+      fx.write('ws/hello_pkg/pubspec.yaml', 'name: hello_pkg\n');
+      fx.write('ws/hello_pkg/lib/hello_pkg.dart', 'library;\n');
+      final bundle = await fx.load(run: _runDerive);
+      final provider = FakeProvider('claude', [
+        _skeleton(
+          [
+            _wp(1, ['hello_pkg/lib/src/greeting.dart'], ['d1', 'd2']),
+          ],
+          openQuestions: [_question('Should the greeting share a helper with the farewell?', 'shared helper')],
+        ),
+        _detailsJson('Add greeting(name).'),
+        _implemented('hello_pkg/lib/src/greeting.dart', "/// Greets.\nString greeting(String n) => 'Hello, \$n!';\n"),
+      ]);
+      final ctx = await fx.context(bundle, provider);
+      _attachExecutor(root, ctx);
+      EscalationStore(ctx.folder).writeAnswer(
+        EscalationAnswer(
+          escalationId: '${ctx.folder.runId}.e1',
+          optionId: 'proceed',
+          text: 'Keep one helper per caller, no sharing.',
+          at: DateTime.now(),
+        ),
+      );
+
+      final outcome = await ImplementStep(bundle.run.stepsOf<ImplementSpec>().single).run(ctx);
+
+      expect(outcome.status, StepStatus.succeeded, reason: outcome.note);
+      final escalation = ctx.escalations.list().single;
+      expect(escalation.escalationClass, EscalationClass.sharedVsSplit);
+      expect(escalation.options.map((o) => o.id), ['proceed', 'abort']);
+      expect(escalation.question, contains('share a helper with the farewell'));
+      expect(escalation.context, contains('shared helper'));
+      expect(escalation.signature, startsWith(ImplementStep.openQuestionsSignaturePrefix));
+      expect(provider.requests, hasLength(3));
+      expect(provider.requests[0].part, isA<DeriveSkeletonPart>());
+      expect(provider.requests[0].input, isNot(contains('Keep one helper per caller')));
+      expect(provider.requests[1].part, isA<DeriveDetailsPart>());
+      final details = provider.requests[1].input;
+      expect(details, contains(kDecisionBlockHeading));
+      expect(details, contains('Keep one helper per caller, no sharing.'));
+      expect(ctx.decisions.where((d) => d.fromAnswer && d.isConstraint), hasLength(1));
+      final derived = ctx.folder.readJson('derived.plan.json') as Map;
+      expect(derived.keys.toSet(), {'gantry', 'name', 'goal', 'workPackages', 'changeSummary'});
+      final skeleton = ctx.folder.readJson(ImplementStep.skeletonFile) as Map;
+      expect(skeleton['openQuestions'], hasLength(1));
+    });
+
+    test('proceed without text records the recommendations as a constraint for the details prompt', () async {
+      final fx = _Fx(root);
+      fx.write('ws/hello_pkg/pubspec.yaml', 'name: hello_pkg\n');
+      fx.write('ws/hello_pkg/lib/hello_pkg.dart', 'library;\n');
+      final bundle = await fx.load(run: _runDerive);
+      final provider = FakeProvider('claude', [
+        _skeleton(
+          [
+            _wp(1, ['hello_pkg/lib/src/greeting.dart'], ['d1', 'd2']),
+          ],
+          openQuestions: [_question('Where does the punctuation come from?', 'a constant in greeting.dart')],
+        ),
+        _detailsJson('Add greeting(name).'),
+        _implemented('hello_pkg/lib/src/greeting.dart', "/// Greets.\nString greeting(String n) => 'Hello, \$n!';\n"),
+      ]);
+      final ctx = await fx.context(bundle, provider);
+      _attachExecutor(root, ctx);
+      EscalationStore(ctx.folder).writeAnswer(
+        EscalationAnswer(escalationId: '${ctx.folder.runId}.e1', optionId: 'proceed', at: DateTime.now()),
+      );
+
+      final outcome = await ImplementStep(bundle.run.stepsOf<ImplementSpec>().single).run(ctx);
+
+      expect(outcome.status, StepStatus.succeeded, reason: outcome.note);
+      expect(provider.requests[1].part, isA<DeriveDetailsPart>());
+      expect(provider.requests[1].input, contains('a constant in greeting.dart'));
+      expect(ctx.decisions.where((d) => d.fromAnswer && d.isConstraint), hasLength(1));
+    });
+
+    test('abort on the open questions fails the step before any details call', () async {
+      final fx = _Fx(root);
+      fx.write('ws/hello_pkg/pubspec.yaml', 'name: hello_pkg\n');
+      fx.write('ws/hello_pkg/lib/hello_pkg.dart', 'library;\n');
+      final bundle = await fx.load(run: _runDerive);
+      final provider = FakeProvider('claude', [
+        _skeleton(
+          [
+            _wp(1, ['hello_pkg/lib/src/greeting.dart'], ['d1', 'd2']),
+          ],
+          openQuestions: [_question('Clear the cache on logout or keep it?', 'clear it')],
+        ),
+      ]);
+      final ctx = await fx.context(bundle, provider);
+      _attachExecutor(root, ctx);
+      EscalationStore(ctx.folder).writeAnswer(
+        EscalationAnswer(escalationId: '${ctx.folder.runId}.e1', optionId: 'abort', at: DateTime.now()),
+      );
+
+      final outcome = await ImplementStep(bundle.run.stepsOf<ImplementSpec>().single).run(ctx);
+
+      expect(outcome.status, StepStatus.failed);
+      expect(outcome.note, contains('open questions'));
+      expect(provider.requests, hasLength(1));
+      expect(ctx.blackboard[ImplementStep.derivedPlanKey], isNull);
+    });
+
+    test('an empty openQuestions list changes nothing', () async {
+      final fx = _Fx(root);
+      fx.write('ws/hello_pkg/pubspec.yaml', 'name: hello_pkg\n');
+      fx.write('ws/hello_pkg/lib/hello_pkg.dart', 'library;\n');
+      final bundle = await fx.load(run: _runDerive);
+      final provider = FakeProvider('claude', [
+        _skeleton([
+          _wp(1, ['hello_pkg/lib/src/greeting.dart'], ['d1', 'd2']),
+        ], openQuestions: <Object?>[]),
+        _detailsJson('Add greeting(name).'),
+        _implemented('hello_pkg/lib/src/greeting.dart', "/// Greets.\nString greeting(String n) => 'Hello, \$n!';\n"),
+      ]);
+      final ctx = await fx.context(bundle, provider);
+      _attachExecutor(root, ctx);
+
+      final outcome = await ImplementStep(bundle.run.stepsOf<ImplementSpec>().single).run(ctx);
+
+      expect(outcome.status, StepStatus.succeeded, reason: outcome.note);
+      expect(ctx.escalations.list(), isEmpty);
+      expect(provider.requests, hasLength(3));
+      final skeleton = ctx.folder.readJson(ImplementStep.skeletonFile) as Map;
+      expect(skeleton.containsKey('openQuestions'), isFalse);
+    });
+
+    test('the skeleton schema and prompt carry open questions and the exemplar rule', () {
+      const part = DeriveSkeletonPart();
+      expect(part.properties.map((p) => p.name), contains('openQuestions'));
+      expect(part.systemInstructions, contains(kExemplarRule));
+      expect(part.systemInstructions, contains('follow WP n'));
+      expect(part.systemInstructions, contains('openQuestions'));
+      final parsed = DerivePart.parse({
+        'workPackages': <Object?>[],
+        'openQuestions': [
+          _question('Q?', 'R'),
+          {'question': '', 'options': <Object?>[], 'recommendation': 'x'},
+        ],
+        'changeSummary': '',
+      }, name: 'n');
+      expect(parsed.openQuestions.single.question, 'Q?');
+      expect(parsed.openQuestions.single.recommendation, 'R');
+      expect(parsed.raw.containsKey('openQuestions'), isFalse);
+    });
+
+    test('the shared preamble carries the pragmatism rule', () {
+      const rule =
+          'Prefer the simplest code that satisfies the decisions. No new abstraction, interface, dependency-injection layer or config option unless a decision or an existing pattern requires it.';
+      expect(kPragmatismRule, rule);
+      expect(kGantryPreamble, contains(rule));
+      expect(const ImplementPart().systemInstructions, contains(rule));
     });
   });
 
