@@ -409,17 +409,26 @@ class ReviewCoverageRow {
   /// JSON representation.
   Map<String, Object?> toJson() => {'decisionId': decisionId, 'status': status, 'evidence': evidence, 'note': note};
 
-  /// Exactly one row per decision of [decisions] in their order: rows for
+  /// Exactly one row per deliverable decision of [decisions] in their order:
+  /// constraints get no row (rows for them are dropped silently), rows for
   /// unknown ids are dropped, a decision without a row becomes uncovered.
   static ({List<ReviewCoverageRow> rows, List<String> notes}) normalize(
     List<ReviewCoverageRow> rows,
     List<RunDecision> decisions,
   ) {
-    final known = {for (final d in decisions) d.id.trim()};
+    final constraints = {
+      for (final d in decisions)
+        if (d.isConstraint) d.id.trim(),
+    };
+    final known = {
+      for (final d in decisions)
+        if (!d.isConstraint) d.id.trim(),
+    };
     final byId = <String, ReviewCoverageRow>{};
     final dropped = <String>[];
     for (final r in rows) {
       final id = r.decisionId.trim();
+      if (constraints.contains(id) && !known.contains(id)) continue;
       if (!known.contains(id)) {
         dropped.add(id);
         continue;
@@ -430,6 +439,7 @@ class ReviewCoverageRow {
     final missing = <String>[];
     final seen = <String>{};
     for (final d in decisions) {
+      if (d.isConstraint) continue;
       final id = d.id.trim();
       if (id.isEmpty || !seen.add(id)) continue;
       final row = byId[id];
@@ -788,10 +798,11 @@ class ReviewReduceOutput {
   );
 
   /// The honest oracle: the coverage table is normalized to one row per
-  /// decision of [decisions], the pass flag comes from [computeReviewVerdict]
-  /// over [findings], the seam conflicts, the coverage and [failOn];
-  /// follow-ups are kept only with a blocker or major title prefix and only
-  /// when a blocker/major finding, a seam conflict or a coverage gap exists.
+  /// deliverable decision of [decisions], the pass flag comes from
+  /// [computeReviewVerdict] over [findings], the seam conflicts, the coverage
+  /// and [failOn]; follow-ups are kept only with a blocker or major title
+  /// prefix and only when a blocker/major finding, a seam conflict or a
+  /// coverage gap exists.
   ReviewReduceOutput enforce({
     required bool finalGatesRed,
     required List<ReviewFinding> findings,

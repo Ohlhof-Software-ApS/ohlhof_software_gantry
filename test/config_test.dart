@@ -86,6 +86,12 @@ decisions:
   - {id: d2, text: Tokens only.}
 ''';
 
+const _constraintDecisionsYaml = '''
+decisions:
+  - {id: d1, text: Keep the API stable.}
+  - {id: noext, text: No new extensions., kind: constraint}
+''';
+
 String _coveringPlan(String covers) => '''
 {
   "gantry": 0,
@@ -456,6 +462,121 @@ decisions:
     });
   });
 
+  group('decision kinds', () {
+    test('kind parses from run file and plan; deliverable is the default', () async {
+      fx.writeRun(_run(extra: _constraintDecisionsYaml));
+      fx.writePlan('''
+{
+  "gantry": 0,
+  "name": "Hello greet",
+  "decisions": [{"id": "p1", "text": "Plain functions.", "kind": "constraint"}, {"id": "p2", "text": "Greet."}],
+  "workPackages": [
+    {"index": 1, "title": "Greet", "files": ["hello_pkg/lib/greet.dart"], "covers": ["d1", "p2"]}
+  ]
+}
+''');
+      final result = await fx.validate();
+      expect(result.hasErrors, isFalse, reason: result.format());
+      expect(result.warnings.where((i) => i.keyPath.endsWith('.kind')), isEmpty, reason: result.format());
+      final bundle = await fx.load();
+      expect(bundle.run.decisions.first.kind, kDecisionKindDeliverable);
+      expect(bundle.run.decisions.first.isConstraint, isFalse);
+      expect(bundle.run.decisions.last.kind, kDecisionKindConstraint);
+      expect(bundle.run.decisions.last.isConstraint, isTrue);
+      expect(bundle.plan!.decisions.first.isConstraint, isTrue);
+      expect(bundle.plan!.decisions.last.isConstraint, isFalse);
+    });
+
+    test('an unknown kind is an error', () async {
+      fx.writeRun(_run(extra: '''
+decisions:
+  - {id: d1, text: Keep it., kind: wish}
+'''));
+      final result = await fx.validate();
+      expect(
+        _find(result, fileSuffix: 'hello.run.yaml', keyPath: 'decisions[0].kind', contains: 'wish'),
+        isNotNull,
+        reason: result.format(),
+      );
+    });
+
+    test('validate does not report a constraint as uncovered', () async {
+      fx.writeRun(_run(extra: _constraintDecisionsYaml));
+      fx.writePlan(_coveringPlan('"d1"'));
+      final result = await fx.validate();
+      expect(result.hasErrors, isFalse, reason: result.format());
+      expect(_decisionIssues(result), isEmpty, reason: result.format());
+
+      fx.writePlan(_coveringPlan(''));
+      final uncovered = await fx.validate();
+      final issues = _decisionIssues(uncovered);
+      expect(issues, hasLength(1), reason: uncovered.format());
+      expect(issues.single.message, contains('"d1"'));
+    });
+
+    test('a constraint in covers is accepted silently', () {
+      const plan = PlanConfig(
+        file: 'x.plan.json',
+        name: 'x',
+        workPackages: [PlanWorkPackage(index: 1, title: 'a', covers: ['d1', 'c1'])],
+      );
+      final issues = <ValidationIssue>[];
+      PlanConfig.validateDecisionCoverage(plan, const [
+        RunDecision(id: 'd1', text: 'x'),
+        RunDecision(id: 'c1', text: 'y', kind: kDecisionKindConstraint),
+      ], issues);
+      expect(issues, isEmpty);
+    });
+
+    test('derive coverage requires only deliverables', () {
+      const decisions = [
+        RunDecision(id: 'd1', text: 'x'),
+        RunDecision(id: 'noext', text: 'no ext', kind: kDecisionKindConstraint),
+        RunDecision(id: 'a1', text: 'answer', source: 'r1.e1'),
+      ];
+      final required = DecisionCoverage.requiredDecisions(decisions);
+      expect(required.map((d) => d.id), ['d1']);
+      const plan = PlanConfig(
+        file: 'derived.plan.json',
+        name: 'x',
+        workPackages: [PlanWorkPackage(index: 1, title: 'a', covers: ['d1'])],
+      );
+      final coverage = DecisionCoverage.compute(plan, required);
+      expect(coverage.complete, isTrue);
+      expect(coverage.uncovered, isEmpty);
+    });
+
+    test('review coverage rows skip constraints', () {
+      final normalized = ReviewCoverageRow.normalize(const [
+        ReviewCoverageRow(decisionId: 'noext', status: 'uncovered'),
+      ], const [
+        RunDecision(id: 'd1', text: 'x'),
+        RunDecision(id: 'noext', text: 'no ext', kind: kDecisionKindConstraint),
+        RunDecision(id: 'a1', text: 'answer', source: 'r1.e1'),
+      ]);
+      expect(normalized.rows.map((r) => r.decisionId), ['d1']);
+      expect(normalized.notes.where((n) => n.contains('unknown')), isEmpty);
+    });
+
+    test('the decision block renders constraints with a marker', () {
+      final block = renderDecisionBlock(const [
+        RunDecision(id: 'd1', text: 'Keep it.'),
+        RunDecision(id: 'noext', text: 'No new extensions.', kind: kDecisionKindConstraint),
+      ]);
+      expect(block, contains('- [d1] Keep it.\n'));
+      expect(block, contains('- [noext] No new extensions. (constraint)'));
+    });
+
+    test('json round trip keeps the kind and omits the default', () {
+      const deliverable = RunDecision(id: 'd1', text: 'x');
+      const constraint = RunDecision(id: 'c1', text: 'y', kind: kDecisionKindConstraint);
+      expect(deliverable.toJson().containsKey('kind'), isFalse);
+      expect(constraint.toJson()['kind'], 'constraint');
+      expect(RunDecision.fromJson(Map<String, dynamic>.from(constraint.toJson())).isConstraint, isTrue);
+      expect(RunDecision.fromJson(const {'id': 'd2', 'text': 'z', 'kind': 'bogus'}).kind, kDecisionKindDeliverable);
+    });
+  });
+
   group('validate checks decision coverage', () {
     test('an unknown covers id is an error', () async {
       fx.writeRun(_run(extra: _decisionsYaml));
@@ -639,6 +760,26 @@ steps:
       seeded.seedDecisions(const [RunDecision(id: 'd1', text: 'x')]);
       expect(seeded.decisions.map((d) => d.id), ['d1', 'a1']);
       expect(seeded.decisions.last.text, 'other: q -> (free text): free');
+    });
+
+    test('answer decisions are constraints and stay constraints after resume', () {
+      final state = RunState.fresh(runId: 'r4', decisions: const [RunDecision(id: 'd1', text: 'Keep it.')]);
+      final answer = state.recordAnswerDecision(
+        escalationClass: EscalationClass.other,
+        escalationId: 'r4.e1',
+        question: 'q',
+        optionId: 'proceed',
+        text: 'go on',
+      );
+      expect(answer!.kind, kDecisionKindConstraint);
+      expect(answer.isConstraint, isTrue);
+      expect(state.decisions.first.isConstraint, isFalse);
+      final restored = RunState.fromJson(
+        Map<String, dynamic>.from(jsonDecode(jsonEncode(state.toJson())) as Map),
+      );
+      expect(restored.decisions.last.kind, kDecisionKindConstraint);
+      expect(restored.decisions.first.kind, kDecisionKindDeliverable);
+      expect(DecisionCoverage.requiredDecisions(restored.decisions).map((d) => d.id), ['d1']);
     });
 
     test('needs_changes is a terminal status with serialization', () {

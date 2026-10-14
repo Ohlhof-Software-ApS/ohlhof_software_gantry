@@ -1,8 +1,11 @@
-import '../config/validation.dart' show RunDecision;
+import '../config/validation.dart' show RunDecision, kDecisionKindConstraint;
 
 /// The heading of the shared binding-decisions block in every prompt.
 const String kDecisionBlockHeading =
     '## Binding decisions (decided by Frank; do not re-decide, do not contradict)';
+
+/// The marker appended to the line of a constraint decision.
+const String kConstraintMarker = '(constraint)';
 
 final RegExp _answerIdPattern = RegExp(r'^a(\d+)$');
 
@@ -39,13 +42,15 @@ List<RunDecision> orderDecisions(Iterable<RunDecision> decisions) {
 }
 
 /// The binding-decisions prompt block (heading plus one `- [id] text` line per
-/// decision, newline-terminated); an empty string when there is no decision.
+/// decision, decisions declared with kind constraint end with `(constraint)`,
+/// newline-terminated); an empty string when there is no decision.
 String renderDecisionBlock(List<RunDecision> decisions) {
   final ordered = orderDecisions(decisions);
   if (ordered.isEmpty) return '';
   final sb = StringBuffer()..writeln(kDecisionBlockHeading);
   for (final d in ordered) {
-    sb.writeln('- [${d.id.trim()}] ${d.text.replaceAll(RegExp(r'\s+'), ' ').trim()}');
+    final marker = d.kind == kDecisionKindConstraint ? ' $kConstraintMarker' : '';
+    sb.writeln('- [${d.id.trim()}] ${d.text.replaceAll(RegExp(r'\s+'), ' ').trim()}$marker');
   }
   return sb.toString();
 }

@@ -173,12 +173,12 @@ class DecisionCoverage {
   /// Decision id to the indexes of the work packages covering it.
   final Map<String, List<int>> coveredBy;
 
-  /// The decisions every plan must cover: run file and plan decisions, deduplicated by id; decisions recorded from escalation answers are excluded.
+  /// The decisions every plan must cover: run file and plan decisions of kind deliverable, deduplicated by id; constraints (including decisions recorded from escalation answers) are excluded.
   static List<RunDecision> requiredDecisions(Iterable<RunDecision> decisions) {
     final seen = <String>{};
     return [
       for (final d in decisions)
-        if (!d.fromAnswer && d.id.trim().isNotEmpty && seen.add(d.id.trim())) d,
+        if (!d.isConstraint && d.id.trim().isNotEmpty && seen.add(d.id.trim())) d,
     ];
   }
 

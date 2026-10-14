@@ -238,10 +238,17 @@ abstract final class ReportBuilder {
       for (final d in decisions) {
         final id = d.id.trim();
         final wps = coveredBy[id] ?? const <String>[];
-        final wpCell = wps.isNotEmpty ? wps.join(', ') : (d.fromAnswer ? '-' : 'NONE');
+        final String wpCell;
+        if (d.isConstraint) {
+          wpCell = 'constraint';
+        } else {
+          wpCell = wps.isNotEmpty ? wps.join(', ') : 'NONE';
+        }
         final row = coverage[id];
         String reviewCell;
-        if (review == null) {
+        if (d.isConstraint) {
+          reviewCell = 'constraint';
+        } else if (review == null) {
           reviewCell = 'no review';
         } else if (row == null) {
           reviewCell = 'not checked';

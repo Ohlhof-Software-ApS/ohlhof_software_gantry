@@ -65,7 +65,11 @@
       "additionalProperties": false,
       "properties": {
         "id": {"type": "string", "pattern": "^[a-z][a-z0-9_-]{0,15}$"},
-        "text": {"type": "string", "minLength": 1}
+        "text": {"type": "string", "minLength": 1},
+        "kind": {
+          "enum": ["deliverable", "constraint"],
+          "description": "deliverable (default): a work package must cover it. constraint: rendered in every prompt, exempt from coverage checks and review coverage rows."
+        }
       }
     },
     "stepName": {"enum": ["investigate", "capture", "implement", "gate", "triage", "review", "report"]},

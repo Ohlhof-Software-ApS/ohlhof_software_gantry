@@ -1,7 +1,7 @@
 /// Run state (`state.json`) and the active-time clock of a run.
 library;
 
-import '../config/validation.dart' show RunDecision;
+import '../config/validation.dart' show RunDecision, kDecisionKindConstraint;
 
 /// `$1.23` for [usd] with [digits] decimals.
 String formatUsd(double usd, {int digits = 2}) => '\$${usd.toStringAsFixed(digits)}';
@@ -285,9 +285,9 @@ class RunState {
     decisions.insertAll(firstAnswer < 0 ? decisions.length : firstAnswer, missing);
   }
 
-  /// Records an escalation answer with non-empty [text] as decision `aN`
-  /// (N counts per run) and returns it; null for an empty text. An escalation
-  /// already recorded returns its existing decision (resume-safe).
+  /// Records an escalation answer with non-empty [text] as constraint
+  /// decision `aN` (N counts per run) and returns it; null for an empty text.
+  /// An escalation already recorded returns its existing decision (resume-safe).
   RunDecision? recordAnswerDecision({
     required String escalationClass,
     required String escalationId,
@@ -314,6 +314,7 @@ class RunState {
       id: 'a$n',
       text: '$escalationClass: $shortQuestion -> $option: $answer',
       source: escalationId,
+      kind: kDecisionKindConstraint,
     );
     decisions.add(decision);
     return decision;
