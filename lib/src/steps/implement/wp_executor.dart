@@ -1,9 +1,11 @@
 import 'dart:io';
 
+import '../../config/model_profile.dart';
 import '../../config/plan_config.dart';
 import '../../config/run_config.dart' show ImplementSpec, KnowledgeRef;
 import '../../context/context_selector.dart';
 import '../../context/knowledge_projection.dart';
+import '../../context/output_estimate.dart';
 import '../../context/snapshot_reader.dart';
 import '../../context/surface_extractor.dart';
 import '../../context/surface_map.dart';
@@ -256,6 +258,13 @@ class WpExecutor extends RunHook {
     return ContextSelector.kDefaultBudgetTokens;
   }
 
+  /// The implement output budget of the run: the implement route's model profile budget (built-ins without a profile).
+  static int outputBudgetOf(StepContext ctx) {
+    final route = ctx.bundle.run.routeFor('implement');
+    final profile = route == null ? ModelProfile.builtIn : ctx.bundle.machine.profileFor(route.label);
+    return profile.budgetFor('implement');
+  }
+
   /// The fix-round text: new signatures per red report plus the combined
   /// output tail (at most [kFixTailChars]). Env reports never get here.
   static String gateOutputForModel(List<GateReport> red) {
@@ -299,6 +308,7 @@ class WpExecutor extends RunHook {
     final stacks = ctx.bundle.stacks;
     final usedPlan = plan ?? ctx.bundle.plan;
     final budget = contextBudgetTokens ?? _budgetOf(ctx);
+    final outputBudget = outputBudgetOf(ctx);
     final gates = ctx.services.maybe<GateRunner>();
     final applier = Applier(workspace: workspace, stacks: stacks, projectRootOf: _rootFn(ctx));
     final writePolicy = ImplementPart.writePolicySection(workspace, stacks);
@@ -348,6 +358,16 @@ class WpExecutor extends RunHook {
       attempt++;
       ctx.cancel.throwIfCancelled();
       final snap = snapshot();
+      final estimate = estimateWpOutput(wp, snap.files);
+      ctx.emit(RunEventType.info, {
+        'message': 'WP ${wp.index} estimate ~${estimate.tokens} tokens (budget $outputBudget)',
+        'wp': wp.index,
+        'attempt': attempt,
+        'estimateTokens': estimate.tokens,
+        'outputBudget': outputBudget,
+        'fits': fitsBudget(estimate, outputBudget),
+        'estimate': estimate.toJson(),
+      });
       final selection = ContextSelector.select(
         files: snap.files,
         map: snap.map,
