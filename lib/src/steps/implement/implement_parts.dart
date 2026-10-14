@@ -61,6 +61,7 @@ Deliver every file this package needs as a complete file, production-quality, ma
 - newDependencies: packages you import that are not declared in the manifest of that project (project, package = exact pub.dev/npm name, scope main|dev, reason). Assume them installed. NEVER output pubspec.yaml, package.json or any other manifest - manifests are mine; an undeclared import turns the gate red, so declare rather than hope.
 - decisionNotes: for every binding decision listed under 'This WP must satisfy' one entry {id, how} - one sentence on how the delivered code satisfies it. Empty when the package lists none.
 - deleteFiles: exact '<project>/...' paths (inside the write policy) of files this package removes; empty when none. Never list a file you also output.
+- unchangedFiles: every file under 'Files (yours, exclusive)' is either output whole in files or listed here as {path, reason} (e.g. 'already satisfies the package'); hub files are exempt. An owned file neither written nor listed turns the package red - it looks like an answer cut off at the output cap.
 - Fix round: fix exactly what the gate output names, keep everything else, output every file you change as a whole file. Do not start over, do not "improve" unrelated parts. Signatures that already existed on the base commit are not shown and not yours.
 - summary: markdown, short - what you delivered per file (one line each), deviations, decisions, what should compile now. Do not repeat the code.
 <important>If a 'MY NOTE FOR THIS WORK PACKAGE' block is present, it is the highest-priority instruction and may override the package text. The write policy always wins over everything.</important>
@@ -71,6 +72,7 @@ manualTasks => parked manual steps (kind, target, text);
 newDependencies => undeclared packages you import (project, package, scope, reason); empty when none;
 decisionNotes => {id, how} per covered binding decision; empty when none;
 deleteFiles => project-prefixed paths of files to remove; empty when none;
+unchangedFiles => owned files you deliberately leave unchanged (path, reason); empty when you write them all;
 summary => short markdown;
 [/output]
 ''';
@@ -218,6 +220,29 @@ class DecisionNote {
   Map<String, Object?> toJson() => {'id': id, 'how': how};
 }
 
+/// An owned file the executor deliberately left unchanged, with the reason it gave.
+class UnchangedFile {
+  /// Creates the record.
+  const UnchangedFile({required this.path, required this.reason});
+
+  /// Project-prefixed path as the executor listed it.
+  final String path;
+
+  /// Why the file stays unchanged.
+  final String reason;
+
+  /// Parses the `unchangedFiles` array; entries without a path or without a reason are dropped.
+  static List<UnchangedFile> parseList(Object? raw) => [
+    if (raw is List)
+      for (final item in raw)
+        if (item is Map && _s(item['path']).isNotEmpty && _s(item['reason']).isNotEmpty)
+          UnchangedFile(path: _s(item['path']), reason: _s(item['reason'])),
+  ];
+
+  /// JSON representation.
+  Map<String, Object?> toJson() => {'path': path, 'reason': reason};
+}
+
 /// Which binding decisions the work packages of a plan cover.
 class DecisionCoverage {
   /// Creates a coverage record.
@@ -288,6 +313,7 @@ class ImplementOutput {
     this.newDependencies = const [],
     this.decisionNotes = const [],
     this.deleteFiles = const [],
+    this.unchangedFiles = const [],
     this.summary = '',
   });
 
@@ -306,16 +332,20 @@ class ImplementOutput {
   /// Project-prefixed paths the executor wants removed.
   final List<String> deleteFiles;
 
+  /// Owned files the executor deliberately left unchanged (with reasons).
+  final List<UnchangedFile> unchangedFiles;
+
   /// Markdown summary.
   final String summary;
 
-  /// Parses the model JSON; [wp] becomes the source of the manual tasks.
+  /// Parses the model JSON; [wp] becomes the source of the manual tasks; a missing `unchangedFiles` is an empty list.
   static ImplementOutput parse(Map<String, dynamic> json, {int? wp}) => ImplementOutput(
     files: GeneratedFile.parseList(json['files']),
     manualTasks: ManualTasks.parseModelTasks(json['manualTasks'], wp: wp),
     newDependencies: NewDependency.parseList(json['newDependencies']),
     decisionNotes: DecisionNote.parseList(json['decisionNotes']),
     deleteFiles: _strings(json['deleteFiles']),
+    unchangedFiles: UnchangedFile.parseList(json['unchangedFiles']),
     summary: (json['summary'] ?? '').toString().trim(),
   );
 }
@@ -360,6 +390,11 @@ class ImplementPart implements StructuredCallPart {
       objectProperties: {'id': StringProperty('id'), 'how': StringProperty('how')},
     ),
     ArrayProperty('deleteFiles', itemsType: JsonPropertyType.string),
+    ArrayProperty(
+      'unchangedFiles',
+      itemsType: JsonPropertyType.object,
+      objectProperties: {'path': StringProperty('path'), 'reason': StringProperty('reason')},
+    ),
     StringProperty('summary'),
   ];
 
@@ -368,7 +403,7 @@ class ImplementPart implements StructuredCallPart {
 
   @override
   String get outputDescription =>
-      'Whole files for one work package plus parked manual tasks, undeclared dependencies, decision notes, files to delete and a summary.';
+      'Whole files for one work package plus parked manual tasks, undeclared dependencies, decision notes, files to delete, owned files left unchanged with reasons and a summary.';
 
   /// The WRITE POLICY section generated from the workspace scopes.
   static String writePolicySection(WorkspaceConfig workspace, Map<String, StackProfile> stacks) {
