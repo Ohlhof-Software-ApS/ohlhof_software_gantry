@@ -29,6 +29,7 @@ class _ReviewPass {
     required this.review,
     required this.gatesRed,
     required this.coverDecisions,
+    this.reReview,
   });
 
   final List<ReviewMapOutput> maps;
@@ -36,10 +37,20 @@ class _ReviewPass {
   final ReviewReduceOutput review;
   final bool gatesRed;
   final List<RunDecision> coverDecisions;
+  final ReReviewContext? reReview;
 
-  int get blockerOrMajor => kept.where((f) => f.isFollowUpWorthy).length;
+  bool isNoted(ReviewFinding f) => review.notedFindings.any(
+    (n) => identical(n, f) || (n.citation == f.citation && n.text == f.text && n.project == f.project),
+  );
 
-  int count(String severity) => kept.where((f) => f.severity == severity).length;
+  List<ReviewFinding> get failing => [
+    for (final f in kept)
+      if (!isNoted(f)) f,
+  ];
+
+  int get blockerOrMajor => failing.where((f) => f.isFollowUpWorthy).length;
+
+  int count(String severity) => failing.where((f) => f.severity == severity).length;
 
   List<String> get uncovered => [
     for (final r in review.coverage)
@@ -57,6 +68,8 @@ class _Loop {
   int round = 0;
   bool autoUsed = false;
   int nextIndex = ReviewStep.followUpIndexBase + 1;
+  ReReviewContext? reReview;
+  List<ReviewCoverageRow>? firstCoverage;
 }
 
 typedef _Candidates = ({
@@ -69,14 +82,16 @@ typedef _Candidates = ({
 /// that project in full, citations validated by the tool, a reducer that
 /// sees mapper outputs + seams + final gates (no code) and builds the
 /// decision coverage table, and the honest oracle: the tool verdict fails
-/// on a red final gate, the failOn severities and coverage gaps. A red
-/// verdict raises a review_red escalation offering `kReviewRedOptions`: fix
-/// runs the blocker/major follow-ups as fix WPs (each sized against the
-/// implement output budget first: split into parts that fit, or reported as
-/// too large for one call and not run), re-runs the final gates and reviews
-/// again (while fix rounds remain), accept succeeds with the findings listed
-/// as accepted, stop leaves the step red so the run ends needs_changes.
-/// Writes review.json/review.md.
+/// on a red final gate, the failOn severities (blockers and majors need a
+/// reachable trigger) and coverage gaps. A red verdict raises a review_red
+/// escalation offering `kReviewRedOptions`: fix runs the blocker/major
+/// follow-ups as fix WPs (each sized against the implement output budget
+/// first: split into parts that fit, or reported as too large for one call
+/// and not run), re-runs the final gates and reviews again in re-review mode
+/// (the prior follow-ups and the files the fix changed are judged; findings
+/// outside the fix diff become notes outside failOn), accept succeeds with
+/// the findings listed as accepted, stop leaves the step red so the run ends
+/// needs_changes. Writes review.json/review.md.
 class ReviewStep implements RunStep {
   /// Creates the step; [diffOf] overrides the sandbox diff and
   /// [changedFilesOf] the changed files of the final gate re-run (tests).
@@ -175,10 +190,11 @@ class ReviewStep implements RunStep {
 
     while (true) {
       ctx.cancel.throwIfCancelled();
-      final result = await _reviewOnce(ctx, executor, touched, plan, loop.round);
+      final result = await _reviewOnce(ctx, executor, touched, plan, loop);
       final failure = result.failure;
       if (failure != null) return failure;
       final pass = result.pass!;
+      loop.firstCoverage ??= pass.review.coverage;
       _mergeLessons(ctx, pass);
       if (pass.review.passed) {
         loop.history.add(_roundJson(pass, loop.round, 'passed'));
@@ -208,12 +224,24 @@ class ReviewStep implements RunStep {
       );
       if (choice == 'fix' && canFix) {
         loop.round++;
+        final fixStart = loop.fixes.length;
         final failed = await _fixRound(ctx, executor, plan, candidates.wps, loop);
         loop.nextIndex += candidates.wps.length;
         if (failed != null) {
           _persist(ctx, pass, loop, 'fix');
           return failed;
         }
+        final roundFixes = loop.fixes.skip(fixStart).toList();
+        final ran = _ranFollowUps(pass.review.followUps, candidates.wps);
+        loop.reReview = ReReviewContext(
+          round: loop.round,
+          followUps: ran,
+          fixFiles: _fixFilesOf(roundFixes),
+          greenFollowUps: [
+            for (final up in ran)
+              if (_fixedGreen(up.title, roundFixes)) up.title,
+          ],
+        );
         touched = _union([touched, await _touched(ctx), _projectsOf(ctx, candidates.wps)]);
         continue;
       }
@@ -221,13 +249,39 @@ class ReviewStep implements RunStep {
     }
   }
 
+  static List<PlanWorkPackage> _ranFollowUps(List<PlanWorkPackage> followUps, List<PlanWorkPackage> ran) => [
+    for (final up in followUps)
+      if (ran.any((w) => w.title == up.title || w.title.startsWith('${up.title} (part '))) up,
+  ];
+
+  static bool _fixedGreen(String title, List<Map<String, Object?>> fixes) {
+    final matching = [
+      for (final f in fixes)
+        if ('${f['title']}' == title || '${f['title']}'.startsWith('$title (part ')) f,
+    ];
+    return matching.isNotEmpty && matching.every((f) => f['red'] != true);
+  }
+
+  static List<String> _fixFilesOf(Iterable<Map<String, Object?>> fixes) {
+    final out = <String>[];
+    for (final f in fixes) {
+      for (final p in _list(f['written'])) {
+        final path = normalizeRelPath('$p');
+        if (path.isNotEmpty && !out.contains(path)) out.add(path);
+      }
+    }
+    return out;
+  }
+
   Future<({_ReviewPass? pass, StepOutcome? failure})> _reviewOnce(
     StepContext ctx,
     WpExecutor executor,
     List<String> touched,
     PlanConfig? plan,
-    int round,
+    _Loop loop,
   ) async {
+    final round = loop.round;
+    final reReview = loop.reReview;
     final finalGates = [
       for (final g in _list(ctx.blackboard['finalGates']))
         if (g is Map) g,
@@ -256,6 +310,7 @@ class ReviewStep implements RunStep {
         dossierSummary: dossier,
         decisions: decisions,
         coverDecisions: coverDecisions,
+        reReview: reReview,
       );
       ReviewMapOutput out;
       try {
@@ -265,7 +320,7 @@ class ReviewStep implements RunStep {
           input: input,
           files: selection.attachments,
           contextSections: selection.contextSections,
-          tags: {'project': p, 'reviewRound': round},
+          tags: {'project': p, 'reviewRound': round, if (reReview != null) 'reReview': true},
         );
         out = ReviewMapOutput.parse(result.json, project: p);
       } on RunCancelled {
@@ -284,7 +339,9 @@ class ReviewStep implements RunStep {
         for (final r in contributions.rejected) {...r, 'project': p},
       ]);
       maps.add(
-        out.withFindings(checked.kept, rejectedCount: checked.rejected.length).withContributions(contributions.kept),
+        out
+            .withFindings(applyTriggerRule(checked.kept), rejectedCount: checked.rejected.length)
+            .withContributions(contributions.kept),
       );
     }
 
@@ -303,8 +360,9 @@ class ReviewStep implements RunStep {
           planOverview: overview,
           decisions: decisions,
           coverDecisions: coverDecisions,
+          reReview: reReview,
         ),
-        tags: {'mode': 'reduce', 'reviewRound': round},
+        tags: {'mode': 'reduce', 'reviewRound': round, if (reReview != null) 'reReview': true},
       );
       reduced = ReviewReduceOutput.parse(result.json);
     } on RunCancelled {
@@ -323,12 +381,21 @@ class ReviewStep implements RunStep {
       findings: kept,
       failOn: spec.failOn,
       decisions: coverDecisions,
+      reReview: reReview,
+      firstCoverage: loop.firstCoverage ?? const <ReviewCoverageRow>[],
     );
     for (final note in review.toolNotes) {
       ctx.emit(RunEventType.info, {'message': 'review: $note'});
     }
     return (
-      pass: _ReviewPass(maps: maps, kept: kept, review: review, gatesRed: gatesRed, coverDecisions: coverDecisions),
+      pass: _ReviewPass(
+        maps: maps,
+        kept: kept,
+        review: review,
+        gatesRed: gatesRed,
+        coverDecisions: coverDecisions,
+        reReview: reReview,
+      ),
       failure: null,
     );
   }
@@ -376,7 +443,12 @@ class ReviewStep implements RunStep {
       ..writeln('- Final gates: ${pass.gatesRed ? 'RED' : 'no red gate'}')
       ..writeln('- Findings: $counts')
       ..writeln('- Uncovered/partial decisions: ${uncovered.isEmpty ? 'none' : uncovered.join(', ')}')
-      ..writeln('- Fix rounds used: ${loop.round} of ${loop.maxRounds}')
+      ..writeln('- Fix rounds used: ${loop.round} of ${loop.maxRounds}');
+    if (review.reReview) {
+      context.writeln('- Re-review: ${review.followUpStatus.where((r) => r.isClosed).length} of '
+          '${review.followUpStatus.length} follow-up(s) closed; ${review.notes.length} note(s) outside failOn');
+    }
+    context
       ..writeln()
       ..writeln('Follow-up work packages:');
     if (review.followUps.isEmpty) context.writeln('- none');
@@ -442,6 +514,7 @@ class ReviewStep implements RunStep {
     final dropped = <Map<String, Object?>>[];
     final tooLarge = <Map<String, Object?>>[];
     final budget = WpExecutor.outputBudgetOf(ctx);
+    final failing = pass.failing;
     WpSnapshot? snap;
     var index = loop.nextIndex;
     for (final up in review.followUps) {
@@ -468,10 +541,10 @@ class ReviewStep implements RunStep {
       }
       final written = {...files, ...hubs};
       var related = [
-        for (final f in pass.kept)
+        for (final f in failing)
           if (f.isFollowUpWorthy && written.contains(normalizeRelPath(f.path))) f,
       ];
-      if (related.isEmpty) related = [for (final f in pass.kept) if (f.isFollowUpWorthy) f];
+      if (related.isEmpty) related = [for (final f in failing) if (f.isFollowUpWorthy) f];
       final text = '${up.title}\n${up.details}';
       final gaps = [
         for (final r in review.coverage)
@@ -616,6 +689,7 @@ class ReviewStep implements RunStep {
         'red': r.red,
         'stopReason': r.stopReason,
         'files': wp.writtenFiles,
+        'written': [for (final a in r.applied) a.path, ...r.deleted],
         'covers': wp.covers,
       });
     }
@@ -673,7 +747,13 @@ class ReviewStep implements RunStep {
   void _recordFindings(StepContext ctx, _ReviewPass pass, _Loop loop, {required bool accepted}) {
     final suffix = accepted ? ' (accepted by a human)' : '';
     for (final f in pass.kept) {
-      if (f.isFollowUpWorthy) {
+      if (pass.isNoted(f)) {
+        ctx.emit(RunEventType.info, {
+          'message': 'review note (outside the fix diff, outside failOn): ${f.text}',
+          'project': f.project,
+          'citation': f.citation,
+        });
+      } else if (f.isFollowUpWorthy) {
         recordFinding(
           ctx,
           GateFinding(
@@ -693,6 +773,9 @@ class ReviewStep implements RunStep {
     }
     for (final s in pass.review.seamConflicts) {
       recordFinding(ctx, GateFinding(source: 'review', severity: 'major', text: 'seam conflict: $s$suffix'));
+    }
+    for (final n in pass.review.notes) {
+      recordFinding(ctx, GateFinding(source: 'review', severity: 'note', text: 'review note (outside failOn): $n'));
     }
     for (final r in pass.review.coverage) {
       if (r.isCovered) continue;
@@ -728,9 +811,10 @@ class ReviewStep implements RunStep {
     final gaps = review.coverage.where((r) => !r.isCovered).length;
     final note =
         '${review.passed ? 'PASSED' : 'NOT PASSED'}: ${pass.maps.length} mapper(s), ${pass.blockerOrMajor} blocker/major, '
-        '${pass.kept.length - pass.blockerOrMajor} minor, ${review.followUps.length} follow-up(s)'
+        '${pass.failing.length - pass.blockerOrMajor} minor, ${review.followUps.length} follow-up(s)'
         '${review.coverage.isEmpty ? '' : ', ${review.coverage.length - gaps}/${review.coverage.length} decision(s) covered'}'
         '${loop.round == 0 ? '' : ', ${loop.round} fix round(s) with ${loop.fixes.length} fix WP(s)'}'
+        '${review.notes.isEmpty ? '' : ', ${review.notes.length} note(s) outside failOn'}'
         '${loop.tooLarge.isEmpty ? '' : ', ${loop.tooLarge.length} follow-up(s) $tooLargeLabel'}'
         '${accepted ? ' - accepted by a human' : ''}'
         '${stopped ? ' - stopped by a human (needs changes)' : ''}';
@@ -753,6 +837,8 @@ class ReviewStep implements RunStep {
     'followUps': [for (final wp in pass.review.followUps) wp.title],
     'uncovered': pass.uncovered,
     'decision': decision,
+    if (pass.reReview != null) 'reReview': true,
+    if (pass.review.notes.isNotEmpty) 'notes': pass.review.notes.length,
     if (dropped.isNotEmpty) 'droppedFiles': dropped,
     if (tooLarge.isNotEmpty) 'tooLargeFollowUps': [for (final t in tooLarge) t['title']],
   };
@@ -780,6 +866,9 @@ class ReviewStep implements RunStep {
       'autoFixUsed': loop.autoUsed,
       'fixes': loop.fixes,
       'rounds': loop.history,
+      'reReview': pass.reReview?.toJson(),
+      'followUpStatus': [for (final r in review.followUpStatus) r.toJson()],
+      'notes': review.notes,
     };
     ctx.folder.writeJson('review.json', json);
     ctx.folder.writeText('review.md', _markdown(ctx, pass, loop, decision, spec.failOn));
@@ -799,6 +888,7 @@ class ReviewStep implements RunStep {
         'uncovered': review.coverage.where((r) => r.isUncovered).length,
         'partial': review.coverage.where((r) => r.isPartial).length,
       },
+      if (review.notes.isNotEmpty) 'notes': review.notes.length,
     };
     ctx.blackboard[reviewKey] = record;
     ctx.folder.writeArtifacts(ctx.blackboard);
@@ -918,6 +1008,28 @@ class ReviewStep implements RunStep {
         sb.writeln('- $r');
       }
     }
+    final rr = pass.reReview;
+    if (rr != null) {
+      sb
+        ..writeln()
+        ..writeln('## Re-review after fix round ${rr.round}')
+        ..writeln()
+        ..writeln('Files changed by the fix: ${rr.fixFiles.isEmpty ? '(none)' : rr.fixFiles.join(', ')}')
+        ..writeln()
+        ..writeln('Follow-up status:');
+      if (review.followUpStatus.isEmpty) sb.writeln('- none');
+      for (final r in review.followUpStatus) {
+        sb.writeln('- ${r.isClosed ? 'closed' : 'OPEN'}: ${r.title}${r.evidence.isEmpty ? '' : ' - ${r.evidence}'}');
+      }
+    }
+    if (review.notes.isNotEmpty) {
+      sb
+        ..writeln()
+        ..writeln('## Notes (outside failOn, never fail the review)');
+      for (final n in review.notes) {
+        sb.writeln('- $n');
+      }
+    }
     if (review.toolNotes.isNotEmpty) {
       sb
         ..writeln()
@@ -956,7 +1068,7 @@ class ReviewStep implements RunStep {
         ..writeln(m.summary.isEmpty ? '' : m.summary);
       if (m.findings.isEmpty) sb.writeln('- none');
       for (final f in m.findings) {
-        sb.writeln(f.toPromptLine());
+        sb.writeln('${f.toPromptLine()}${pass.isNoted(f) ? ' [note: outside the fix diff]' : ''}');
       }
       if (m.rejectedCount > 0) {
         sb.writeln('- ${m.rejectedCount} finding(s) rejected for invalid citations (never acted on; see REPORT appendix)');
@@ -972,7 +1084,7 @@ class ReviewStep implements RunStep {
       sb
         ..writeln()
         ..writeln('## Accepted by a human');
-      for (final f in pass.kept.where((f) => f.isFollowUpWorthy)) {
+      for (final f in pass.failing.where((f) => f.isFollowUpWorthy)) {
         sb.writeln(f.toPromptLine());
       }
       for (final s in review.seamConflicts) {
