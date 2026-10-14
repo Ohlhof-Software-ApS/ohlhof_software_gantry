@@ -2,6 +2,7 @@ import '../../config/plan_config.dart';
 import '../../config/run_config.dart';
 import '../../config/validation.dart';
 import '../../context/context_selector.dart';
+import '../../context/output_estimate.dart';
 import '../../context/surface_map.dart';
 import '../../engine/cancel_token.dart';
 import '../../engine/escalation.dart';
@@ -52,12 +53,17 @@ class _Loop {
   final int maxRounds;
   final List<Map<String, Object?>> fixes = [];
   final List<Map<String, Object?>> history = [];
+  final List<Map<String, Object?>> tooLarge = [];
   int round = 0;
   bool autoUsed = false;
   int nextIndex = ReviewStep.followUpIndexBase + 1;
 }
 
-typedef _Candidates = ({List<PlanWorkPackage> wps, List<Map<String, Object?>> dropped});
+typedef _Candidates = ({
+  List<PlanWorkPackage> wps,
+  List<Map<String, Object?>> dropped,
+  List<Map<String, Object?>> tooLarge,
+});
 
 /// The `review` step (mode map_reduce): one mapper per touched project with
 /// that project in full, citations validated by the tool, a reducer that
@@ -65,10 +71,12 @@ typedef _Candidates = ({List<PlanWorkPackage> wps, List<Map<String, Object?>> dr
 /// decision coverage table, and the honest oracle: the tool verdict fails
 /// on a red final gate, the failOn severities and coverage gaps. A red
 /// verdict raises a review_red escalation offering `kReviewRedOptions`: fix
-/// runs the blocker/major follow-ups as fix WPs, re-runs the final gates and
-/// reviews again (while fix rounds remain), accept succeeds with the
-/// findings listed as accepted, stop leaves the step red so the run ends
-/// needs_changes. Writes review.json/review.md.
+/// runs the blocker/major follow-ups as fix WPs (each sized against the
+/// implement output budget first: split into parts that fit, or reported as
+/// too large for one call and not run), re-runs the final gates and reviews
+/// again (while fix rounds remain), accept succeeds with the findings listed
+/// as accepted, stop leaves the step red so the run ends needs_changes.
+/// Writes review.json/review.md.
 class ReviewStep implements RunStep {
   /// Creates the step; [diffOf] overrides the sandbox diff and
   /// [changedFilesOf] the changed files of the final gate re-run (tests).
@@ -86,6 +94,9 @@ class ReviewStep implements RunStep {
   /// First index of follow-up work packages executed as fix WPs.
   static const int followUpIndexBase = 200;
 
+  /// The marker text of a follow-up that cannot be split into parts that fit one implement call.
+  static const String tooLargeLabel = 'too large for one call';
+
   /// The step settings.
   final ReviewSpec spec;
 
@@ -101,6 +112,52 @@ class ReviewStep implements RunStep {
     for (final o in kReviewRedOptions)
       if (canFix || o.id != 'fix') o,
   ];
+
+  /// Sizes one fix work package against the implement output [budget] from the
+  /// sizes of [files]: a fitting package comes back unchanged as the only part;
+  /// an oversized one is split by the estimate's proposal into parts titled
+  /// `(part k/n)` (same details, covers and hub files, owned files chunked);
+  /// when no split fits, parts is empty and tooLarge carries the reason.
+  static ({List<PlanWorkPackage> parts, int estimateTokens, String? tooLarge}) sizeFixWorkPackage(
+    PlanWorkPackage wp,
+    List<SourceFile> files,
+    int budget,
+  ) {
+    final split = proposeWpSplit(wp, files, budget);
+    final tokens = split.estimate.tokens;
+    if (split.needsNoSplit) return (parts: [wp], estimateTokens: tokens, tooLarge: null);
+    if (!split.fits || split.chunks.isEmpty) {
+      final why = split.unsplittable.isEmpty
+          ? 'the hub files alone exceed it'
+          : [for (final u in split.unsplittable) '${u.path} alone ~${u.tokens} tokens'].join(', ');
+      return (
+        parts: const <PlanWorkPackage>[],
+        estimateTokens: tokens,
+        tooLarge: '$tooLargeLabel: ~$tokens output tokens estimated against the implement output budget of '
+            '$budget tokens; no split fits ($why)',
+      );
+    }
+    final n = split.chunks.length;
+    return (
+      parts: [
+        for (var k = 0; k < n; k++)
+          PlanWorkPackage(
+            index: wp.index,
+            title: '${wp.title} (part ${k + 1}/$n)',
+            goal: wp.goal,
+            deliverable: wp.deliverable,
+            files: List.unmodifiable(split.chunks[k].files),
+            hubFiles: wp.hubFiles,
+            details: wp.details,
+            manualTasks: wp.manualTasks,
+            acceptance: wp.acceptance,
+            covers: wp.covers,
+          ),
+      ],
+      estimateTokens: tokens,
+      tooLarge: null,
+    );
+  }
 
   @override
   String get type => 'review';
@@ -128,8 +185,12 @@ class ReviewStep implements RunStep {
         return _finish(ctx, pass, loop, 'passed');
       }
       final _Candidates candidates = loop.round < loop.maxRounds
-          ? _fixWorkPackages(ctx, pass, loop.nextIndex, loop.round)
-          : (wps: const <PlanWorkPackage>[], dropped: const <Map<String, Object?>>[]);
+          ? _fixWorkPackages(ctx, executor, pass, loop)
+          : (
+              wps: const <PlanWorkPackage>[],
+              dropped: const <Map<String, Object?>>[],
+              tooLarge: const <Map<String, Object?>>[],
+            );
       final canFix = candidates.wps.isNotEmpty;
       _persist(ctx, pass, loop, null);
       final String choice;
@@ -142,7 +203,9 @@ class ReviewStep implements RunStep {
       } else {
         choice = await _askReviewRed(ctx, pass, touched, candidates, loop);
       }
-      loop.history.add(_roundJson(pass, loop.round, choice, dropped: candidates.dropped));
+      loop.history.add(
+        _roundJson(pass, loop.round, choice, dropped: candidates.dropped, tooLarge: candidates.tooLarge),
+      );
       if (choice == 'fix' && canFix) {
         loop.round++;
         final failed = await _fixRound(ctx, executor, plan, candidates.wps, loop);
@@ -284,6 +347,7 @@ class ReviewStep implements RunStep {
         'seam conflicts ${review.seamConflicts.length}';
     final uncovered = pass.uncovered;
     final titles = [for (final wp in review.followUps) wp.title];
+    final tooLargeTitles = [for (final t in candidates.tooLarge) '${t['title']}'];
     final String whyNoFix;
     if (canFix) {
       whyNoFix = '';
@@ -291,13 +355,16 @@ class ReviewStep implements RunStep {
       whyNoFix = 'no blocker/major follow-up work package exists';
     } else if (loop.round >= loop.maxRounds) {
       whyNoFix = 'no fix round left (fixRounds ${loop.maxRounds}, used ${loop.round})';
+    } else if (candidates.tooLarge.isNotEmpty) {
+      whyNoFix = 'every remaining follow-up is $tooLargeLabel (no split into parts fits the implement output budget)';
     } else {
       whyNoFix = 'no follow-up has a valid file inside the write scopes';
     }
     final question =
         'The review of ${touched.join(', ')} is NOT PASSED ($counts)'
         '${uncovered.isEmpty ? '' : '; uncovered decisions: ${uncovered.join(', ')}'}'
-        '${titles.isEmpty ? '' : '; follow-ups: ${titles.join('; ')}'}. '
+        '${titles.isEmpty ? '' : '; follow-ups: ${titles.join('; ')}'}'
+        '${tooLargeTitles.isEmpty ? '' : '; $tooLargeLabel (not run): ${tooLargeTitles.join('; ')}'}. '
         '${canFix ? 'Fix, accept or stop?' : 'Accept or stop?'}';
     final context = StringBuffer()
       ..writeln('Why not passed:');
@@ -315,6 +382,22 @@ class ReviewStep implements RunStep {
     if (review.followUps.isEmpty) context.writeln('- none');
     for (final wp in review.followUps) {
       context.writeln('- ${wp.title}${wp.files.isEmpty ? '' : ' (files: ${wp.files.join(', ')})'}');
+    }
+    if (candidates.wps.isNotEmpty) {
+      context
+        ..writeln()
+        ..writeln('Fix WPs a fix round runs (sized against the implement output budget):');
+      for (final wp in candidates.wps) {
+        context.writeln('- WP ${wp.index} ${wp.title} (files: ${wp.writtenFiles.join(', ')})');
+      }
+    }
+    if (candidates.tooLarge.isNotEmpty) {
+      context
+        ..writeln()
+        ..writeln('Follow-ups $tooLargeLabel (never run; split them by hand or accept/stop):');
+      for (final t in candidates.tooLarge) {
+        context.writeln('- ${t['title']}: ${t['reason']} (files: ${_list(t['files']).join(', ')})');
+      }
     }
     if (candidates.dropped.isNotEmpty) {
       context
@@ -352,11 +435,15 @@ class ReviewStep implements RunStep {
     return 'stop';
   }
 
-  _Candidates _fixWorkPackages(StepContext ctx, _ReviewPass pass, int firstIndex, int round) {
+  _Candidates _fixWorkPackages(StepContext ctx, WpExecutor executor, _ReviewPass pass, _Loop loop) {
     final review = pass.review;
+    final round = loop.round;
     final wps = <PlanWorkPackage>[];
     final dropped = <Map<String, Object?>>[];
-    var index = firstIndex;
+    final tooLarge = <Map<String, Object?>>[];
+    final budget = WpExecutor.outputBudgetOf(ctx);
+    WpSnapshot? snap;
+    var index = loop.nextIndex;
     for (final up in review.followUps) {
       final files = <String>[];
       final hubs = <String>[];
@@ -422,20 +509,52 @@ class ReviewStep implements RunStep {
       sb.writeln(
         'Fix exactly these findings and keep everything else intact. Every public member you add or change gets a one-line doc comment.',
       );
-      wps.add(
-        PlanWorkPackage(
-          index: index++,
-          title: up.title,
-          goal: up.goal.isEmpty ? 'Fix the review finding: ${up.title}' : up.goal,
-          deliverable: up.deliverable.isEmpty ? 'The review finding is fixed and the per-WP gates are green' : up.deliverable,
-          files: List.unmodifiable(files),
-          hubFiles: List.unmodifiable(hubs),
-          details: sb.toString().trim(),
-          manualTasks: up.manualTasks,
-          acceptance: up.acceptance,
-          covers: [for (final g in gaps) g.decisionId],
-        ),
+      final candidate = PlanWorkPackage(
+        index: index,
+        title: up.title,
+        goal: up.goal.isEmpty ? 'Fix the review finding: ${up.title}' : up.goal,
+        deliverable: up.deliverable.isEmpty ? 'The review finding is fixed and the per-WP gates are green' : up.deliverable,
+        files: List.unmodifiable(files),
+        hubFiles: List.unmodifiable(hubs),
+        details: sb.toString().trim(),
+        manualTasks: up.manualTasks,
+        acceptance: up.acceptance,
+        covers: [for (final g in gaps) g.decisionId],
       );
+      final current = snap ??= executor.snapshot();
+      final sized = sizeFixWorkPackage(candidate, current.files, budget);
+      final reason = sized.tooLarge;
+      if (reason != null) {
+        final entry = <String, Object?>{
+          'title': up.title,
+          'reason': reason,
+          'estimateTokens': sized.estimateTokens,
+          'budget': budget,
+          'files': candidate.writtenFiles,
+          'round': round,
+        };
+        tooLarge.add(entry);
+        if (!loop.tooLarge.any((t) => t['title'] == up.title)) loop.tooLarge.add(entry);
+        ctx.emit(RunEventType.warning, {
+          'message': 'review follow-up "${up.title}" is $tooLargeLabel - not run: $reason',
+          ...entry,
+        });
+        continue;
+      }
+      if (sized.parts.length > 1) {
+        ctx.emit(RunEventType.info, {
+          'message':
+              'review follow-up "${up.title}": ~${sized.estimateTokens} tokens over the implement output budget '
+              '($budget) - split into ${sized.parts.length} part(s)',
+          'title': up.title,
+          'estimateTokens': sized.estimateTokens,
+          'budget': budget,
+          'parts': [for (final p in sized.parts) p.files],
+        });
+      }
+      for (final part in sized.parts) {
+        wps.add(part.withIndex(index++));
+      }
     }
     for (final d in dropped) {
       ctx.emit(RunEventType.warning, {
@@ -443,7 +562,7 @@ class ReviewStep implements RunStep {
         ...d,
       });
     }
-    return (wps: wps, dropped: dropped);
+    return (wps: wps, dropped: dropped, tooLarge: tooLarge);
   }
 
   static bool _mentions(String text, String id) {
@@ -489,7 +608,7 @@ class ReviewStep implements RunStep {
     });
     for (final wp in wps) {
       ctx.cancel.throwIfCancelled();
-      final r = await executor.execute(wp, perWpGates: perWp, fixAttempts: 1, plan: plan);
+      final r = await executor.execute(wp, perWpGates: perWp, fixAttempts: 1, plan: plan, restrictContext: true);
       loop.fixes.add({
         'round': round,
         'wp': r.index,
@@ -551,7 +670,7 @@ class ReviewStep implements RunStep {
     );
   }
 
-  void _recordFindings(StepContext ctx, _ReviewPass pass, {required bool accepted}) {
+  void _recordFindings(StepContext ctx, _ReviewPass pass, _Loop loop, {required bool accepted}) {
     final suffix = accepted ? ' (accepted by a human)' : '';
     for (final f in pass.kept) {
       if (f.isFollowUpWorthy) {
@@ -587,13 +706,24 @@ class ReviewStep implements RunStep {
         ),
       );
     }
+    for (final t in loop.tooLarge) {
+      recordFinding(
+        ctx,
+        GateFinding(
+          source: 'review',
+          severity: 'major',
+          text: 'review follow-up "${t['title']}" not run - ${t['reason']}$suffix',
+          paths: [for (final p in _list(t['files'])) '$p'],
+        ),
+      );
+    }
   }
 
   StepOutcome _finish(StepContext ctx, _ReviewPass pass, _Loop loop, String decision) {
     final review = pass.review;
     final accepted = !review.passed && decision == 'accept';
     final stopped = !review.passed && !accepted;
-    _recordFindings(ctx, pass, accepted: accepted);
+    _recordFindings(ctx, pass, loop, accepted: accepted);
     final record = _persist(ctx, pass, loop, decision);
     final gaps = review.coverage.where((r) => !r.isCovered).length;
     final note =
@@ -601,6 +731,7 @@ class ReviewStep implements RunStep {
         '${pass.kept.length - pass.blockerOrMajor} minor, ${review.followUps.length} follow-up(s)'
         '${review.coverage.isEmpty ? '' : ', ${review.coverage.length - gaps}/${review.coverage.length} decision(s) covered'}'
         '${loop.round == 0 ? '' : ', ${loop.round} fix round(s) with ${loop.fixes.length} fix WP(s)'}'
+        '${loop.tooLarge.isEmpty ? '' : ', ${loop.tooLarge.length} follow-up(s) $tooLargeLabel'}'
         '${accepted ? ' - accepted by a human' : ''}'
         '${stopped ? ' - stopped by a human (needs changes)' : ''}';
     final artifacts = <String, Object?>{reviewKey: record, needsChangesKey: stopped};
@@ -613,6 +744,7 @@ class ReviewStep implements RunStep {
     int round,
     String decision, {
     List<Map<String, Object?>> dropped = const [],
+    List<Map<String, Object?>> tooLarge = const [],
   }) => {
     'round': round,
     'passed': pass.review.passed,
@@ -622,6 +754,7 @@ class ReviewStep implements RunStep {
     'uncovered': pass.uncovered,
     'decision': decision,
     if (dropped.isNotEmpty) 'droppedFiles': dropped,
+    if (tooLarge.isNotEmpty) 'tooLargeFollowUps': [for (final t in tooLarge) t['title']],
   };
 
   Map<String, Object?> _persist(StepContext ctx, _ReviewPass pass, _Loop loop, String? decision) {
@@ -638,6 +771,7 @@ class ReviewStep implements RunStep {
       'coverage': [for (final r in review.coverage) r.toJson()],
       'followUpWorkPackages': [for (final wp in review.followUps) ReviewReduceOutput.followUpJson(wp)],
       'droppedFollowUps': review.droppedFollowUps,
+      'tooLargeFollowUps': loop.tooLarge,
       'manualTasksToVerify': review.manualTasksToVerify,
       'lessonCandidates': review.lessonCandidates,
       'mappers': [for (final m in pass.maps) m.toJson()],
@@ -657,6 +791,7 @@ class ReviewStep implements RunStep {
       'findings': pass.kept.length,
       'fixRounds': loop.round,
       'fixWps': loop.fixes.length,
+      'tooLargeFollowUps': loop.tooLarge.length,
       'humanDecision': decision,
       'accepted': !review.passed && decision == 'accept',
       'coverage': {
@@ -856,6 +991,14 @@ class ReviewStep implements RunStep {
     if (review.followUps.isEmpty) sb.writeln('none');
     for (final wp in review.followUps) {
       sb.writeln('- ${wp.title}${wp.files.isEmpty ? '' : ' (files: ${wp.files.join(', ')})'}');
+    }
+    if (loop.tooLarge.isNotEmpty) {
+      sb
+        ..writeln()
+        ..writeln('## Follow-ups $tooLargeLabel (not run)');
+      for (final t in loop.tooLarge) {
+        sb.writeln('- ${t['title']}: ${t['reason']} (files: ${_list(t['files']).join(', ')})');
+      }
     }
     if (loop.fixes.isNotEmpty) {
       sb

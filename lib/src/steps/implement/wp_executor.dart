@@ -354,7 +354,9 @@ class WpExecutor extends RunHook {
   /// [perWpGates] on every touched project plus the WP's acceptance tests,
   /// checks that every owned file was written or listed as unchanged,
   /// commits exactly the written and deleted paths and persists the trail.
-  /// Throws RunCancelled when cancelled.
+  /// With [restrictContext] (review fix WPs) only the WP's own and hub files
+  /// plus their direct imports are attached in full - no dossier or contract
+  /// files. Throws RunCancelled when cancelled.
   Future<WpResult> execute(
     PlanWorkPackage wp, {
     String? fixHint,
@@ -362,6 +364,7 @@ class WpExecutor extends RunHook {
     int fixAttempts = 2,
     PlanConfig? plan,
     int? contextBudgetTokens,
+    bool restrictContext = false,
   }) async {
     final ctx = context;
     final workspace = ctx.bundle.workspace;
@@ -386,8 +389,8 @@ class WpExecutor extends RunHook {
     final wpProjects = {
       for (final f in wp.writtenFiles) firstPathSegment(f),
     }.where((p) => workspace.project(p) != null).toSet();
-    final contract = ContextSelector.contractFilesFor(wpProjects, workspace);
-    final dossier = dossierFiles(ctx.blackboard);
+    final contract = restrictContext ? const <String>[] : ContextSelector.contractFilesFor(wpProjects, workspace);
+    final dossier = restrictContext ? const <String>[] : dossierFiles(ctx.blackboard);
     final dossierText = dossierSummary(ctx.blackboard);
     final decisions = ctx.decisions;
     final covered = ImplementPart.coveredDecisions(wp, [...decisions, ...?usedPlan?.decisions]);
@@ -397,6 +400,7 @@ class WpExecutor extends RunHook {
       'wp': wp.index,
       'files': wp.files,
       'hubFiles': wp.hubFiles,
+      if (restrictContext) 'restrictedContext': true,
       if (covered.isNotEmpty) 'covers': [for (final d in covered) d.id],
     });
 
