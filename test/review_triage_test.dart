@@ -239,6 +239,8 @@ const Map<String, Object?> _blankFinding = {
   'text': 'greeting ignores blank names',
   'path': 'hello_pkg/lib/src/greeting.dart',
   'citation': 'hello_pkg/lib/src/greeting.dart:2',
+  'triggerKind': 'reachable',
+  'trigger': 'greeting is called with a blank or whitespace-only name',
 };
 
 Map<String, Object?> _mapper(List<Map<String, Object?>> findings) => {
