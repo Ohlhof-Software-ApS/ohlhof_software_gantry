@@ -236,6 +236,13 @@ class ImplementStep implements RunStep {
     return '$openQuestionsSignaturePrefix${joined.length > 400 ? joined.substring(0, 400) : joined}';
   }
 
+  /// The recommendation line of [q] in the open-questions escalation context, with a `⚠ conflicts with [ids]` marker when its recommendation contradicts decisions.
+  static String recommendationLine(SkeletonOpenQuestion q) {
+    final recommendation = q.recommendation.isEmpty ? '(none)' : q.recommendation;
+    final marker = q.conflictsWith.isEmpty ? '' : ' ⚠ conflicts with [${q.conflictsWith.join(', ')}]';
+    return '   recommendation: $recommendation$marker';
+  }
+
   Future<bool> _askOpenQuestions(StepContext ctx, List<SkeletonOpenQuestion> questions) async {
     final context = StringBuffer()
       ..writeln('The derive skeleton lists ${questions.length} design choice(s) the binding decisions do not settle:')
@@ -244,7 +251,7 @@ class ImplementStep implements RunStep {
       final q = questions[i];
       context.writeln('${i + 1}. ${q.question}');
       if (q.options.isNotEmpty) context.writeln('   options: ${q.options.join(' | ')}');
-      context.writeln('   recommendation: ${q.recommendation.isEmpty ? '(none)' : q.recommendation}');
+      context.writeln(recommendationLine(q));
     }
     context
       ..writeln()

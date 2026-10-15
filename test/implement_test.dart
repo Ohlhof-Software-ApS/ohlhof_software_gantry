@@ -5,6 +5,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:ohlhof_software_ai_core/routing.dart' show StageRunner;
+import 'package:ohlhof_software_ai_core/schema.dart';
 import 'package:ohlhof_software_gantry/gantry.dart';
 import 'package:ohlhof_software_gantry/src/context/output_estimate.dart';
 import 'package:test/test.dart';
@@ -361,11 +362,12 @@ Map<String, Object?> _implemented(String file, String code) => {
   'summary': 'done',
 };
 
-/// One open question of a skeleton answer.
-Map<String, Object?> _question(String question, String recommendation) => {
+/// One open question of a skeleton answer; [conflictsWith] adds the key when given.
+Map<String, Object?> _question(String question, String recommendation, {List<String>? conflictsWith}) => {
   'question': question,
   'options': ['shared helper', 'one helper per caller'],
   'recommendation': recommendation,
+  'conflictsWith': ?conflictsWith,
 };
 
 /// New owned files enough to exceed the built-in implement output budget.
@@ -781,7 +783,9 @@ void main() {
           [
             _wp(1, ['hello_pkg/lib/src/greeting.dart'], ['d1', 'd2']),
           ],
-          openQuestions: [_question('Should the greeting share a helper with the farewell?', 'shared helper')],
+          openQuestions: [
+            _question('Should the greeting share a helper with the farewell?', 'shared helper', conflictsWith: ['d2']),
+          ],
         ),
         _detailsJson('Add greeting(name).'),
         _implemented('hello_pkg/lib/src/greeting.dart', "/// Greets.\nString greeting(String n) => 'Hello, \$n!';\n"),
@@ -805,6 +809,7 @@ void main() {
       expect(escalation.options.map((o) => o.id), ['proceed', 'abort']);
       expect(escalation.question, contains('share a helper with the farewell'));
       expect(escalation.context, contains('shared helper'));
+      expect(escalation.context, contains('   recommendation: shared helper ⚠ conflicts with [d2]'));
       expect(escalation.signature, startsWith(ImplementStep.openQuestionsSignaturePrefix));
       expect(provider.requests, hasLength(3));
       expect(provider.requests[0].part, isA<DeriveSkeletonPart>());
@@ -818,6 +823,7 @@ void main() {
       expect(derived.keys.toSet(), {'gantry', 'name', 'goal', 'workPackages', 'changeSummary'});
       final skeleton = ctx.folder.readJson(ImplementStep.skeletonFile) as Map;
       expect(skeleton['openQuestions'], hasLength(1));
+      expect(((skeleton['openQuestions'] as List).single as Map)['conflictsWith'], ['d2']);
     });
 
     test('proceed without text records the recommendations as a constraint for the details prompt', () async {
@@ -847,6 +853,7 @@ void main() {
       expect(provider.requests[1].part, isA<DeriveDetailsPart>());
       expect(provider.requests[1].input, contains('a constant in greeting.dart'));
       expect(ctx.decisions.where((d) => d.fromAnswer && d.isConstraint), hasLength(1));
+      expect(ctx.escalations.list().single.context, isNot(contains('⚠')));
     });
 
     test('abort on the open questions fails the step before any details call', () async {
@@ -916,7 +923,69 @@ void main() {
       }, name: 'n');
       expect(parsed.openQuestions.single.question, 'Q?');
       expect(parsed.openQuestions.single.recommendation, 'R');
+      expect(parsed.openQuestions.single.conflictsWith, isEmpty);
       expect(parsed.raw.containsKey('openQuestions'), isFalse);
+    });
+
+    test('the skeleton instructions require test-file ownership and open questions for ownership doubts', () {
+      final instructions = const DeriveSkeletonPart().systemInstructions;
+      expect(instructions, contains('test helper'));
+      expect(instructions, contains('files or hubFiles'));
+      expect(instructions, contains('open question'));
+      expect(instructions, contains('acceptance tests need'));
+      expect(instructions, contains('conflictsWith'));
+    });
+
+    test('the openQuestions items schema carries conflictsWith as an array of strings', () {
+      const part = DeriveSkeletonPart();
+      final oq = part.properties.firstWhere((p) => p.name == 'openQuestions') as ArrayProperty;
+      final conflicts = oq.objectProperties!['conflictsWith'];
+      expect(conflicts, isA<ArrayProperty>());
+      expect((conflicts! as ArrayProperty).itemsType, JsonPropertyType.string);
+      expect(oq.requiredItemProperties, isNull);
+      expect(jsonEncode(oq.toSchema(SchemaDialect.openaiStrict)), contains('conflictsWith'));
+    });
+
+    test('SkeletonOpenQuestion parses conflictsWith tolerantly and round-trips through toJson', () {
+      final questions = SkeletonOpenQuestion.parseList([
+        {
+          'question': 'Q',
+          'options': ['a'],
+          'recommendation': 'a',
+          'conflictsWith': ['d1', 'd2', ' d1 ', ''],
+        },
+        {'question': 'R'},
+        {'question': 'S', 'conflictsWith': 'd3'},
+      ]);
+      expect(questions, hasLength(3));
+      expect(questions[0].conflictsWith, ['d1', 'd2']);
+      expect(questions[1].conflictsWith, isEmpty);
+      expect(questions[2].conflictsWith, isEmpty);
+
+      final json = questions[0].toJson();
+      expect(json['conflictsWith'], ['d1', 'd2']);
+      expect(questions[1].toJson()['conflictsWith'], isEmpty);
+
+      final again = SkeletonOpenQuestion.parseList([json]).single;
+      expect(again.question, questions[0].question);
+      expect(again.options, questions[0].options);
+      expect(again.recommendation, questions[0].recommendation);
+      expect(again.conflictsWith, questions[0].conflictsWith);
+    });
+
+    test('the escalation recommendation line shows the conflict marker only for a non-empty list', () {
+      const conflicting = SkeletonOpenQuestion(question: 'Q', recommendation: 'use X', conflictsWith: ['d1', 'd2']);
+      final line = ImplementStep.recommendationLine(conflicting);
+      expect(line, '   recommendation: use X ⚠ conflicts with [d1, d2]');
+      expect(line, contains('⚠ conflicts with [d1, d2]'));
+      expect(line, contains('use X'));
+
+      const clean = SkeletonOpenQuestion(question: 'Q', recommendation: 'use X');
+      expect(ImplementStep.recommendationLine(clean), '   recommendation: use X');
+      expect(ImplementStep.recommendationLine(clean), isNot(contains('⚠')));
+
+      const noRecommendation = SkeletonOpenQuestion(question: 'Q', conflictsWith: ['d1']);
+      expect(ImplementStep.recommendationLine(noRecommendation), '   recommendation: (none) ⚠ conflicts with [d1]');
     });
 
     test('the shared preamble carries the pragmatism rule', () {

@@ -17,6 +17,14 @@ List<String> _strings(Object? raw) => [
       if (_s(x).isNotEmpty) _s(x),
 ];
 
+List<String> _uniqueStrings(Object? raw) {
+  final seen = <String>{};
+  return [
+    for (final s in _strings(raw))
+      if (seen.add(s)) s,
+  ];
+}
+
 /// The doc-comment lint rule every stage instruction carries (unintended_html_in_doc_comment).
 const String kDocCommentRule = 'In Dart doc comments never write angle-bracket text; use backticks.';
 
@@ -131,10 +139,12 @@ Output budget:
 Sizing and order:
 - 3-8 files per work package, fewer when the files are big. A small change is 1-2 packages - do not inflate.
 - Exclusive ownership: a file is in the files list of exactly one package. Files several packages touch additively (a router, a barrel, a page that wires things) go into hubFiles.
+- Test ownership: every test file or test helper that asserts behaviour a work package changes, or that its acceptance tests need, must be in that work package's files or hubFiles. If you doubt whether a package may touch a file outside its files/hubFiles, raise it as an open question instead of deciding silently.
 - Foundation and seams first (types, DTOs, contracts), then the packages that reach the intent, cleanup last.
 - $kExemplarRule
 Open questions:
-- openQuestions: list every design choice the binding decisions do not settle and that would change the code (question, options, recommendation). Never guess them and never circle on them - list them and plan the packages so they work with the recommendation. Gantry asks me before any package is detailed. Empty when there is none.
+- openQuestions: list every design choice the binding decisions do not settle and that would change the code (question, options, recommendation, conflictsWith). Never guess them and never circle on them - list them and plan the packages so they work with the recommendation. Gantry asks me before any package is detailed. Empty when there is none.
+- conflictsWith: check every recommendation against the binding decisions and list the ids of the decisions it would contradict; the list is empty when there is no conflict.
 Every package carries:
 - index (1..n), title and goal (one line each), deliverable (verifiable: compiles / a test passes / ...),
 - files and hubFiles: exact paths starting with the project folder, inside a writable scope with an allowed extension (see WRITE POLICY); existing paths verbatim from the surface map, new files next to their neighbours,
@@ -145,7 +155,7 @@ changeSummary: a short markdown list - how many packages, what each delivers, wh
 [/tasks]
 [output]
 workPackages => sequential packages (index, title, goal, deliverable, files, hubFiles, acceptance, covers);
-openQuestions => design choices the decisions leave open (question, options, recommendation); empty when none;
+openQuestions => design choices the decisions leave open (question, options, recommendation, conflictsWith = ids of the decisions the recommendation contradicts, empty when none); empty when none;
 changeSummary => short markdown;
 [/output]
 ''';
@@ -260,7 +270,12 @@ class UnchangedFile {
 /// One design choice the binding decisions leave open, as the derive skeleton listed it.
 class SkeletonOpenQuestion {
   /// Creates an open question.
-  const SkeletonOpenQuestion({required this.question, this.options = const [], this.recommendation = ''});
+  const SkeletonOpenQuestion({
+    required this.question,
+    this.options = const [],
+    this.recommendation = '',
+    this.conflictsWith = const [],
+  });
 
   /// The question.
   final String question;
@@ -271,7 +286,10 @@ class SkeletonOpenQuestion {
   /// The option the skeleton recommends ('' when none).
   final String recommendation;
 
-  /// Parses the `openQuestions` array; entries without a question are dropped.
+  /// Decision ids the recommendation conflicts with (empty when none).
+  final List<String> conflictsWith;
+
+  /// Parses the `openQuestions` array; entries without a question are dropped; a missing or non-list `conflictsWith` becomes empty (entries trimmed, empty ones and duplicates dropped).
   static List<SkeletonOpenQuestion> parseList(Object? raw) => [
     if (raw is List)
       for (final item in raw)
@@ -280,11 +298,17 @@ class SkeletonOpenQuestion {
             question: _s(item['question']),
             options: List.unmodifiable(_strings(item['options'])),
             recommendation: _s(item['recommendation']),
+            conflictsWith: List.unmodifiable(_uniqueStrings(item['conflictsWith'])),
           ),
   ];
 
   /// JSON representation.
-  Map<String, Object?> toJson() => {'question': question, 'options': options, 'recommendation': recommendation};
+  Map<String, Object?> toJson() => {
+    'question': question,
+    'options': options,
+    'recommendation': recommendation,
+    'conflictsWith': conflictsWith,
+  };
 }
 
 /// Which binding decisions the work packages of a plan cover.
@@ -896,6 +920,7 @@ class DeriveSkeletonPart implements StructuredCallPart {
         'question': StringProperty('question'),
         'options': ArrayProperty('options', itemsType: JsonPropertyType.string),
         'recommendation': StringProperty('recommendation'),
+        'conflictsWith': ArrayProperty('conflictsWith', itemsType: JsonPropertyType.string),
       },
     ),
     StringProperty('changeSummary'),
