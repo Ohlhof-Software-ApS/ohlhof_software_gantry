@@ -195,8 +195,9 @@ class WpSnapshot {
 /// fix loop under the stop rules, a commit of exactly the applier's paths,
 /// trail; a failed implement call gets a diagnosis (rescue auto) whose
 /// sticking point (or the failed response tail) is handed to the next
-/// attempt. A registered service and a RunHook (attaches to the run in
-/// beforeSteps); triage reuses it.
+/// attempt, and the last route of an exhausted chain is diagnosed before the
+/// lastrung escalation. A registered service and a RunHook (attaches to the
+/// run in beforeSteps); triage reuses it.
 class WpExecutor extends RunHook {
   /// Creates an executor; [projectRootOf] and [commit] default to the
   /// workspace sandbox (tests inject their own).
@@ -421,7 +422,9 @@ class WpExecutor extends RunHook {
   /// runner chose (sticky chain route or the same route) without consuming a
   /// fix attempt; when [rescue] (default: the implement step's `rescue`) is
   /// not off, an exhausted-output failure first gets a diagnosis whose
-  /// sticking point is handed to the next attempt. Throws RunCancelled when cancelled.
+  /// sticking point is handed to the next attempt, and the last route of an
+  /// exhausted chain is diagnosed before the escalation. Throws RunCancelled
+  /// when cancelled.
   Future<WpResult> execute(
     PlanWorkPackage wp, {
     String? fixHint,
@@ -540,7 +543,7 @@ class WpExecutor extends RunHook {
     } catch (error) {
       if (ctx.cancel.isCancelled) rethrow;
       ctx.emit(RunEventType.warning, {
-        'message': 'WP $n: diagnosis call failed ($error) - the next attempt gets the failed response tail',
+        'message': 'WP $n: diagnosis call failed ($error) - the raw cause or the failed response tail is used instead',
         'wp': n,
       });
       return null;
@@ -672,7 +675,30 @@ class WpExecutor extends RunHook {
       final runner = ctx.stageRunner('implement');
       final failureRunner = runner is CallFailureStageRunner ? runner : null;
       final before = _routeLabelOf(ctx, failureRunner, wp.index);
-      failureRunner?.rescueMode = failedRoutes.contains(before) ? kRescueOff : kRescueAuto;
+      String? exhaustedCause;
+      if (failureRunner != null) {
+        final active = failureRunner;
+        active.rescueMode = failedRoutes.contains(before) ? kRescueOff : kRescueAuto;
+        active.diagnoseExhausted = diagnosisMode == kRescueOff
+            ? null
+            : (request) async {
+                final failedRoute = request.failedRoute?.label ?? before;
+                final d = await _diagnose(
+                  ctx,
+                  wp,
+                  request,
+                  failedRoute,
+                  _failedTail(ctx, request),
+                  active,
+                  usedPlan,
+                );
+                if (d == null) return null;
+                active.recordDiagnosis(wp.index, failedRoute, d.cause);
+                ctx.folder.writeArtifacts(ctx.blackboard);
+                exhaustedCause = d.cause;
+                return d.cause;
+              };
+      }
 
       Map<String, dynamic> json;
       int inputTokens;
@@ -722,7 +748,7 @@ class WpExecutor extends RunHook {
           WpAttempt(
             route: _routeLabelOf(ctx, failureRunner, wp.index),
             outcome: kWpAttemptFailed,
-            cause: CallFailureStageRunner.chainCauseOf(error) ?? '',
+            cause: exhaustedCause ?? CallFailureStageRunner.chainCauseOf(error) ?? '',
             inputTokens: usageOfError(error)?.inputTokens ?? 0,
           ),
         );

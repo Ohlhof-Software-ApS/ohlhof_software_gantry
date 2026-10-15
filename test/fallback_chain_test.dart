@@ -316,6 +316,67 @@ void main() {
     expect(EscalationStore(folder).list(), hasLength(1));
   });
 
+  test('the last chain route is diagnosed before the lastrung escalation; every route shows its diagnosed cause', () async {
+    final bundle = await fx.load();
+    final cheap = FakeProvider('cheap', [_truncated()]);
+    final big = FakeProvider('big', [_truncated()]);
+    final seen = <String>[];
+    final diagnosed = <String>[];
+    final step = _FnStep('investigate', (ctx) async {
+      final runner = ctx.stageRunner('implement') as CallFailureStageRunner;
+      runner.diagnoseExhausted = (request) async {
+        diagnosed.add('${request.failedRoute?.label} ${request.cause} next=${request.nextRoute?.label}');
+        return 'too_large';
+      };
+      await _wpCall(runner, 2, 1, seen);
+      runner.recordDiagnosis(2, 'cheap:m1', 'open_decision');
+      await _wpCall(runner, 2, 2, seen);
+      return const StepOutcome.succeeded();
+    });
+    final engine = _engine(bundle, step, cheap, big);
+    final folder = await engine.prepare(fx.home);
+    final running = engine.execute(folder);
+
+    final escalation = await _answerNext(folder, EscalationClass.callFailure, 'abort');
+    expect(await running, RunStatus.succeeded);
+    expect(seen, ['next big:m2 after cheap:m1 (OUTPUT_TRUNCATED)', 'failed']);
+    expect(diagnosed, ['big:m2 OUTPUT_TRUNCATED next=null']);
+    expect(escalation.question, startsWith(kAllRoutesFailedSummary));
+    expect(escalation.context, contains('- cheap:m1: open_decision'));
+    expect(escalation.context, contains('- big:m2: too_large'));
+    expect(escalation.context, isNot(contains('- big:m2: OUTPUT_TRUNCATED')));
+    expect(escalation.context, contains('_FAILED.json'));
+    final causes = folder.readArtifacts()[kWpRouteCausesKey] as Map;
+    expect((causes['2'] as Map)['big:m2'], 'too_large');
+  });
+
+  test('a failing diagnosis of the last route never blocks the escalation and keeps the raw cause', () async {
+    final bundle = await fx.load();
+    final cheap = FakeProvider('cheap', [_truncated()]);
+    final big = FakeProvider('big', [_truncated()]);
+    final seen = <String>[];
+    var calls = 0;
+    final step = _FnStep('investigate', (ctx) async {
+      final runner = ctx.stageRunner('implement') as CallFailureStageRunner;
+      runner.diagnoseExhausted = (request) async {
+        calls++;
+        throw StateError('diagnosis down');
+      };
+      await _wpCall(runner, 2, 1, seen);
+      await _wpCall(runner, 2, 2, seen);
+      return const StepOutcome.succeeded();
+    });
+    final engine = _engine(bundle, step, cheap, big);
+    final folder = await engine.prepare(fx.home);
+    final running = engine.execute(folder);
+
+    final escalation = await _answerNext(folder, EscalationClass.callFailure, 'abort');
+    expect(await running, RunStatus.succeeded);
+    expect(calls, 1);
+    expect(escalation.question, startsWith(kAllRoutesFailedSummary));
+    expect(escalation.context, contains('- big:m2: OUTPUT_TRUNCATED'));
+  });
+
   test('without a chain a truncated WP call escalates with reroute_wp and no rescue option', () async {
     fx.write('workspaces/eng/runs/chain.run.yaml', _run(chain: false));
     final bundle = await fx.load();

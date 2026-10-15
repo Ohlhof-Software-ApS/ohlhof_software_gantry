@@ -464,7 +464,8 @@ class CallFailureInfo {
 /// Thrown by a call_failure runner when an implement WP call failed with a chain cause (OUTPUT_TRUNCATED,
 /// OUTPUT_DEGENERATE, provider_failure) and the WP moved to the next route of its fallback chain (or, without a
 /// chain, when the rescue mode asks the WpExecutor to handle an exhausted output); the WpExecutor handles it,
-/// every other caller treats it like abort.
+/// every other caller treats it like abort. Also handed to `CallFailureStageRunner.diagnoseExhausted` when the
+/// last chain route failed (then [nextRoute] is null).
 class RescueRequested implements Exception {
   /// Creates the request.
   const RescueRequested({
@@ -500,7 +501,7 @@ class RescueRequested implements Exception {
   /// The route the failed call ran on (null when unknown).
   final RouteSpec? failedRoute;
 
-  /// The chain route the WP runs on from now on (null when there is no chain).
+  /// The chain route the WP runs on from now on (null when there is no chain or it is exhausted).
   final RouteSpec? nextRoute;
 
   /// The chain cause: OUTPUT_TRUNCATED, OUTPUT_DEGENERATE or provider_failure.
@@ -818,10 +819,11 @@ enum CallFailureChoice {
 /// an implement call that failed with a chain cause moves that WP to the next
 /// chain route (sticky, persisted) and throws RescueRequested; outside a work
 /// package a failed call is retried once on the next chain route (that call
-/// only). When there is no chain, or it is exhausted (lastrung summary), the
-/// escalation offers retry, reroute (run-wide, persisted), reroute_wp (this
-/// WP, or the repeated call outside one) and abort. RunCancelled always
-/// propagates; a call tagged `noEscalate` rethrows unasked.
+/// only). When there is no chain, or it is exhausted (lastrung summary, the
+/// last route diagnosed first via [diagnoseExhausted]), the escalation offers
+/// retry, reroute (run-wide, persisted), reroute_wp (this WP, or the repeated
+/// call outside one) and abort. RunCancelled always propagates; a call tagged
+/// `noEscalate` rethrows unasked.
 class CallFailureStageRunner extends StageRunner {
   /// Creates the runner for [role] on the shared [runResolver]; route-specific provider keys missing from [providers] alias the provider-default instance.
   CallFailureStageRunner({
@@ -860,6 +862,11 @@ class CallFailureStageRunner extends StageRunner {
   /// walk, the mode only matters without a chain: then an exhausted WP implement call throws RescueRequested
   /// (no next route) unless the mode is off.
   String rescueMode = kRescueOff;
+
+  /// Diagnoses the failed call on the LAST route of an exhausted WP chain before the lastrung escalation (set by the
+  /// WpExecutor per call; null skips it); called only for OUTPUT_TRUNCATED and OUTPUT_DEGENERATE, never retried,
+  /// returns the diagnosed cause (null or a throw keeps the raw cause).
+  Future<String?> Function(RescueRequested request)? diagnoseExhausted;
 
   /// Per-WP route causes for the lastrung list: wp index as string, then route label, then cause (shared via the blackboard).
   Map<String, Map<String, String>> routeCauses = <String, Map<String, String>>{};
@@ -1026,6 +1033,7 @@ class CallFailureStageRunner extends StageRunner {
         } catch (error) {
           if (isCancelled?.call() ?? false) rethrow;
           if (noEscalate) rethrow;
+          final failureInfo = callSink.lastFailure;
           var recommendation = recommendationFor(error, inWp: wp != null);
           var lead = '';
           var heading = '';
@@ -1055,6 +1063,27 @@ class CallFailureStageRunner extends StageRunner {
                 throw _chainRequest(stage, error, wp, failed, next, cause);
               }
               if (chain.last.label == failed.label) {
+                final diagnose = diagnoseExhausted;
+                if (diagnose != null && (cause == 'OUTPUT_TRUNCATED' || cause == 'OUTPUT_DEGENERATE')) {
+                  String? diagnosed;
+                  try {
+                    diagnosed = await diagnose(_chainRequest(stage, error, wp, failed, null, cause));
+                  } on RunCancelled {
+                    rethrow;
+                  } catch (diagnosisError) {
+                    if (isCancelled?.call() ?? false) rethrow;
+                    diagnosed = null;
+                    _emit(RunEventType.warning, {
+                      'message':
+                          'call_failure: diagnosis of the last route ${failed.label} of WP $wp failed '
+                          '($diagnosisError) - the raw cause $cause is kept',
+                      'role': role,
+                      'wp': wp,
+                    });
+                  }
+                  final d = diagnosed?.trim() ?? '';
+                  if (d.isNotEmpty) causes[failed.label] = d;
+                }
                 lead = kAllRoutesFailedSummary;
                 heading = 'Routes tried (implement fallback chain of WP $wp):';
                 lines = [for (final r in chain) '- ${r.label}: ${causes[r.label] ?? '(cause not recorded)'}'];
@@ -1097,6 +1126,7 @@ class CallFailureStageRunner extends StageRunner {
             stage,
             error,
             wp,
+            failure: failureInfo,
             recommendation: recommendation,
             lead: lead,
             routesHeading: heading,
@@ -1123,19 +1153,20 @@ class CallFailureStageRunner extends StageRunner {
     String stage,
     Object error,
     int? wp, {
+    CallFailureInfo? failure,
     required String recommendation,
     String lead = '',
     String routesHeading = '',
     List<String> routeLines = const [],
   }) async {
-    final failure = callSink.lastFailure;
+    final failed = failure ?? callSink.lastFailure;
     var note = '';
     while (true) {
       final answer = await escalate(
         _escalation(
           stage,
           error,
-          failure,
+          failed,
           recommendation,
           note,
           wp,
