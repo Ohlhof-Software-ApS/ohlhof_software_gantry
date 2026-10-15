@@ -38,7 +38,7 @@ const int kFailedRawTailChars = 4000;
 /// Chars of the raw provider response kept in a FAILED record of the implement role (the rescue reads it).
 const int kImplementFailedRawTailChars = 12000;
 
-/// The stage whose exhausted WP calls can be rescued.
+/// The stage whose WP calls walk the implement fallback chain (fix attempts included).
 const String kRescuableStage = 'implement';
 
 /// Why a FAILED call record carries no usage: the provider reported none on the failure.
@@ -49,6 +49,18 @@ const String kUsageNotExposedNote = kUsageNotReportedNote;
 
 /// Separator between provider id and model in the key of a route-specific provider instance.
 const String kRouteProviderSeparator = '@';
+
+/// Blackboard key of the per-WP route causes: wp index, then route label, then cause.
+const String kWpRouteCausesKey = 'wpRouteCauses';
+
+/// Call tag that makes a call rethrow its failure without chain walk and without escalation.
+const String kNoEscalateTag = 'noEscalate';
+
+/// Call tag and call event key set to true when the call runs on a route from a fallback chain walk.
+const String kFallbackTag = 'fallback';
+
+/// The summary that starts the call_failure question when every route of a WP's chain failed.
+const String kAllRoutesFailedSummary = 'all routes failed: likely a scoping problem (WP too large or under-specified)';
 
 /// [text] cut to [maxChars] with a truncation note.
 String capText(String text, int maxChars) =>
@@ -153,16 +165,18 @@ Map<String, StructuredProvider> withRouteProviderAliases(
 
 /// Resolves a role to provider/model/maxTokens/extraBody from the run's routing
 /// (`wpOverrides[role#wp] ?? overrides[role] ?? routing[role] ?? routing.default`)
-/// and the machine's model profiles.
+/// and the machine's model profiles; also holds the fallback chains of the run file.
 class RunStageResolver implements StageConfigResolver {
-  /// Creates a resolver; [overrides] are run-wide reroutes, [wpOverrides] WP-scoped reroutes from call_failure answers.
+  /// Creates a resolver; [overrides] are run-wide reroutes, [wpOverrides] WP-scoped reroutes, [fallback] the `routing.fallback` lists.
   RunStageResolver(
     this.routing,
     this.machine, {
     Map<String, RouteSpec>? overrides,
     Map<String, RouteSpec>? wpOverrides,
+    Map<String, List<RouteSpec>>? fallback,
   }) : overrides = overrides ?? <String, RouteSpec>{},
-       wpOverrides = wpOverrides ?? <String, RouteSpec>{};
+       wpOverrides = wpOverrides ?? <String, RouteSpec>{},
+       fallback = fallback ?? const <String, List<RouteSpec>>{};
 
   static final RegExp _routePattern = RegExp(r'([A-Za-z0-9._-]+):(\S+)');
 
@@ -178,8 +192,11 @@ class RunStageResolver implements StageConfigResolver {
   /// Role -> route chosen by a human for the rest of the run (mutable).
   final Map<String, RouteSpec> overrides;
 
-  /// `role#wp` -> route chosen by a human for one work package only (mutable).
+  /// `role#wp` -> route chosen by a human or the chain walk for one work package only (mutable).
   final Map<String, RouteSpec> wpOverrides;
+
+  /// Role (or `default`) -> ordered fallback routes after the primary route (set by the step context).
+  Map<String, List<RouteSpec>> fallback;
 
   /// The WP override key of [role] and work package [wp] (`role#wp`).
   static String wpKey(String role, int wp) => '$role$wpKeySeparator$wp';
@@ -191,6 +208,37 @@ class RunStageResolver implements StageConfigResolver {
       if (scoped != null) return scoped;
     }
     return overrides[role] ?? routing[role] ?? routing['default'];
+  }
+
+  /// The ordered chain of [role]: its run-file primary route, then its fallback routes (own list, else the
+  /// `default` list when the role inherits its primary route); entries equal to the primary or duplicated are
+  /// dropped, every entry carries [role]. Length 1 means no chain; empty without any route.
+  List<RouteSpec> chainFor(String role) {
+    final primary = routing[role] ?? routing['default'];
+    if (primary == null) return const <RouteSpec>[];
+    final List<RouteSpec> extra;
+    final own = fallback[role];
+    if (own != null) {
+      extra = own;
+    } else if (role != 'default' && !routing.containsKey(role)) {
+      extra = fallback['default'] ?? const <RouteSpec>[];
+    } else {
+      extra = const <RouteSpec>[];
+    }
+    final seen = <String>{primary.label};
+    return [
+      RouteSpec(role: role, providerId: primary.providerId, model: primary.model),
+      for (final r in extra)
+        if (seen.add(r.label)) RouteSpec(role: role, providerId: r.providerId, model: r.model),
+    ];
+  }
+
+  /// The chain entry of [role] after [current] (matched by label); null when [current] is last or not in the chain.
+  RouteSpec? nextInChain(String role, RouteSpec current) {
+    final chain = chainFor(role);
+    final i = chain.indexWhere((r) => r.label == current.label);
+    if (i < 0 || i + 1 >= chain.length) return null;
+    return chain[i + 1];
   }
 
   /// Switches [RouteSpec.role] to [route] for the rest of the run.
@@ -288,7 +336,7 @@ class FixedRoleResolver implements StageConfigResolver {
   /// The work package of the next resolved call (null outside a work package).
   int? wp;
 
-  /// A route for the next resolved call only (a reroute_wp outside a work package); null uses the routing.
+  /// A route for the next resolved call only (a reroute_wp or a one-shot fallback outside a work package); null uses the routing.
   RouteSpec? callRoute;
 
   /// The profile role of [stage]: the stage itself for a budget role that is no routing role, else [role].
@@ -413,8 +461,10 @@ class CallFailureInfo {
   String get routeLabel => providerId == null ? '(unresolved route)' : '$providerId:$model';
 }
 
-/// Thrown by a call_failure runner when an implement WP call that exhausted its output (OUTPUT_TRUNCATED or
-/// OUTPUT_DEGENERATE) is to be rescued; the WpExecutor runs the rescue, every other caller treats it like abort.
+/// Thrown by a call_failure runner when an implement WP call failed with a chain cause (OUTPUT_TRUNCATED,
+/// OUTPUT_DEGENERATE, provider_failure) and the WP moved to the next route of its fallback chain (or, without a
+/// chain, when the rescue mode asks the WpExecutor to handle an exhausted output); the WpExecutor handles it,
+/// every other caller treats it like abort.
 class RescueRequested implements Exception {
   /// Creates the request.
   const RescueRequested({
@@ -424,6 +474,9 @@ class RescueRequested implements Exception {
     required this.error,
     this.rawTail,
     this.code = '',
+    this.failedRoute,
+    this.nextRoute,
+    this.cause = '',
   });
 
   /// The work package of the failed call.
@@ -444,8 +497,19 @@ class RescueRequested implements Exception {
   /// The failure code (detailsCode or finish reason).
   final String code;
 
+  /// The route the failed call ran on (null when unknown).
+  final RouteSpec? failedRoute;
+
+  /// The chain route the WP runs on from now on (null when there is no chain).
+  final RouteSpec? nextRoute;
+
+  /// The chain cause: OUTPUT_TRUNCATED, OUTPUT_DEGENERATE or provider_failure.
+  final String cause;
+
   @override
-  String toString() => 'RescueRequested: WP $wp $stage call ended $code (failed call: $failedCallFile)';
+  String toString() =>
+      'RescueRequested: WP $wp $stage call ended $code on ${failedRoute?.label ?? '(unknown route)'}'
+      '${nextRoute == null ? '' : ' - next route ${nextRoute!.label}'} (failed call: $failedCallFile)';
 }
 
 /// The error fields a FAILED record carries (including the provider finish reason); non-core errors get nulls.
@@ -489,9 +553,10 @@ String? rawResponseTailOf(Object error, {int maxChars = kFailedRawTailChars}) {
 }
 
 /// Writes every AI call into the run trail: call_started / call_retry /
-/// call_finished events, `calls/seq_step_role.json` records (and
-/// `_FAILED.json` records for failed calls), cost accounting (also for
-/// failed calls whose usage the provider reported) and cost_update events.
+/// call_finished events (with the `route` label and the `fallback` flag),
+/// `calls/seq_step_role.json` records (and `_FAILED.json` records for failed
+/// calls), cost accounting (also for failed calls whose usage the provider
+/// reported) and cost_update events.
 class EventCallLogSink extends CallLogSink {
   /// Creates a sink.
   EventCallLogSink({
@@ -545,6 +610,10 @@ class EventCallLogSink extends CallLogSink {
 
   static String? _provider(StageConfig? c) => c == null ? null : baseProviderIdOf(c.providerId);
 
+  static String? _route(StageConfig? c) => c == null ? null : '${_provider(c)}:${c.model}';
+
+  static bool _fallback(Map<String, Object?> tags) => tags[kFallbackTag] == true;
+
   String _callFile({String suffix = ''}) =>
       'calls/${folder.nextSeq.toString().padLeft(4, '0')}_${_safe(step)}_${_safe(role)}$suffix.json';
 
@@ -577,6 +646,8 @@ class EventCallLogSink extends CallLogSink {
       'stage': stage,
       'provider': _provider(c),
       'model': c.model,
+      'route': _route(c),
+      'fallback': _fallback(tags),
       'maxTokens': c.maxTokens,
     }, step: step);
   }
@@ -604,6 +675,8 @@ class EventCallLogSink extends CallLogSink {
       'ok': true,
       'provider': _provider(r.config),
       'model': r.config.model,
+      'route': _route(r.config),
+      'fallback': _fallback(r.tags),
       'attempts': r.attempts,
       'inputTokens': usage.inputTokens,
       'outputTokens': usage.outputTokens,
@@ -667,6 +740,8 @@ class EventCallLogSink extends CallLogSink {
       'ok': false,
       'provider': provider,
       'model': c?.model,
+      'route': _route(c),
+      'fallback': _fallback(tags),
       'attempts': attempts,
       'errorClass': described['class'],
       'detailsCode': described['detailsCode'],
@@ -722,22 +797,19 @@ enum CallFailureChoice {
   /// Only the current work package (or, outside one, the repeated call) switches to a new route; the call runs again.
   rerouteWp,
 
-  /// The exhausted implement WP call is rescued: a RescueRequested is thrown to the WpExecutor.
-  rescue,
-
   /// The error is rethrown; the step fails as without the escalation.
   abort,
 }
 
-/// A StageRunner that turns a finally failed call (non-retryable or after the
-/// core retries) into a call_failure escalation: retry repeats the call,
-/// reroute switches the role's route for the rest of the run (persisted in
-/// the run folder), reroute_wp switches it for the current work package only
-/// (the `wp` call tag; outside a work package for the repeated call only),
-/// rescue (implement WP calls that exhausted their output, [rescueMode] ask)
-/// throws RescueRequested, abort rethrows. With [rescueMode] auto such a
-/// failure requests the rescue without escalating. RunCancelled always
-/// propagates.
+/// A StageRunner that walks the fallback chain of its role and turns a
+/// finally failed call into a call_failure escalation. Inside a work package
+/// an implement call that failed with a chain cause moves that WP to the next
+/// chain route (sticky, persisted) and throws RescueRequested; outside a work
+/// package a failed call is retried once on the next chain route (that call
+/// only). When there is no chain, or it is exhausted (lastrung summary), the
+/// escalation offers retry, reroute (run-wide, persisted), reroute_wp (this
+/// WP, or the repeated call outside one) and abort. RunCancelled always
+/// propagates; a call tagged `noEscalate` rethrows unasked.
 class CallFailureStageRunner extends StageRunner {
   /// Creates the runner for [role] on the shared [runResolver]; route-specific provider keys missing from [providers] alias the provider-default instance.
   CallFailureStageRunner({
@@ -754,7 +826,7 @@ class CallFailureStageRunner extends StageRunner {
          providers: withRouteProviderAliases(providers, runResolver.machine),
        );
 
-  /// The run resolver (shared by all runners; holds the overrides).
+  /// The run resolver (shared by all runners; holds the overrides and the chains).
   final RunStageResolver runResolver;
 
   /// The routed role.
@@ -769,11 +841,16 @@ class CallFailureStageRunner extends StageRunner {
   /// True when the run is cancelled (a failure then propagates unasked).
   final bool Function()? isCancelled;
 
-  /// Called after a reroute or a WP reroute changed the overrides of [runResolver] (the step context persists them in the run state).
+  /// Called after a reroute, a WP reroute or a chain walk changed the overrides of [runResolver] (the step context persists them in the run state).
   void Function(RunStageResolver resolver)? onRoutesChanged;
 
-  /// Rescue of exhausted implement WP calls: off (default), ask (offered in the escalation) or auto (requested unasked); set by the WpExecutor per call.
+  /// Rescue mode of the implement step (off, ask, auto), set by the WpExecutor per call; the chain decides the
+  /// walk, the mode only matters without a chain: then an exhausted WP implement call throws RescueRequested
+  /// (no next route) unless the mode is off.
   String rescueMode = kRescueOff;
+
+  /// Per-WP route causes for the lastrung list: wp index as string, then route label, then cause (shared via the blackboard).
+  Map<String, Map<String, String>> routeCauses = <String, Map<String, String>>{};
 
   FixedRoleResolver get _fixed => resolver as FixedRoleResolver;
 
@@ -815,10 +892,30 @@ class CallFailureStageRunner extends StageRunner {
         _truncationFinishReasons.contains(finish);
   }
 
+  /// The chain cause of [error]: OUTPUT_DEGENERATE, OUTPUT_TRUNCATED, provider_failure (a retryable failure or
+  /// timeout that survived the core retries) or null for everything else (400, 401, StateError, ...).
+  static String? chainCauseOf(Object error) {
+    if (error is AiApiException) {
+      final code = (error.detailsCode ?? '').trim().toLowerCase();
+      if (code == kOutputDegenerateCode.toLowerCase() || code.contains('output_degenerate')) return 'OUTPUT_DEGENERATE';
+      if (isRescuableFailure(error)) return 'OUTPUT_TRUNCATED';
+      if (error.retryable) return 'provider_failure';
+      return null;
+    }
+    if (error is TimeoutException) return 'provider_failure';
+    return null;
+  }
+
   /// The recommended option for [error]: retry for OUTPUT_DEGENERATE (checked
   /// first), reroute for OUTPUT_TRUNCATED, a truncation finish reason or
-  /// context length, retry for transport and 5xx/408/429, abort otherwise.
-  static String recommendationFor(Object error) {
+  /// context length (reroute_wp when [inWp]), retry for transport and
+  /// 5xx/408/429, abort otherwise.
+  static String recommendationFor(Object error, {bool inWp = false}) {
+    final base = _baseRecommendation(error);
+    return inWp && base == 'reroute' ? 'reroute_wp' : base;
+  }
+
+  static String _baseRecommendation(Object error) {
     final api = error is AiApiException ? error : null;
     final code = (api?.detailsCode ?? '').trim().toLowerCase();
     final finish = (api?.finishReason ?? '').trim().toLowerCase();
@@ -837,20 +934,33 @@ class CallFailureStageRunner extends StageRunner {
     return 'abort';
   }
 
+  /// Stores the diagnosed [cause] of work package [wp] on [routeLabel] so the lastrung list shows it.
+  void recordDiagnosis(int wp, String routeLabel, String cause) =>
+      routeCauses.putIfAbsent('$wp', () => <String, String>{})[routeLabel] = cause;
+
   void _emit(String type, Map<String, Object?> data) =>
       callSink.folder.append(type, data, step: callSink.step == '-' ? null : callSink.step);
 
-  RescueRequested _rescueRequest(String stage, Object error, int? wp) {
+  bool _onChainRoute(int wp, RouteSpec? callRoute) {
+    final route = callRoute ?? runResolver.routeFor(role, wp: wp);
+    if (route == null) return false;
+    return runResolver.chainFor(role).indexWhere((c) => c.label == route.label) > 0;
+  }
+
+  RescueRequested _chainRequest(String stage, Object error, int wp, RouteSpec? failed, RouteSpec? next, String cause) {
     final api = error is AiApiException ? error : null;
     final code = (api?.detailsCode ?? '').trim();
     final finish = (api?.finishReason ?? '').trim();
     return RescueRequested(
-      wp: wp ?? 0,
+      wp: wp,
       stage: stage,
       failedCallFile: callSink.lastFailure?.file ?? '',
       error: error,
       rawTail: rawResponseTailOf(error, maxChars: kImplementFailedRawTailChars),
-      code: code.isNotEmpty ? code : (finish.isNotEmpty ? finish : 'OUTPUT_TRUNCATED'),
+      code: code.isNotEmpty ? code : (finish.isNotEmpty ? finish : cause),
+      failedRoute: failed,
+      nextRoute: next,
+      cause: cause,
     );
   }
 
@@ -873,55 +983,127 @@ class CallFailureStageRunner extends StageRunner {
       images: images,
     );
     final wp = wpOf(tags);
+    final inWp = wp != null && stage == kRescuableStage;
+    final noEscalate = tags[kNoEscalateTag] == true;
     RouteSpec? callRoute;
-    while (true) {
-      callSink.prepareRequest(meta);
-      _fixed
-        ..wp = wp
-        ..callRoute = callRoute;
-      try {
-        return await super.execute(
-          stage: stage,
-          part: part,
-          input: input,
-          images: images,
-          files: files,
-          contextSections: contextSections,
-          reasoningEffort: reasoningEffort,
-          tags: tags,
-        );
-      } on RunCancelled {
-        rethrow;
-      } catch (error) {
-        if (isCancelled?.call() ?? false) rethrow;
-        final rescuable =
-            (rescueMode == kRescueAsk || rescueMode == kRescueAuto) &&
-            wp != null &&
-            stage == kRescuableStage &&
-            isRescuableFailure(error);
-        if (rescuable && rescueMode == kRescueAuto) {
-          _emit(RunEventType.info, {
-            'message': 'call_failure: WP $wp exhausted its output - rescue requested (rescue: auto)',
-            'role': role,
-            'stage': stage,
-            'wp': wp,
-          });
-          throw _rescueRequest(stage, error, wp);
-        }
-        final decision = await _decide(stage, error, wp, offerRescue: rescuable);
-        switch (decision.choice) {
-          case CallFailureChoice.abort:
-            rethrow;
-          case CallFailureChoice.retry:
-            break;
-          case CallFailureChoice.reroute:
-            callRoute = null;
-          case CallFailureChoice.rerouteWp:
-            callRoute = wp == null ? decision.route : null;
-          case CallFailureChoice.rescue:
-            throw _rescueRequest(stage, error, wp);
+    RouteSpec? fallbackFrom;
+    RouteSpec? fallbackRoute;
+    try {
+      while (true) {
+        callSink.prepareRequest(meta);
+        _fixed
+          ..wp = wp
+          ..callRoute = callRoute;
+        final onFallback = inWp
+            ? _onChainRoute(wp, callRoute)
+            : (fallbackRoute != null && callRoute?.label == fallbackRoute.label);
+        final callTags = onFallback ? <String, Object?>{...tags, kFallbackTag: true} : tags;
+        try {
+          return await super.execute(
+            stage: stage,
+            part: part,
+            input: input,
+            images: images,
+            files: files,
+            contextSections: contextSections,
+            reasoningEffort: reasoningEffort,
+            tags: callTags,
+          );
+        } on RunCancelled {
+          rethrow;
+        } catch (error) {
+          if (isCancelled?.call() ?? false) rethrow;
+          if (noEscalate) rethrow;
+          var recommendation = recommendationFor(error, inWp: wp != null);
+          var lead = '';
+          var heading = '';
+          var lines = <String>[];
+          if (inWp) {
+            final cause = chainCauseOf(error);
+            final chain = runResolver.chainFor(role);
+            final failed = callRoute ?? runResolver.routeFor(role, wp: wp);
+            if (cause != null && chain.length > 1 && failed != null) {
+              final causes = routeCauses.putIfAbsent('$wp', () => <String, String>{});
+              causes[failed.label] = cause;
+              final next = runResolver.nextInChain(role, failed);
+              if (next != null) {
+                runResolver.setWpOverride(next, wp);
+                onRoutesChanged?.call(runResolver);
+                _emit(RunEventType.info, {
+                  'message':
+                      'call_failure: WP $wp failed on ${failed.label} ($cause) - the WP moves to the next fallback '
+                      'route ${next.label} for all its remaining attempts',
+                  'role': role,
+                  'stage': stage,
+                  'wp': wp,
+                  'route': next.label,
+                  'failedRoute': failed.label,
+                  'cause': cause,
+                });
+                throw _chainRequest(stage, error, wp, failed, next, cause);
+              }
+              if (chain.last.label == failed.label) {
+                lead = kAllRoutesFailedSummary;
+                heading = 'Routes tried (implement fallback chain of WP $wp):';
+                lines = [for (final r in chain) '- ${r.label}: ${causes[r.label] ?? '(cause not recorded)'}'];
+                recommendation = 'reroute_wp';
+              }
+            } else if (chain.length <= 1 && rescueMode != kRescueOff && isRescuableFailure(error)) {
+              _emit(RunEventType.info, {
+                'message':
+                    'call_failure: WP $wp exhausted its output on ${failed?.label ?? '(unknown route)'} without a '
+                    'fallback chain - handed to the rescue ($rescueMode)',
+                'role': role,
+                'stage': stage,
+                'wp': wp,
+              });
+              throw _chainRequest(stage, error, wp, failed, null, cause ?? 'OUTPUT_TRUNCATED');
+            }
+          } else if (fallbackRoute == null) {
+            final current = callRoute ?? runResolver.routeFor(role, wp: wp);
+            final next = current == null ? null : runResolver.nextInChain(role, current);
+            if (next != null) {
+              fallbackFrom = current;
+              fallbackRoute = next;
+              callRoute = next;
+              _emit(RunEventType.info, {
+                'message':
+                    'call_failure: the $role call ($stage) failed on ${current!.label} - retried once on the fallback '
+                    'route ${next.label} (this call only)',
+                'role': role,
+                'stage': stage,
+                'route': next.label,
+                'failedRoute': current.label,
+              });
+              continue;
+            }
+          } else if (callRoute?.label == fallbackRoute.label) {
+            heading = 'Routes tried (one-shot fallback of this call):';
+            lines = ['- ${fallbackFrom?.label ?? '(unknown)'}: failed', '- ${fallbackRoute.label}: failed (fallback)'];
+          }
+          final decision = await _decide(
+            stage,
+            error,
+            wp,
+            recommendation: recommendation,
+            lead: lead,
+            routesHeading: heading,
+            routeLines: lines,
+          );
+          switch (decision.choice) {
+            case CallFailureChoice.abort:
+              rethrow;
+            case CallFailureChoice.retry:
+              break;
+            case CallFailureChoice.reroute:
+              callRoute = null;
+            case CallFailureChoice.rerouteWp:
+              callRoute = wp == null ? decision.route : null;
+          }
         }
       }
+    } finally {
+      _fixed.callRoute = null;
     }
   }
 
@@ -929,13 +1111,27 @@ class CallFailureStageRunner extends StageRunner {
     String stage,
     Object error,
     int? wp, {
-    bool offerRescue = false,
+    required String recommendation,
+    String lead = '',
+    String routesHeading = '',
+    List<String> routeLines = const [],
   }) async {
     final failure = callSink.lastFailure;
-    final recommendation = offerRescue ? 'rescue' : recommendationFor(error);
     var note = '';
     while (true) {
-      final answer = await escalate(_escalation(stage, error, failure, recommendation, note, wp, offerRescue));
+      final answer = await escalate(
+        _escalation(
+          stage,
+          error,
+          failure,
+          recommendation,
+          note,
+          wp,
+          lead: lead,
+          routesHeading: routesHeading,
+          routeLines: routeLines,
+        ),
+      );
       final option = (answer.optionId ?? '').trim().toLowerCase().replaceAll('-', '_');
       final text = answer.text.trim();
       final route = RunStageResolver.parseRoute(role, text);
@@ -943,15 +1139,6 @@ class CallFailureStageRunner extends StageRunner {
       if (choice == 'retry') {
         _emit(RunEventType.info, {'message': 'call_failure: retrying the $role call', 'role': role, 'stage': stage});
         return (choice: CallFailureChoice.retry, route: null);
-      }
-      if (choice == 'rescue' && offerRescue) {
-        _emit(RunEventType.info, {
-          'message': 'call_failure: rescue of WP $wp chosen',
-          'role': role,
-          'stage': stage,
-          'wp': wp,
-        });
-        return (choice: CallFailureChoice.rescue, route: null);
       }
       if (choice == 'reroute' || choice == 'reroute_wp') {
         if (route == null) {
@@ -1013,9 +1200,11 @@ class CallFailureStageRunner extends StageRunner {
     CallFailureInfo? failure,
     String recommendation,
     String note,
-    int? wp,
-    bool offerRescue,
-  ) {
+    int? wp, {
+    String lead = '',
+    String routesHeading = '',
+    List<String> routeLines = const [],
+  }) {
     final described = describeCallError(error);
     final message = capText('${described['message'] ?? error}'.replaceAll(RegExp(r'\s+'), ' ').trim(), 300);
     final routeLabel = failure?.routeLabel ?? runResolver.routeFor(role, wp: wp)?.label ?? '(no route)';
@@ -1024,7 +1213,16 @@ class CallFailureStageRunner extends StageRunner {
     final usageLine = usage == null
         ? kUsageNotReportedNote
         : 'input ${usage.inputTokens}, output ${usage.outputTokens}, thoughts ${usage.thoughtsTokens} tokens';
-    final context = StringBuffer()
+    final context = StringBuffer();
+    if (routeLines.isNotEmpty) {
+      if (lead.isNotEmpty) context.writeln('${lead[0].toUpperCase()}${lead.substring(1)}.');
+      if (routesHeading.isNotEmpty) context.writeln(routesHeading);
+      for (final l in routeLines) {
+        context.writeln(l);
+      }
+      context.writeln();
+    }
+    context
       ..writeln('- Step: ${callSink.step}')
       ..writeln('- Role: $role (stage $stage)');
     if (wp != null) context.writeln('- Work package: $wp');
@@ -1053,26 +1251,19 @@ class CallFailureStageRunner extends StageRunner {
         "reroutes the repeated call only; later calls keep the role's route.",
       );
     }
-    if (offerRescue) {
-      context.writeln(
-        'Rescue this WP: answer with option `rescue`. A bounded diagnosis call reads the failed reasoning tail, decides '
-        'the approach (recorded as a constraint decision) and splits work package $wp into a scaffold part and a '
-        'remainder part, each run with the normal gates and fix attempts; REPORT flags the WP as rescued.',
-      );
-    }
     if (note.isNotEmpty) {
       context
         ..writeln()
         ..writeln('Note: $note');
     }
+    final base =
+        'The $role call of step ${callSink.step}${wp == null ? '' : ' (WP $wp)'} on $routeLabel failed for good: $message. '
+        'Retry, reroute (run-wide), reroute_wp (this ${wp == null ? 'call' : 'WP'} only) or abort? (failed call: $file)';
     return Escalation(
       escalationClass: EscalationClass.callFailure,
-      question:
-          'The $role call of step ${callSink.step}${wp == null ? '' : ' (WP $wp)'} on $routeLabel failed for good: $message. '
-          'Retry, reroute (run-wide), reroute_wp (this ${wp == null ? 'call' : 'WP'} only)'
-          '${offerRescue ? ', rescue (diagnose and split this WP)' : ''} or abort? (failed call: $file)',
+      question: lead.isEmpty ? base : '$lead. $base',
       context: context.toString(),
-      options: offerRescue ? kCallFailureRescueEscalationOptions : kCallFailureEscalationOptions,
+      options: kCallFailureEscalationOptions,
       recommendation: recommendation,
     );
   }

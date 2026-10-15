@@ -6,7 +6,7 @@ import '../config/validation.dart' show RunDecision;
 import '../events/run_event.dart';
 import '../events/run_folder.dart';
 import '../notify/run_notifier.dart';
-import 'ai_wiring.dart' show CallFailureStageRunner, RunStageResolver;
+import 'ai_wiring.dart' show CallFailureStageRunner, RunStageResolver, kWpRouteCausesKey;
 import 'cancel_token.dart';
 import 'escalation.dart';
 import 'run_state.dart';
@@ -160,14 +160,32 @@ class StepContext {
 
   /// A StageRunner routed for [role]; every call lands in events.jsonl and
   /// calls/. A call_failure runner gets the routing overrides persisted in
-  /// the run state (run-wide and per WP) and persists new ones there.
+  /// the run state (run-wide and per WP), the fallback chains of the run file
+  /// and the per-WP route causes of the blackboard, and persists new routes there.
   StageRunner stageRunner(String role) {
     final runner = _runnerFactory(role, currentStepSpec?.type);
     if (runner is CallFailureStageRunner) {
-      runner.runResolver.seedLabels(run: state.routeOverrides, wp: state.wpRouteOverrides);
+      runner.runResolver
+        ..seedLabels(run: state.routeOverrides, wp: state.wpRouteOverrides)
+        ..fallback = bundle.run.fallback;
       runner.onRoutesChanged = _persistRoutes;
+      runner.routeCauses = _wpRouteCauses();
     }
     return runner;
+  }
+
+  Map<String, Map<String, String>> _wpRouteCauses() {
+    final raw = blackboard[kWpRouteCausesKey];
+    if (raw is Map<String, Map<String, String>>) return raw;
+    final out = <String, Map<String, String>>{};
+    if (raw is Map) {
+      for (final e in raw.entries) {
+        final v = e.value;
+        if (v is Map) out['${e.key}'] = {for (final c in v.entries) '${c.key}': '${c.value}'};
+      }
+    }
+    blackboard[kWpRouteCausesKey] = out;
+    return out;
   }
 
   void _persistRoutes(RunStageResolver resolver) {
@@ -178,6 +196,7 @@ class StepContext {
       ..clear()
       ..addAll(resolver.wpOverrideLabels);
     persistState();
+    folder.writeArtifacts(blackboard);
   }
 
   /// Appends an event (step defaults to the current step).
