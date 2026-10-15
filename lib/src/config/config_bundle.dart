@@ -274,6 +274,18 @@ void _crossCheck({
           );
         }
       }
+      for (final e in run.fallback.entries) {
+        for (final route in e.value) {
+          if (!machine.providers.containsKey(route.providerId)) {
+            err(
+              rf,
+              'routing.fallback.${e.key}',
+              'fallback route ${route.label}: provider "${route.providerId}" is not defined in machine.yaml '
+                  '(machine providers: ${_sorted(machine.providers.keys)})',
+            );
+          }
+        }
+      }
     }
     if (workspace != null && workspace.name != run.workspace) {
       warn(
@@ -391,7 +403,11 @@ void _crossCheck({
   if (machine != null) {
     final used = run == null
         ? machine.providers.keys.toSet()
-        : run.routing.values.map((r) => r.providerId).toSet();
+        : {
+            ...run.routing.values.map((r) => r.providerId),
+            for (final routes in run.fallback.values)
+              for (final r in routes) r.providerId,
+          };
     for (final id in used) {
       final provider = machine.providers[id];
       if (provider == null) continue;

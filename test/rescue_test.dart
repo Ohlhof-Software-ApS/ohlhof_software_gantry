@@ -189,8 +189,8 @@ void main() {
 
   tearDown(() => tmp.deleteSync(recursive: true));
 
-  test('rescue defaults to ask', () {
-    expect(const ImplementSpec(0).rescue, 'ask');
+  test('rescue defaults to auto', () {
+    expect(const ImplementSpec(0).rescue, 'auto');
     expect(kRescueModes, ['ask', 'auto', 'off']);
   });
 
@@ -259,9 +259,10 @@ void main() {
     expect(md, contains('| r1 |'));
   });
 
-  test('rescue ask: call_failure offers and recommends rescue and honours it', () async {
+  test('rescue ask (deprecated) behaves as auto: no escalation, the rescue runs unasked', () async {
     final fx = _Fx(root);
     final bundle = await fx.load('ask');
+    expect(bundle.run.stepsOf<ImplementSpec>().single.rescue, 'auto');
     final provider = FakeProvider('claude', [
       _truncated(),
       _diagnosis(),
@@ -269,13 +270,9 @@ void main() {
       _implemented(_test, 'void main() {}\n'),
     ]);
     final ctx = await fx.context(bundle, provider);
-    fx.answer(ctx, 1, 'rescue');
     final result = await fx.executor(ctx).execute(bundle.plan!.workPackages.single, fixAttempts: 1);
 
-    final escalation = ctx.escalations.list().single;
-    expect(escalation.escalationClass, EscalationClass.callFailure);
-    expect(escalation.options.map((o) => o.id), contains('rescue'));
-    expect(escalation.recommendation, 'rescue');
+    expect(ctx.escalations.list(), isEmpty);
     expect(result.red, isFalse, reason: result.stopReason);
     expect(result.rescue, isNotNull);
     expect(provider.requests, hasLength(4));

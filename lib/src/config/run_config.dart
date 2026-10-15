@@ -18,13 +18,13 @@ const List<String> kDefaultReviewFailOn = ['blocker', 'major'];
 /// The default cost fuse multiple of the estimate.
 const double kDefaultCostFuseMultiple = 10;
 
-/// Rescue mode: the call_failure escalation offers the rescue of an exhausted implement call (default).
+/// Rescue mode (deprecated): validates with a warning and behaves as `auto`.
 const String kRescueAsk = 'ask';
 
-/// Rescue mode: an exhausted implement call is rescued without asking (once per WP).
+/// Rescue mode (default): only the diagnosis call runs on an implement call failure.
 const String kRescueAuto = 'auto';
 
-/// Rescue mode: no rescue; an exhausted implement call escalates as before.
+/// Rescue mode: the diagnosis is skipped.
 const String kRescueOff = 'off';
 
 /// The rescue modes of an implement step.
@@ -266,7 +266,7 @@ final class ImplementSpec extends StepSpec {
   /// Token budget of the context selector.
   final int contextBudgetTokens;
 
-  /// ask | auto | off: how an implement call that exhausts its output is rescued (see [kRescueModes]).
+  /// auto (default) | off: whether a failed implement call gets a diagnosis call (a parsed `ask` is stored as auto).
   final String rescue;
 
   /// Creates an implement step.
@@ -276,7 +276,7 @@ final class ImplementSpec extends StepSpec {
     this.perWpGates = const [],
     this.fixAttempts = 2,
     this.contextBudgetTokens = 150000,
-    this.rescue = kRescueAsk,
+    this.rescue = kRescueAuto,
   });
 
   @override
@@ -387,8 +387,11 @@ class RunConfig {
   /// Knowledge files.
   final List<KnowledgeRef> knowledge;
 
-  /// Role -> route; contains `default` when valid.
+  /// Role -> route; contains `default` when valid; never contains a `fallback` entry.
   final Map<String, RouteSpec> routing;
+
+  /// Role -> ordered fallback routes from `routing.fallback`; holds fallback routes only, the primary route stays `routing[role]`.
+  final Map<String, List<RouteSpec>> fallback;
 
   /// auto | manual.
   final String merge;
@@ -417,6 +420,7 @@ class RunConfig {
     this.planPath,
     this.knowledge = const [],
     this.routing = const {},
+    this.fallback = const {},
     this.merge = 'manual',
     this.notify = const [],
     this.stopRules = const StopRules(),
@@ -427,6 +431,18 @@ class RunConfig {
 
   /// The route of [role], falling back to `default`.
   RouteSpec? routeFor(String role) => routing[role] ?? routing['default'];
+
+  /// The fallback chain of [role]: its own `routing.fallback` list; else, when the
+  /// role has no own primary route (it inherits `routing.default`), the `default`
+  /// list; otherwise empty (a role with its own route and no own list has no chain).
+  /// Derive uses the implement chain; skipping an entry equal to the current
+  /// primary route is done by the caller.
+  List<RouteSpec> fallbackFor(String role) {
+    final own = fallback[role];
+    if (own != null) return own;
+    if (role != 'default' && !routing.containsKey(role)) return fallback['default'] ?? const [];
+    return const [];
+  }
 
   /// All steps of type [T].
   Iterable<T> stepsOf<T extends StepSpec>() => steps.whereType<T>();
@@ -480,16 +496,25 @@ class RunConfig {
       }
     }
 
-    final routing = r.mapOf<RouteSpec>('routing', (role, v, kp) {
+    final rawRouting = r.data['routing'];
+    final routingData = Map<String, dynamic>.of(r.data);
+    if (rawRouting is Map) {
+      routingData['routing'] = <String, dynamic>{
+        for (final e in rawRouting.entries)
+          if ('${e.key}' != 'fallback') '${e.key}': e.value,
+      };
+    }
+    final routing = FieldReader(routingData, file, '', issues).mapOf<RouteSpec>('routing', (role, v, kp) {
       if (!kRoutingRoles.contains(role)) {
         issues.add(ValidationIssue.error(file, kp, 'unknown role "$role" (roles: ${kRoutingRoles.join(', ')})'));
         return null;
       }
       return RouteSpec.parse(role, v, file, kp, issues);
     }, required: true);
-    if (r.data['routing'] is Map && !(r.data['routing'] as Map).containsKey('default')) {
+    if (rawRouting is Map && !rawRouting.containsKey('default')) {
       issues.add(ValidationIssue.error(file, 'routing.default', 'is required (the fallback route of every role)'));
     }
+    final fallback = _parseFallback(rawRouting, file, issues);
 
     final merge = r.oneOf('merge', const ['auto', 'manual'], fallback: 'manual') ?? 'manual';
     final notify = r.stringList('notify');
@@ -512,6 +537,7 @@ class RunConfig {
       planPath: planPath,
       knowledge: List.unmodifiable(knowledge),
       routing: Map.unmodifiable(routing),
+      fallback: Map.unmodifiable(fallback),
       merge: merge,
       notify: List.unmodifiable(notify),
       stopRules: stopRules,
@@ -519,6 +545,41 @@ class RunConfig {
       commands: List.unmodifiable(commands),
       decisions: List.unmodifiable(decisions),
     );
+  }
+
+  static Map<String, List<RouteSpec>> _parseFallback(Object? rawRouting, String file, List<ValidationIssue> issues) {
+    final out = <String, List<RouteSpec>>{};
+    if (rawRouting is! Map) return out;
+    final raw = rawRouting['fallback'];
+    if (raw == null) return out;
+    if (raw is! Map) {
+      issues.add(
+        ValidationIssue.error(file, 'routing.fallback', 'must be a map role -> list of "providerId:model", got ${describeType(raw)}'),
+      );
+      return out;
+    }
+    for (final e in raw.entries) {
+      final role = '${e.key}';
+      final kp = 'routing.fallback.$role';
+      if (!kRoutingRoles.contains(role)) {
+        issues.add(
+          ValidationIssue.warning(file, kp, 'unknown role "$role", fallback list ignored (roles: ${kRoutingRoles.join(', ')})'),
+        );
+        continue;
+      }
+      final value = e.value;
+      if (value is! List) {
+        issues.add(ValidationIssue.error(file, kp, 'must be a list of "providerId:model", got ${describeType(value)}'));
+        continue;
+      }
+      final routes = <RouteSpec>[];
+      for (var i = 0; i < value.length; i++) {
+        final route = RouteSpec.parse(role, value[i], file, '$kp[$i]', issues);
+        if (route != null) routes.add(route);
+      }
+      out[role] = List.unmodifiable(routes);
+    }
+    return out;
   }
 
   static List<StepSpec> _parseSteps(FieldReader r, bool hasPlan) {
@@ -606,13 +667,22 @@ class RunConfig {
     if (mode == 'plan' && !hasPlan) {
       r.error('mode', 'mode plan needs a plan file - set `plan:` in the run file or use mode derive');
     }
+    var rescue = r.oneOf('rescue', kRescueModes, fallback: kRescueAuto) ?? kRescueAuto;
+    if (rescue == kRescueAsk) {
+      r.warning(
+        'rescue',
+        'rescue: ask is deprecated and behaves as auto (auto is the default: only a diagnosis call runs on an '
+        'implement call failure) - remove the key or set auto or off',
+      );
+      rescue = kRescueAuto;
+    }
     return ImplementSpec(
       i,
       mode: mode,
       perWpGates: List.unmodifiable(r.stringList('perWpGates')),
       fixAttempts: r.intOr('fixAttempts', 2, min: 0),
       contextBudgetTokens: r.intOr('contextBudgetTokens', 150000, min: 1000),
-      rescue: r.oneOf('rescue', kRescueModes, fallback: kRescueAsk) ?? kRescueAsk,
+      rescue: rescue,
     );
   }
 

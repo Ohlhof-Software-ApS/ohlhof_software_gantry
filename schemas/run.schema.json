@@ -29,7 +29,15 @@
     "routing": {
       "type": "object",
       "required": ["default"],
+      "description": "Role to route (providerId:model). The routable roles are listed in propertyNames; the extra key fallback holds the fallback chains (RunConfig.fallback) and is parsed outside the role map.",
       "propertyNames": {"enum": ["default", "investigate", "implement", "triage", "review"]},
+      "properties": {
+        "fallback": {
+          "type": "object",
+          "description": "Role to ordered fallback routes (providerId:model) tried after the primary route routing[role]. The list of default is inherited only by roles that also inherit their primary route from routing.default. Derive uses the implement chain. Unknown roles are warnings and ignored.",
+          "additionalProperties": {"type": "array", "items": {"type": "string", "pattern": "^[^:]+:.+$"}}
+        }
+      },
       "additionalProperties": {"type": "string", "pattern": "^[^:]+:.+$", "description": "providerId:model"}
     },
     "merge": {"enum": ["auto", "manual"]},
@@ -125,7 +133,8 @@
         "contextBudgetTokens": {"type": "integer", "minimum": 1000},
         "rescue": {
           "enum": ["ask", "auto", "off"],
-          "description": "How an implement call that exhausts its output is rescued: ask (default, offered in the call_failure escalation), auto (rescued unasked, once per WP) or off."
+          "default": "auto",
+          "description": "What happens after an implement call failure: auto (default) runs only a diagnosis call (cause plus sticking point) and hands it to the next attempt; off skips it; ask is deprecated, validates with a warning and behaves as auto. Rescue never splits work packages."
         }
       }
     },

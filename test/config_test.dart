@@ -65,6 +65,13 @@ routing:
   default: "$route"
 $extra$steps''';
 
+String _rescueSteps(String rescueLine) => '''
+steps:
+  - implement:
+      perWpGates: [static]
+$rescueLine  - report
+''';
+
 String _plan({String files = '"hello_pkg/lib/greet.dart", "hello_pkg/test/greet_test.dart"', bool withGantry = true}) => '''
 {
   ${withGantry ? '"gantry": 0,' : ''}
@@ -388,6 +395,100 @@ gates:
     expect(parseDuration('abc'), isNull);
     expect(parseDuration('6 hours'), isNull);
     expect(formatDuration(const Duration(hours: 6)), '6h');
+  });
+
+  group('routing.fallback and rescue', () {
+    test('a valid chain parses in order and stays out of the role map', () async {
+      fx.writeRun(_run(extra: '  fallback:\n    implement: ["claude:m1", "claude:m2"]\n'));
+      final result = await fx.validate();
+      expect(result.hasErrors, isFalse, reason: result.format());
+      final bundle = await fx.load();
+      expect(bundle.run.fallback['implement']!.map((r) => r.label).toList(), ['claude:m1', 'claude:m2']);
+      expect(bundle.run.fallback['implement']!.first.role, 'implement');
+      expect(bundle.run.routing.containsKey('fallback'), isFalse);
+      expect(bundle.run.routing.keys, ['default']);
+    });
+
+    test('a fallback route with a provider missing from machine.yaml is an error', () async {
+      fx.writeRun(_run(extra: '  fallback:\n    implement: ["claude:m1", "openai:gpt-6"]\n'));
+      final result = await fx.validate();
+      expect(
+        _find(result, fileSuffix: 'hello.run.yaml', keyPath: 'routing.fallback.implement', contains: 'openai'),
+        isNotNull,
+        reason: result.format(),
+      );
+      await expectLater(fx.load(), throwsA(isA<ConfigException>()));
+    });
+
+    test('a fallback list for an unknown role is a warning, not an error', () async {
+      fx.writeRun(_run(extra: '  fallback:\n    bogus: ["claude:m1"]\n'));
+      final result = await fx.validate();
+      expect(
+        result.warnings.where((i) => i.keyPath.startsWith('routing.fallback.bogus')),
+        isNotEmpty,
+        reason: result.format(),
+      );
+      expect(result.errors.where((i) => i.keyPath.startsWith('routing.fallback.bogus')), isEmpty, reason: result.format());
+      expect(result.hasErrors, isFalse, reason: result.format());
+      final bundle = await fx.load();
+      expect(bundle.run.fallback.containsKey('bogus'), isFalse);
+    });
+
+    test('fallbackFor inherits the default list only with the default route', () async {
+      fx.writeRun(_run(
+        extra: '  review: "claude:rev"\n'
+            '  fallback:\n'
+            '    default: ["claude:d1", "claude:d2"]\n'
+            '    triage: ["claude:t1"]\n',
+      ));
+      final bundle = await fx.load();
+      final run = bundle.run;
+      expect(run.fallbackFor('implement').map((r) => r.label).toList(), ['claude:d1', 'claude:d2']);
+      expect(run.fallbackFor('review'), isEmpty);
+      expect(run.fallbackFor('triage').map((r) => r.label).toList(), ['claude:t1']);
+      expect(run.fallbackFor('default').map((r) => r.label).toList(), ['claude:d1', 'claude:d2']);
+    });
+
+    test('ImplementSpec.rescue defaults to auto', () async {
+      expect(const ImplementSpec(0).rescue, kRescueAuto);
+      final bundle = await fx.load();
+      expect(bundle.run.stepsOf<ImplementSpec>().single.rescue, kRescueAuto);
+    });
+
+    test('rescue: ask validates with a deprecation warning and behaves as auto', () async {
+      fx.writeRun(_run(steps: _rescueSteps('      rescue: ask\n')));
+      final result = await fx.validate();
+      expect(result.hasErrors, isFalse, reason: result.format());
+      final warning = _find(
+        result,
+        severity: IssueSeverity.warning,
+        fileSuffix: 'hello.run.yaml',
+        keyPath: 'steps[0].implement.rescue',
+        contains: 'deprecated',
+      );
+      expect(warning, isNotNull, reason: result.format());
+      expect(warning!.message, contains('auto'));
+      final bundle = await fx.load();
+      expect(bundle.run.stepsOf<ImplementSpec>().single.rescue, kRescueAuto);
+    });
+
+    test('rescue: off is kept', () async {
+      fx.writeRun(_run(steps: _rescueSteps('      rescue: off\n')));
+      final result = await fx.validate();
+      expect(result.hasErrors, isFalse, reason: result.format());
+      final bundle = await fx.load();
+      expect(bundle.run.stepsOf<ImplementSpec>().single.rescue, kRescueOff);
+    });
+
+    test('an existing run file without fallback validates unchanged', () async {
+      final result = await fx.validate();
+      expect(result.hasErrors, isFalse, reason: result.format());
+      expect(result.issues.where((i) => i.keyPath.contains('fallback')), isEmpty, reason: result.format());
+      expect(result.issues.where((i) => i.keyPath.contains('rescue')), isEmpty, reason: result.format());
+      final bundle = await fx.load();
+      expect(bundle.run.fallback, isEmpty);
+      expect(bundle.run.fallbackFor('implement'), isEmpty);
+    });
   });
 
   group('decisions', () {
