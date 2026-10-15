@@ -9,6 +9,9 @@ const int kManualTaskKeyChars = 80;
 /// Minimum key-word overlap (share of the smaller key-word set) for two tasks on the same target to count as one.
 const double kManualTaskOverlap = 0.6;
 
+/// Task texts that mean no task; dedupe drops them (compared trimmed, lowercased).
+const Set<String> kManualTaskPlaceholderTexts = {'none', 'n/a', '-'};
+
 const Set<String> _stopWords = {
   'the', 'and', 'for', 'with', 'into', 'from', 'this', 'that', 'then', 'than', 'are', 'its', 'has', 'have', 'will',
   'all', 'any', 'you', 'your', 'our', 'der', 'die', 'das', 'und', 'mit', 'fur', 'den', 'dem',
@@ -47,6 +50,9 @@ class ManualTask {
     final k = raw.trim().toLowerCase();
     return kManualTaskKinds.contains(k) ? k : 'other';
   }
+
+  /// True when [raw] (trimmed, lowercased) is a placeholder text such as `none`, `n/a` or `-`.
+  static bool isPlaceholderText(String raw) => kManualTaskPlaceholderTexts.contains(raw.trim().toLowerCase());
 
   /// [raw] lowercased with digits and punctuation stripped, whitespace collapsed, cut to [kManualTaskKeyChars].
   static String normalizeText(String raw) {
@@ -93,10 +99,12 @@ class ManualTask {
 
   bool _overlaps(ManualTask other) => tokenOverlap(text, other.text) >= kManualTaskOverlap;
 
-  /// True when [other] is the same task: same target, compatible kinds (equal or one is `other`) and either the
-  /// same normalized text or (non-empty target) the same kind or a key-word overlap of at least [kManualTaskOverlap].
+  /// True when [other] is the same task: same target and equal trimmed case-insensitive text, or same target,
+  /// compatible kinds (equal or one is `other`) and either the same normalized text or (non-empty target) the same
+  /// kind or a key-word overlap of at least [kManualTaskOverlap].
   bool isDuplicateOf(ManualTask other) {
     if (targetKey != other.targetKey) return false;
+    if (text.trim().toLowerCase() == other.text.trim().toLowerCase()) return true;
     if (!_kindsCompatible(other)) return false;
     if (textKey == other.textKey) return true;
     if (targetKey.isEmpty) return false;
@@ -148,10 +156,11 @@ abstract final class ManualTasks {
   /// Blackboard key of the deduped task list.
   static const String blackboardKey = 'manualTasks';
 
-  /// Dedupe by kind plus target, by target plus normalized text and by key-word overlap on a shared target, merging WP lists; order kept.
+  /// Dedupe dropping placeholder texts (none, n/a, -), merging tasks with equal trimmed case-insensitive text on the same target, by kind plus target, normalized text and key-word overlap; WP lists merged, order kept.
   static List<ManualTask> dedupe(Iterable<ManualTask> tasks) {
     final out = <ManualTask>[];
     for (final t in tasks) {
+      if (ManualTask.isPlaceholderText(t.text)) continue;
       if (t.text.isEmpty && t.target.isEmpty) continue;
       final i = out.indexWhere((e) => e.isDuplicateOf(t));
       if (i < 0) {
