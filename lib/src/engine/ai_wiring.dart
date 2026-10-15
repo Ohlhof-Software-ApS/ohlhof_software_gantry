@@ -553,10 +553,11 @@ String? rawResponseTailOf(Object error, {int maxChars = kFailedRawTailChars}) {
 }
 
 /// Writes every AI call into the run trail: call_started / call_retry /
-/// call_finished events (with the `route` label and the `fallback` flag),
-/// `calls/seq_step_role.json` records (and `_FAILED.json` records for failed
-/// calls), cost accounting (also for failed calls whose usage the provider
-/// reported) and cost_update events.
+/// call_finished events (with the `route` label, the `fallback` flag, the
+/// `stage` and - for an implement-stage call inside a work package - the `wp`
+/// number), `calls/seq_step_role.json` records (and `_FAILED.json` records for
+/// failed calls), cost accounting (also for failed calls whose usage the
+/// provider reported) and cost_update events.
 class EventCallLogSink extends CallLogSink {
   /// Creates a sink.
   EventCallLogSink({
@@ -602,6 +603,11 @@ class EventCallLogSink extends CallLogSink {
 
   /// Remembers the request metadata of the next call (used by its FAILED record).
   void prepareRequest(CallRequestMeta meta) => _pending = meta;
+
+  /// The work package a call of [stage] with [tags] ran in: the `wp` tag of an implement-stage call, the same rule
+  /// the chain walk uses; null for every other call (derive details, diagnosis, review, ...) even with a `wp` tag.
+  static int? wpOfCall(String stage, Map<String, Object?> tags) =>
+      stage == kRescuableStage ? CallFailureStageRunner.wpOf(tags) : null;
 
   static String _safe(String raw) {
     final s = raw.replaceAll(RegExp(r'[^A-Za-z0-9._-]+'), '-');
@@ -670,8 +676,11 @@ class EventCallLogSink extends CallLogSink {
     _warnUnpriced(usage, costUsd);
     final file = _callFile();
     folder.writeJson(file, redactor.redactJson(_record(r, costUsd)));
+    final wp = wpOfCall(r.stage, r.tags);
     folder.append(RunEventType.callFinished, {
       'role': role,
+      'stage': r.stage,
+      'wp': ?wp,
       'ok': true,
       'provider': _provider(r.config),
       'model': r.config.model,
@@ -734,9 +743,12 @@ class EventCallLogSink extends CallLogSink {
       attempts: attempts,
       error: error,
     );
+    final wp = wpOfCall(stage, tags);
     folder.append(RunEventType.callFinished, {
       'error': capText('$error', 2000),
       'role': role,
+      'stage': stage,
+      'wp': ?wp,
       'ok': false,
       'provider': provider,
       'model': c?.model,

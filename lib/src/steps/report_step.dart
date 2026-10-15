@@ -128,11 +128,9 @@ abstract final class ReportBuilder {
 
   static String _str(Object? v) => v == null || v is Map || v is List ? '' : '$v'.trim();
 
-  static bool _isWpEvent(Map<String, Object?> data) {
-    if (data['wp'] != null) return true;
-    final tags = data['tags'];
-    return tags is Map && tags['wp'] != null;
-  }
+  /// True when a call_finished event belongs to a work package: the call log sink writes `wp` only for
+  /// implement-stage calls inside a work package.
+  static bool _isWpEvent(Map<String, Object?> data) => data['wp'] != null;
 
   static String _modelsSection(List<Object?> wpResults, List<RunEvent> events) {
     final tables = StringBuffer();

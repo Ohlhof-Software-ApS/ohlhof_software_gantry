@@ -1,5 +1,9 @@
 import 'dart:io';
 
+import 'package:ohlhof_software_ai_core/call.dart';
+import 'package:ohlhof_software_ai_core/routing.dart';
+import 'package:ohlhof_software_ai_core/schema.dart';
+import 'package:ohlhof_software_ai_core/usage.dart';
 import 'package:ohlhof_software_gantry/gantry.dart';
 import 'package:test/test.dart';
 
@@ -59,6 +63,22 @@ const _plan = '''
 }
 ''';
 
+class _Part implements StructuredCallPart {
+  const _Part();
+
+  @override
+  String get systemInstructions => 'sys';
+
+  @override
+  List<JsonProperty> get properties => const <JsonProperty>[];
+
+  @override
+  String get outputName => 'out';
+
+  @override
+  String get outputDescription => 'out';
+}
+
 void _write(String root, String rel, String content) {
   final f = File('$root/$rel');
   f.parent.createSync(recursive: true);
@@ -100,6 +120,39 @@ String _section(String report, String heading) {
 }
 
 String _row(String section, String id) => section.split('\n').firstWhere((l) => l.startsWith('| $id |'));
+
+EventCallLogSink _sink(StepContext ctx, String role, String step) => EventCallLogSink(
+  folder: ctx.folder,
+  cost: ctx.cost,
+  priceTable: ctx.bundle.machine.priceTable,
+  step: step,
+  role: role,
+);
+
+void _finish(
+  EventCallLogSink sink, {
+  required String stage,
+  required String provider,
+  required String model,
+  required int inputTokens,
+  Map<String, Object?> tags = const {},
+}) {
+  sink.onFinished(
+    CallRecord(
+      stage: stage,
+      config: StageConfig(providerId: provider, model: model),
+      request: StructuredRequest(part: const _Part(), input: 'in', model: model),
+      result: StructuredResult(
+        json: const <String, dynamic>{},
+        usage: CallUsage(provider: provider, model: model, inputTokens: inputTokens, outputTokens: 10, durationMs: 1),
+        rawResponse: '{}',
+        providerId: provider,
+      ),
+      attempts: 1,
+      tags: tags,
+    ),
+  );
+}
 
 void main() {
   late Directory tmp;
@@ -326,44 +379,65 @@ void main() {
     expect(models, isNot(contains('Fallback calls outside WPs')));
   });
 
-  test('a review call on a fallback route is listed below the per-WP table; WP calls are not', () async {
+  test('fallback calls outside WPs are classified from the real call log sink events', () async {
     final ctx = await _context(root);
-    ctx.folder
-      ..append(RunEventType.callFinished, {
-        'role': 'review',
-        'stage': 'review',
-        'fallback': true,
-        'route': 'claude:claude-opus',
-        'ok': true,
-        'inputTokens': 9000,
-      }, step: 'review')
-      ..append(RunEventType.callFinished, {
-        'role': 'review',
-        'stage': 'review',
-        'fallback': false,
-        'route': 'claude:plain-route',
-        'ok': true,
-        'inputTokens': 100,
-      }, step: 'review')
-      ..append(RunEventType.callFinished, {
-        'role': 'implement',
-        'stage': 'implement',
-        'fallback': true,
-        'wp': 1,
-        'route': 'lyceum:wp-route',
-        'ok': true,
-        'inputTokens': 500,
-      }, step: 'implement');
+    final review = _sink(ctx, 'review', 'review');
+    final implement = _sink(ctx, 'implement', 'implement');
+
+    // Non-WP review call on a fallback route: listed.
+    _finish(review, stage: 'review', provider: 'claude', model: 'claude-opus', inputTokens: 9000, tags: {kFallbackTag: true});
+    // Non-WP review call on its primary route: not listed.
+    _finish(review, stage: 'review', provider: 'claude', model: 'plain-route', inputTokens: 100);
+    // Derive details call carries a wp tag but is no WP call: listed.
+    _finish(
+      implement,
+      stage: 'derive_details',
+      provider: 'lyceum',
+      model: 'derive-route',
+      inputTokens: 700,
+      tags: {'mode': 'derive', 'phase': 'details', 'wp': 2, kFallbackTag: true},
+    );
+    // WP implement attempt on a chain route: never listed.
+    _finish(
+      implement,
+      stage: 'implement',
+      provider: 'lyceum',
+      model: 'wp-route',
+      inputTokens: 500,
+      tags: {'wp': 1, 'attempt': 2, kFallbackTag: true},
+    );
+    // Failed WP implement attempt on a chain route: never listed.
+    implement.onFailed(
+      'implement',
+      const StageConfig(providerId: 'lyceum', model: 'wp-failed'),
+      StateError('boom'),
+      1,
+      {'wp': 1, 'attempt': 1, kFallbackTag: true},
+    );
+
+    final finished = [
+      for (final e in ctx.folder.readEvents())
+        if (e.type == RunEventType.callFinished) e.data,
+    ];
+    final wpCall = finished.firstWhere((d) => d['route'] == 'lyceum:wp-route');
+    expect(wpCall['wp'], 1);
+    expect(wpCall['stage'], 'implement');
+    final wpFailed = finished.firstWhere((d) => d['route'] == 'lyceum:wp-failed');
+    expect(wpFailed['wp'], 1);
+    expect(wpFailed['ok'], false);
+    final derive = finished.firstWhere((d) => d['route'] == 'lyceum:derive-route');
+    expect(derive.containsKey('wp'), isFalse);
+    expect(derive['stage'], 'derive_details');
 
     final report = await ReportBuilder.build(ctx);
     final heading = report.indexOf('### Fallback calls outside WPs');
     expect(heading, isNot(-1));
     expect(heading, greaterThan(report.indexOf('## Models per WP')));
     final list = _section(report, '## Models per WP');
-    expect(list, contains('review'));
-    expect(list, contains('claude:claude-opus'));
-    expect(list, contains('9000 input tokens'));
+    expect(list, contains('review: `claude:claude-opus` ok, 9000 input tokens'));
+    expect(list, contains('derive_details: `lyceum:derive-route` ok, 700 input tokens'));
     expect(list, isNot(contains('lyceum:wp-route')));
+    expect(list, isNot(contains('lyceum:wp-failed')));
     expect(list, isNot(contains('claude:plain-route')));
   });
 
