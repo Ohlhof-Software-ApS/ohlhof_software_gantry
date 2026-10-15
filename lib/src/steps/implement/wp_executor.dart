@@ -1,15 +1,18 @@
 import 'dart:io';
 
+import 'package:ohlhof_software_ai_core/routing.dart' show StageRunner;
+
 import '../../config/model_profile.dart';
 import '../../config/plan_config.dart';
-import '../../config/run_config.dart' show ImplementSpec, KnowledgeRef, kRescueAsk, kRescueOff;
+import '../../config/run_config.dart' show ImplementSpec, KnowledgeRef, kRescueAuto, kRescueOff;
 import '../../context/context_selector.dart';
 import '../../context/knowledge_projection.dart';
 import '../../context/output_estimate.dart';
 import '../../context/snapshot_reader.dart';
 import '../../context/surface_extractor.dart';
 import '../../context/surface_map.dart';
-import '../../engine/ai_wiring.dart' show CallFailureStageRunner, RescueRequested;
+import '../../engine/ai_wiring.dart'
+    show CallFailureStageRunner, FixedRoleResolver, RescueRequested, usageOfError;
 import '../../engine/cancel_token.dart';
 import '../../engine/escalation.dart';
 import '../../engine/step_context.dart';
@@ -34,6 +37,40 @@ const String kCompletenessTool = 'completeness';
 /// Signature code of an owned file the executor did not deliver.
 const String kFileNotDeliveredCode = 'file_not_delivered';
 
+/// Attempt outcome: the call returned and the WP ended green on this attempt.
+const String kWpAttemptFinished = 'finished';
+
+/// Attempt outcome: the call returned but gates or completeness were red.
+const String kWpAttemptRed = 'red';
+
+/// Attempt outcome: the implement call failed.
+const String kWpAttemptFailed = 'failed';
+
+/// One implement attempt of a work package: route, outcome, diagnosed cause and input tokens.
+class WpAttempt {
+  /// Creates an attempt record.
+  const WpAttempt({required this.route, required this.outcome, this.cause = '', this.inputTokens = 0});
+
+  /// The route the attempt ran on (`providerId:model`).
+  final String route;
+
+  /// finished | red | failed.
+  final String outcome;
+
+  /// '' when none, the diagnosed cause, or provider_failure.
+  final String cause;
+
+  /// Input tokens of the call (0 when unknown).
+  final int inputTokens;
+
+  /// A copy with another [newOutcome].
+  WpAttempt withOutcome(String newOutcome) =>
+      WpAttempt(route: route, outcome: newOutcome, cause: cause, inputTokens: inputTokens);
+
+  /// JSON representation (a `routeAttempts` entry).
+  Map<String, Object?> toJson() => {'route': route, 'outcome': outcome, 'cause': cause, 'inputTokens': inputTokens};
+}
+
 /// The outcome of one work package.
 class WpResult {
   /// Creates a result.
@@ -54,7 +91,8 @@ class WpResult {
     this.uncommittedChanges = const [],
     this.unchangedFiles = const [],
     this.missingFiles = const [],
-    this.rescue,
+    this.routeAttempts = const [],
+    this.finishingRoute = '',
   });
 
   /// WP index.
@@ -105,33 +143,33 @@ class WpResult {
   /// Owned files neither written, deleted nor listed as unchanged after the last attempt.
   final List<String> missingFiles;
 
-  /// What the rescue did when this WP was rescued (null otherwise).
-  final RescueRecord? rescue;
+  /// Every implement attempt in order (route, outcome, cause, input tokens).
+  final List<WpAttempt> routeAttempts;
 
-  /// JSON representation (blackboard `wpResults` entry); `rescued` and `rescue` only appear for rescued WPs.
-  Map<String, Object?> toJson() {
-    final r = rescue;
-    return {
-      'index': index,
-      'title': title,
-      'red': red,
-      'attempts': attempts,
-      'stopReason': stopReason,
-      'applied': [for (final a in applied) a.toJson()],
-      'skipped': [for (final s in skipped) s.toJson()],
-      'deleted': deleted,
-      'gates': gates,
-      'summary': summary,
-      'committed': committedProjects,
-      'uncommitted': uncommittedChanges,
-      'manualTasks': [for (final t in manualTasks) t.toJson()],
-      'decisionNotes': [for (final n in decisionNotes) n.toJson()],
-      'unchanged': [for (final u in unchangedFiles) u.toJson()],
-      'missing': missingFiles,
-      if (r != null) 'rescued': true,
-      if (r != null) 'rescue': r.toJson(),
-    };
-  }
+  /// The route of the last attempt when the WP ended green, else ''.
+  final String finishingRoute;
+
+  /// JSON representation (blackboard `wpResults` entry).
+  Map<String, Object?> toJson() => {
+    'index': index,
+    'title': title,
+    'red': red,
+    'attempts': attempts,
+    'stopReason': stopReason,
+    'applied': [for (final a in applied) a.toJson()],
+    'skipped': [for (final s in skipped) s.toJson()],
+    'deleted': deleted,
+    'gates': gates,
+    'summary': summary,
+    'committed': committedProjects,
+    'uncommitted': uncommittedChanges,
+    'manualTasks': [for (final t in manualTasks) t.toJson()],
+    'decisionNotes': [for (final n in decisionNotes) n.toJson()],
+    'unchanged': [for (final u in unchangedFiles) u.toJson()],
+    'missing': missingFiles,
+    'routeAttempts': [for (final a in routeAttempts) a.toJson()],
+    'finishingRoute': finishingRoute,
+  };
 }
 
 /// A snapshot of the run worktrees plus its surface map.
@@ -152,15 +190,13 @@ class WpSnapshot {
   final List<String> notes;
 }
 
-typedef _Run = ({WpResult result, RescueRequested? rescue});
-
 /// Executes one work package: budgeted context, implement call, apply via
 /// the guard (writes and deletions), per-WP gates, the completeness check,
 /// fix loop under the stop rules, a commit of exactly the applier's paths,
-/// trail; an implement call that exhausts its output can be rescued
-/// (diagnosis, constraint decision, scaffold and remainder parts). A
-/// registered service and a RunHook (attaches to the run in beforeSteps);
-/// triage reuses it.
+/// trail; a failed implement call gets a diagnosis (rescue auto) whose
+/// sticking point (or the failed response tail) is handed to the next
+/// attempt. A registered service and a RunHook (attaches to the run in
+/// beforeSteps); triage reuses it.
 class WpExecutor extends RunHook {
   /// Creates an executor; [projectRootOf] and [commit] default to the
   /// workspace sandbox (tests inject their own).
@@ -290,14 +326,14 @@ class WpExecutor extends RunHook {
     return ContextSelector.kDefaultBudgetTokens;
   }
 
-  /// The rescue mode of the run: the current implement step's `rescue`, else the first implement step's, else ask.
+  /// The rescue mode of the run: the current implement step's `rescue`, else the first implement step's, else auto.
   static String rescueModeOf(StepContext ctx) {
     final current = ctx.currentStepSpec;
     if (current is ImplementSpec) return current.rescue;
     for (final s in ctx.bundle.run.stepsOf<ImplementSpec>()) {
       return s.rescue;
     }
-    return kRescueAsk;
+    return kRescueAuto;
   }
 
   /// The implement output budget of the run: the implement route's model profile budget (built-ins without a profile).
@@ -375,16 +411,17 @@ class WpExecutor extends RunHook {
     return sb.toString().trim();
   }
 
-  /// Executes [wp]: up to 1 + [fixAttempts] implement calls, gates
+  /// Executes [wp]: up to 1 + [fixAttempts] returned implement calls, gates
   /// [perWpGates] on every touched project plus the WP's acceptance tests,
   /// checks that every owned file was written or listed as unchanged,
   /// commits exactly the written and deleted paths and persists the trail.
   /// With [restrictContext] (review fix WPs) only the WP's own and hub files
   /// plus their direct imports are attached in full - no dossier or contract
-  /// files. An implement call that exhausts its output is rescued once per WP
-  /// when [rescue] (default: the implement step's `rescue`) is ask or auto:
-  /// a bounded diagnosis, a constraint decision `rN` and the parts `Na` and
-  /// `Nb`, green only when both are green. Throws RunCancelled when cancelled.
+  /// files. A failed implement call is retried on the route the call_failure
+  /// runner chose (sticky chain route or the same route) without consuming a
+  /// fix attempt; when [rescue] (default: the implement step's `rescue`) is
+  /// not off, an exhausted-output failure first gets a diagnosis whose
+  /// sticking point is handed to the next attempt. Throws RunCancelled when cancelled.
   Future<WpResult> execute(
     PlanWorkPackage wp, {
     String? fixHint,
@@ -394,34 +431,17 @@ class WpExecutor extends RunHook {
     int? contextBudgetTokens,
     bool restrictContext = false,
     String? rescue,
-  }) async {
-    final ctx = context;
-    final mode = rescue ?? rescueModeOf(ctx);
-    final first = await _run(
+  }) {
+    final mode = rescue ?? rescueModeOf(context);
+    return _run(
       wp,
-      suffix: '',
       fixHint: fixHint,
       perWpGates: perWpGates,
       fixAttempts: fixAttempts,
       plan: plan,
       contextBudgetTokens: contextBudgetTokens,
       restrictContext: restrictContext,
-      rescueMode: mode,
-      store: true,
-    );
-    final request = first.rescue;
-    if (request == null) return first.result;
-    return _rescue(
-      ctx,
-      wp,
-      request,
-      first.result,
-      fixHint: fixHint,
-      perWpGates: perWpGates,
-      fixAttempts: fixAttempts,
-      plan: plan,
-      contextBudgetTokens: contextBudgetTokens,
-      restrictContext: restrictContext,
+      diagnosisMode: mode,
     );
   }
 
@@ -434,35 +454,66 @@ class WpExecutor extends RunHook {
     return tail.length > kRescueTailChars ? tail.substring(tail.length - kRescueTailChars) : tail;
   }
 
-  Future<WpResult> _rescue(
+  static String _routeLabelOf(StepContext ctx, CallFailureStageRunner? runner, int wp) =>
+      runner?.runResolver.routeFor('implement', wp: wp)?.label ?? ctx.bundle.run.routeFor('implement')?.label ?? '';
+
+  Future<({String cause, String handover})> _afterFailure(
     StepContext ctx,
     PlanWorkPackage wp,
     RescueRequested request,
-    WpResult first, {
-    String? fixHint,
-    required List<String> perWpGates,
-    required int fixAttempts,
+    String failedRoute,
+    CallFailureStageRunner? runner,
+    String diagnosisMode,
     PlanConfig? plan,
-    int? contextBudgetTokens,
-    required bool restrictContext,
-  }) async {
+  ) async {
     final n = wp.index;
-    final usedPlan = plan ?? ctx.bundle.plan;
+    if (!CallFailureStageRunner.isRescuableFailure(request.error)) {
+      ctx.emit(RunEventType.info, {
+        'message':
+            'WP $n: implement call failed on $failedRoute (${request.code}) - provider failure, no diagnosis, no handover',
+        'wp': n,
+        'route': failedRoute,
+        'cause': kProviderFailureCause,
+      });
+      return (cause: kProviderFailureCause, handover: '');
+    }
+    final tail = _failedTail(ctx, request);
+    if (diagnosisMode != kRescueOff && runner != null) {
+      final d = await _diagnose(ctx, wp, request, failedRoute, tail, runner, plan);
+      if (d != null) {
+        runner.recordDiagnosis(n, failedRoute, d.cause);
+        ctx.folder.writeArtifacts(ctx.blackboard);
+        return (cause: d.cause, handover: buildHandoverBlock(failedRoute, diagnosisHandoverBody(d)));
+      }
+    }
+    if (tail.trim().isEmpty) return (cause: '', handover: '');
+    return (cause: '', handover: buildHandoverBlock(failedRoute, tail, fromTail: true));
+  }
+
+  Future<RescueDiagnosis?> _diagnose(
+    StepContext ctx,
+    PlanWorkPackage wp,
+    RescueRequested request,
+    String failedRoute,
+    String tail,
+    CallFailureStageRunner runner,
+    PlanConfig? plan,
+  ) async {
+    final n = wp.index;
     ctx.emit(RunEventType.info, {
-      'message': 'WP $n: rescue - diagnosing the failed implement call (${request.code})',
+      'message': 'WP $n: diagnosing the failed implement call on $failedRoute (${request.code})',
       'wp': n,
+      'route': failedRoute,
       'failedCall': request.failedCallFile,
       'code': request.code,
     });
-    final snap = snapshot();
-    final tail = _failedTail(ctx, request);
-    RescueDiagnosis diagnosis;
     try {
-      final runner = ctx.stageRunner('implement');
-      if (runner is CallFailureStageRunner) runner.rescueMode = kRescueOff;
-      final route = ctx.bundle.run.routeFor('implement');
-      final profile = route == null ? ModelProfile.builtIn : ctx.bundle.machine.profileFor(route.label);
-      final result = await runner.execute(
+      final resolver = FixedRoleResolver(runner.runResolver, 'implement')
+        ..wp = n
+        ..callRoute = request.failedRoute;
+      final once = StageRunner(resolver: resolver, providers: runner.providers, sink: runner.callSink, attempts: 1);
+      final profile = ctx.bundle.machine.profileFor(failedRoute);
+      final result = await once.execute(
         stage: kRescueDiagnoseStage,
         part: const RescuePart(),
         input: RescuePart.buildInput(
@@ -470,176 +521,45 @@ class WpExecutor extends RunHook {
           wp: wp,
           tail: tail,
           decisions: ctx.decisions,
-          plan: usedPlan,
+          plan: plan,
           failureCode: request.code,
           budgetTokens: profile.budgetFor(kDeriveDetailsBudgetRole),
         ),
         tags: {'wp': n, 'phase': kRescueDiagnoseStage},
       );
-      diagnosis = RescueDiagnosis.parse(result.json);
+      final d = RescueDiagnosis.parse(result.json);
+      ctx.emit(RunEventType.info, {
+        'message': 'WP $n: diagnosis - cause ${d.cause}: ${d.stickingPoint}',
+        'wp': n,
+        'route': failedRoute,
+        'cause': d.cause,
+      });
+      return d;
     } on RunCancelled {
       rethrow;
     } catch (error) {
       if (ctx.cancel.isCancelled) rethrow;
-      final failed = WpResult(
-        index: n,
-        title: wp.title,
-        applied: first.applied,
-        skipped: first.skipped,
-        red: true,
-        attempts: first.attempts,
-        stopReason: 'rescue diagnosis failed: $error',
-        committedProjects: first.committedProjects,
-        manualTasks: first.manualTasks,
-      );
-      _storeResult(ctx, failed);
-      ctx.emit(RunEventType.warning, {'message': 'WP $n ${wp.title}: RED - ${failed.stopReason}', 'wp': n, 'red': true});
-      return failed;
-    }
-    ctx.emit(RunEventType.info, {
-      'message': 'WP $n: rescue diagnosis - cause ${diagnosis.cause}: ${diagnosis.discovery}',
-      'wp': n,
-      'cause': diagnosis.cause,
-      'discovery': diagnosis.discovery,
-      'approach': diagnosis.approach,
-    });
-
-    var split = diagnosis.partitionOf(wp.files);
-    final fallback = split == null;
-    if (split == null) {
-      split = fallbackRescueSplit(wp, snap.files, outputBudgetOf(ctx));
       ctx.emit(RunEventType.warning, {
-        'message':
-            'WP $n: rescue diagnosis files are no partition of the owned files - fallback to the output-estimate split '
-            '(scaffold: ${split.scaffold.join(', ')}; remainder: ${split.remainder.join(', ')})',
+        'message': 'WP $n: diagnosis call failed ($error) - the next attempt gets the failed response tail',
         'wp': n,
-        'fallback': true,
       });
+      return null;
     }
-    final approach = diagnosis.approach.isEmpty ? kRescueDefaultApproach : diagnosis.approach;
-    final decision = ctx.state.recordRescueDecision(wp: n, approach: approach);
-    ctx.persistState();
-    ctx.emit(RunEventType.info, {
-      'message': 'WP $n: rescue approach recorded as constraint decision ${decision.id}',
-      'wp': n,
-      'decisionId': decision.id,
-    });
-
-    final parts = buildRescueParts(
-      wp,
-      split,
-      approach: approach,
-      scaffoldDetails: fallback ? '' : diagnosis.scaffold.details,
-      remainderDetails: fallback ? '' : diagnosis.remainder.details,
-    );
-    final a = (await _run(
-      parts.scaffold,
-      suffix: 'a',
-      fixHint: fixHint,
-      perWpGates: perWpGates,
-      fixAttempts: fixAttempts,
-      plan: plan,
-      contextBudgetTokens: contextBudgetTokens,
-      restrictContext: restrictContext,
-      rescueMode: kRescueOff,
-      store: false,
-    )).result;
-    final remainder = parts.remainder;
-    WpResult? b;
-    if (remainder != null && !a.red) {
-      b = (await _run(
-        remainder,
-        suffix: 'b',
-        fixHint: fixHint,
-        perWpGates: perWpGates,
-        fixAttempts: fixAttempts,
-        plan: plan,
-        contextBudgetTokens: contextBudgetTokens,
-        restrictContext: restrictContext,
-        rescueMode: kRescueOff,
-        store: false,
-      )).result;
-    }
-    final red = a.red || (remainder != null && (b == null || b.red));
-    String? stopReason;
-    if (a.red) {
-      stopReason =
-          'rescue scaffold WP ${n}a: ${a.stopReason ?? 'red'}${remainder != null ? ' - remainder WP ${n}b skipped' : ''}';
-    } else if (b != null && b.red) {
-      stopReason = 'rescue remainder WP ${n}b: ${b.stopReason ?? 'red'}';
-    }
-    final all = [first, a, ?b];
-    final record = RescueRecord(
-      cause: diagnosis.cause,
-      discovery: diagnosis.discovery,
-      approach: approach,
-      decisionId: decision.id,
-      fallback: fallback,
-      failedCall: request.failedCallFile,
-      failureCode: request.code,
-      scaffoldFiles: split.scaffold,
-      remainderFiles: split.remainder,
-      parts: [
-        {'label': '${n}a', 'red': a.red, 'attempts': a.attempts, 'stopReason': a.stopReason},
-        if (b != null) {'label': '${n}b', 'red': b.red, 'attempts': b.attempts, 'stopReason': b.stopReason},
-      ],
-    );
-    final notes = <String, DecisionNote>{
-      for (final r in all)
-        for (final note in r.decisionNotes) note.id.trim(): note,
-    };
-    final unchanged = <String, UnchangedFile>{
-      for (final r in all)
-        for (final u in r.unchangedFiles) u.path: u,
-    };
-    final result = WpResult(
-      index: n,
-      title: wp.title,
-      applied: List.unmodifiable([for (final r in all) ...r.applied]),
-      skipped: List.unmodifiable([for (final r in all) ...r.skipped]),
-      gates: (b ?? a).gates,
-      summary: [a.summary, ?b?.summary].where((s) => s.trim().isNotEmpty).join('\n\n'),
-      red: red,
-      attempts: all.fold<int>(0, (s, r) => s + r.attempts),
-      stopReason: red ? stopReason : null,
-      committedProjects: ({for (final r in all) ...r.committedProjects}.toList()..sort()),
-      manualTasks: ManualTasks.dedupe([for (final r in all) ...r.manualTasks]),
-      decisionNotes: List.unmodifiable(notes.values),
-      deleted: List.unmodifiable([for (final r in all) ...r.deleted]),
-      uncommittedChanges: List.unmodifiable([for (final r in all) ...r.uncommittedChanges]),
-      unchangedFiles: List.unmodifiable(unchanged.values),
-      missingFiles: List.unmodifiable([...a.missingFiles, ...?b?.missingFiles]),
-      rescue: record,
-    );
-    _storeResult(ctx, result);
-    ctx.emit(red ? RunEventType.warning : RunEventType.info, {
-      'message':
-          'WP $n ${wp.title} [rescued]: ${red ? 'RED' : 'green'} after ${result.attempts} implement call(s)'
-          '${red && stopReason != null ? ' - $stopReason' : ''}',
-      'wp': n,
-      'red': red,
-      'rescued': true,
-      'cause': diagnosis.cause,
-      'committed': result.committedProjects,
-    });
-    return result;
   }
 
-  Future<_Run> _run(
+  Future<WpResult> _run(
     PlanWorkPackage wp, {
-    required String suffix,
     String? fixHint,
     required List<String> perWpGates,
     required int fixAttempts,
     PlanConfig? plan,
     int? contextBudgetTokens,
     required bool restrictContext,
-    required String rescueMode,
-    required bool store,
+    required String diagnosisMode,
   }) async {
     final ctx = context;
-    final label = '${wp.index}$suffix';
-    final fileTag = '${wp.index.toString().padLeft(2, '0')}$suffix';
+    final label = '${wp.index}';
+    final fileTag = wp.index.toString().padLeft(2, '0');
     final workspace = ctx.bundle.workspace;
     final stacks = ctx.bundle.stacks;
     final usedPlan = plan ?? ctx.bundle.plan;
@@ -671,7 +591,6 @@ class WpExecutor extends RunHook {
     ctx.emit(RunEventType.info, {
       'message': 'WP $label ${wp.title}: start',
       'wp': wp.index,
-      if (suffix.isNotEmpty) 'part': label,
       'files': wp.files,
       'hubFiles': wp.hubFiles,
       if (restrictContext) 'restrictedContext': true,
@@ -686,13 +605,16 @@ class WpExecutor extends RunHook {
     final tasks = <ManualTask>[];
     final notes = <String, DecisionNote>{};
     final unchanged = <String, UnchangedFile>{};
+    final routeAttempts = <WpAttempt>[];
+    final failedRoutes = <String>{};
     var missing = <String>[];
     var reports = <GateReport>[];
     var attempt = 0;
+    var returned = 0;
     var gateOutput = '';
+    var handover = '';
     var summary = '';
     var callFailed = false;
-    RescueRequested? rescueRequest;
     String? stopReason;
 
     while (true) {
@@ -727,7 +649,7 @@ class WpExecutor extends RunHook {
         'attempt': attempt,
         'explanation': selection.explanation,
       });
-      final input = ImplementPart.buildInput(
+      var input = ImplementPart.buildInput(
         intent: ctx.bundle.run.intent,
         wp: wp,
         writePolicy: writePolicy,
@@ -737,44 +659,85 @@ class WpExecutor extends RunHook {
         later: later,
         knowledge: knowledge,
         dossierSummary: dossierText,
-        attempt: attempt,
+        attempt: returned + 1,
         gateOutput: gateOutput,
         hint: fixHint,
         decisions: decisions,
       );
+      if (handover.isNotEmpty) {
+        input = '${input.trimRight()}\n\n$handover';
+        handover = '';
+      }
+
+      final runner = ctx.stageRunner('implement');
+      final failureRunner = runner is CallFailureStageRunner ? runner : null;
+      final before = _routeLabelOf(ctx, failureRunner, wp.index);
+      failureRunner?.rescueMode = failedRoutes.contains(before) ? kRescueOff : kRescueAuto;
 
       Map<String, dynamic> json;
+      int inputTokens;
       try {
-        final runner = ctx.stageRunner('implement');
-        if (runner is CallFailureStageRunner) runner.rescueMode = rescueMode;
         final result = await runner.execute(
           stage: 'implement',
           part: const ImplementPart(),
           input: input,
           files: selection.attachments,
           contextSections: selection.contextSections,
-          tags: {'wp': wp.index, 'attempt': attempt, if (suffix.isNotEmpty) 'part': label},
+          tags: {'wp': wp.index, 'attempt': attempt},
         );
         json = result.json;
+        inputTokens = result.usage.inputTokens;
       } on RunCancelled {
         rethrow;
       } on RescueRequested catch (request) {
-        callFailed = true;
-        rescueRequest = request;
-        stopReason = 'implement call exhausted its output (${request.code}) - rescue requested';
+        final failedRoute = request.failedRoute?.label ?? before;
+        failedRoutes.add(failedRoute);
+        final next = await _afterFailure(ctx, wp, request, failedRoute, failureRunner, diagnosisMode, usedPlan);
+        routeAttempts.add(
+          WpAttempt(
+            route: failedRoute,
+            outcome: kWpAttemptFailed,
+            cause: next.cause,
+            inputTokens: usageOfError(request.error)?.inputTokens ?? 0,
+          ),
+        );
+        handover = next.handover;
+        final nextRoute = _routeLabelOf(ctx, failureRunner, wp.index);
         ctx.emit(RunEventType.warning, {
-          'message': 'WP $label attempt $attempt: $stopReason',
+          'message':
+              'WP $label attempt $attempt: implement call failed on $failedRoute (${request.code}) - the next attempt '
+              'runs on $nextRoute${handover.isEmpty ? '' : ' with a handover block'}',
           'wp': wp.index,
+          'attempt': attempt,
+          'route': failedRoute,
+          'nextRoute': nextRoute,
+          'cause': next.cause,
           'failedCall': request.failedCallFile,
         });
-        break;
+        continue;
       } catch (error) {
         if (ctx.cancel.isCancelled) rethrow;
         callFailed = true;
+        routeAttempts.add(
+          WpAttempt(
+            route: _routeLabelOf(ctx, failureRunner, wp.index),
+            outcome: kWpAttemptFailed,
+            cause: CallFailureStageRunner.chainCauseOf(error) ?? '',
+            inputTokens: usageOfError(error)?.inputTokens ?? 0,
+          ),
+        );
         stopReason = 'implement call failed: $error';
         ctx.emit(RunEventType.warning, {'message': 'WP $label attempt $attempt: $stopReason', 'wp': wp.index});
         break;
       }
+      returned++;
+      routeAttempts.add(
+        WpAttempt(
+          route: _routeLabelOf(ctx, failureRunner, wp.index),
+          outcome: kWpAttemptRed,
+          inputTokens: inputTokens,
+        ),
+      );
 
       final output = ImplementOutput.parse(json, wp: wp.index);
       summary = output.summary;
@@ -848,7 +811,7 @@ class WpExecutor extends RunHook {
       }
       final incomplete = missing.isNotEmpty;
       if (redReports.isEmpty && !incomplete) break;
-      if (attempt > fixAttempts) {
+      if (returned > fixAttempts) {
         stopReason = redReports.isEmpty
             ? 'fix attempts exhausted ($fixAttempts) with undelivered owned file(s): ${missing.join(', ')}'
             : 'fix attempts exhausted ($fixAttempts) with red gates';
@@ -897,6 +860,11 @@ class WpExecutor extends RunHook {
     if (incomplete) stopReason ??= 'owned file(s) not delivered: ${missing.join(', ')}';
     final red =
         callFailed || reports.any((r) => r.isRed || r.status == GateStatus.env) || nothingChanged || incomplete;
+
+    if (!red && routeAttempts.isNotEmpty && routeAttempts.last.outcome == kWpAttemptRed) {
+      routeAttempts[routeAttempts.length - 1] = routeAttempts.last.withOutcome(kWpAttemptFinished);
+    }
+    final finishingRoute = red || routeAttempts.isEmpty ? '' : routeAttempts.last.route;
 
     final missingNotes = [
       for (final d in covered)
@@ -954,31 +922,25 @@ class WpExecutor extends RunHook {
       uncommittedChanges: List.unmodifiable(uncommitted),
       unchangedFiles: List.unmodifiable(unchanged.values),
       missingFiles: List.unmodifiable(callFailed ? const <String>[] : missing),
+      routeAttempts: List.unmodifiable(routeAttempts),
+      finishingRoute: finishingRoute,
     );
-    final request = rescueRequest;
-    if (request != null) {
-      ctx.emit(RunEventType.info, {
-        'message': 'WP $label ${wp.title}: rescue requested after $attempt attempt(s)',
-        'wp': wp.index,
-        'failedCall': request.failedCallFile,
-      });
-      return (result: result, rescue: request);
-    }
-    if (store) _storeResult(ctx, result);
-    ctx.emit(RunEventType.info, {
+    _storeResult(ctx, result);
+    ctx.emit(red ? RunEventType.warning : RunEventType.info, {
       'message':
           'WP $label ${wp.title}: ${red ? 'RED' : 'green'} after $attempt attempt(s), '
           '${applied.length} file(s) written, ${deleted.length} deleted, ${skipped.length} skipped'
           '${unchanged.isEmpty ? '' : ', ${unchanged.length} listed unchanged'}'
           '${red && stopReason != null ? ' - $stopReason' : ''}',
       'wp': wp.index,
-      if (suffix.isNotEmpty) 'part': label,
       'red': red,
       'committed': committed,
       'deleted': deleted,
+      'routeAttempts': [for (final a in routeAttempts) a.toJson()],
+      'finishingRoute': finishingRoute,
       if (unchanged.isNotEmpty) 'unchanged': [for (final u in unchanged.values) u.toJson()],
     });
-    return (result: result, rescue: null);
+    return result;
   }
 
   Future<CommitResult> _commit(StepContext ctx, String project, String message, Iterable<String> paths) async {

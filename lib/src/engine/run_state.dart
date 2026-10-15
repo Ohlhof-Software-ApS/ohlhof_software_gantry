@@ -3,7 +3,7 @@ library;
 
 import '../config/validation.dart' show RunDecision, kDecisionKindConstraint;
 
-/// The source of a decision recorded by a rescue (`rN`).
+/// Legacy source of rescue decisions (`rN`); old state.json files may still contain them, new runs never record them.
 const String kRescueDecisionSource = 'rescue';
 
 /// `$1.23` for [usd] with [digits] decimals.
@@ -212,7 +212,7 @@ class RunState {
   /// How the estimate was computed (printed in the report).
   final List<String> estimateNotes;
 
-  /// Persisted run decisions: run file decisions plus decisions recorded from answers and rescues, in order.
+  /// Persisted run decisions: run file decisions plus decisions recorded from answers (and legacy rescue entries of old states), in order.
   final List<RunDecision> decisions;
 
   /// Run-wide routing overrides from call_failure answers (role to `providerId:model`).
@@ -309,8 +309,9 @@ class RunState {
   }
 
   /// Records an escalation answer with non-empty [text] as constraint
-  /// decision `aN` (N counts per run) and returns it; null for an empty text.
-  /// An escalation already recorded returns its existing decision (resume-safe).
+  /// decision `aN` (N counts per run, legacy rescue entries excluded) and
+  /// returns it; null for an empty text. An escalation already recorded
+  /// returns its existing decision (resume-safe).
   RunDecision? recordAnswerDecision({
     required String escalationClass,
     required String escalationId,
@@ -340,26 +341,6 @@ class RunState {
       kind: kDecisionKindConstraint,
     );
     decisions.add(decision);
-    return decision;
-  }
-
-  /// Records the decided approach of a rescued work package [wp] as constraint
-  /// decision `rN` (source rescue, text `WP N approach: ...`); a rescue of the
-  /// same WP again replaces it (resume-safe).
-  RunDecision recordRescueDecision({required int wp, required String approach}) {
-    final id = 'r$wp';
-    final decision = RunDecision(
-      id: id,
-      text: 'WP $wp approach: ${approach.replaceAll(RegExp(r'\s+'), ' ').trim()}',
-      source: kRescueDecisionSource,
-      kind: kDecisionKindConstraint,
-    );
-    final i = decisions.indexWhere((d) => d.id == id);
-    if (i >= 0) {
-      decisions[i] = decision;
-    } else {
-      decisions.add(decision);
-    }
     return decision;
   }
 

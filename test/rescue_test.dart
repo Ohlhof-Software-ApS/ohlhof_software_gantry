@@ -12,6 +12,7 @@ import 'support/fake_provider.dart';
 
 const _src = 'hello_pkg/lib/src/greeting.dart';
 const _test = 'hello_pkg/test/greeting_test.dart';
+const _route = 'claude:claude-opus-5-5';
 
 String _machine(String home) => '''
 gantry: 0
@@ -71,33 +72,30 @@ const _plan = '''
 }
 ''';
 
-final String _spiral = 'let me reconsider the stream sink error semantics... ok\n' * 400;
+final String _spiral = 'let me reconsider the stream sink error semantics... ok\n' * 60;
+
+final String _raw = 'START-MARKER\n${_spiral}END-MARKER';
 
 ResponseParseException _truncated() => ResponseParseException(
   'output truncated at max_tokens with empty content',
   retryable: false,
   detailsCode: 'OUTPUT_TRUNCATED',
   finishReason: 'length',
-  rawResponse: _spiral,
+  rawResponse: _raw,
 );
 
-Map<String, Object?> _diagnosis({List<String> scaffold = const [_src], List<String> remainder = const [_test]}) => {
-  'cause': 'verification_spiral',
-  'discovery': 'The model re-verified stream sink error semantics again and again.',
-  'approach': 'Return a plain string from greeting(name); no streams.',
-  'scaffold': {'files': scaffold, 'details': 'Write greeting(name).'},
-  'remainder': {'files': remainder, 'details': 'Test greeting(name).'},
-};
+Map<String, Object?> _diagnosis() => {'cause': 'too_large', 'stickingPoint': 'S' * 5000};
 
-Map<String, Object?> _implemented(String file, String code) => {
+Map<String, Object?> _implemented() => {
   'files': [
-    {'fileName': file, 'code': code},
+    {'fileName': _src, 'code': "/// Greets.\nString greeting(String n) => 'Hi ' + n;\n"},
+    {'fileName': _test, 'code': 'void main() {}\n'},
   ],
   'manualTasks': <Object?>[],
   'newDependencies': <Object?>[],
   'decisionNotes': <Object?>[],
   'deleteFiles': <Object?>[],
-  'summary': 'wrote $file',
+  'summary': 'wrote both files',
 };
 
 class _Fx {
@@ -172,10 +170,13 @@ class _Fx {
       return true;
     },
   )..attach(ctx);
+}
 
-  void answer(StepContext ctx, int n, String option) => EscalationStore(ctx.folder).writeAnswer(
-    EscalationAnswer(escalationId: '${ctx.folder.runId}.e$n', optionId: option, at: DateTime.now()),
-  );
+String _block(String input) {
+  final label = handoverLabel(_route);
+  final i = input.indexOf(label);
+  expect(i, isNot(-1), reason: 'no handover block in the input');
+  return input.substring(i);
 }
 
 void main() {
@@ -189,146 +190,121 @@ void main() {
 
   tearDown(() => tmp.deleteSync(recursive: true));
 
-  test('rescue defaults to auto', () {
-    expect(const ImplementSpec(0).rescue, 'auto');
-    expect(kRescueModes, ['ask', 'auto', 'off']);
+  test('the handover block is capped and keeps the start or, from a tail, the end', () {
+    final body = 'BEGIN${'x' * 5000}FINISH';
+    final head = buildHandoverBlock('p:m', body);
+    expect(head, startsWith('Previous attempt (p:m) got stuck on:\n'));
+    expect(head.length, kHandoverMaxChars);
+    expect(head, contains('BEGIN'));
+    expect(head, isNot(contains('FINISH')));
+    final tail = buildHandoverBlock('p:m', body, fromTail: true);
+    expect(tail.length, kHandoverMaxChars);
+    expect(tail, endsWith('FINISH'));
+    expect(tail, isNot(contains('BEGIN')));
+    expect(buildHandoverBlock('p:m', 'short'), 'Previous attempt (p:m) got stuck on:\nshort');
   });
 
-  test('a diagnosis partition must cover the owned files exactly', () {
-    expect(RescueDiagnosis.parse(_diagnosis()).partitionOf(const [_src, _test])!.scaffold, [_src]);
-    expect(RescueDiagnosis.parse(_diagnosis(scaffold: const [_src, _test])).partitionOf(const [_src, _test]), isNull);
-    expect(RescueDiagnosis.parse(_diagnosis(remainder: const [])).partitionOf(const [_src, _test]), isNull);
-    expect(RescueDiagnosis.parse(_diagnosis(scaffold: const [])).partitionOf(const [_src, _test]), isNull);
+  test('a diagnosis parses cause and sticking point; an unknown cause becomes other', () {
+    final d = RescueDiagnosis.parse({'cause': 'nonsense', 'stickingPoint': ' loops on X '});
+    expect(d.cause, 'other');
+    expect(d.stickingPoint, 'loops on X');
+    expect(RescueDiagnosis.parse({'cause': 'verification_spiral'}).cause, 'verification_spiral');
+    expect(diagnosisHandoverBody(d), 'cause: other\nloops on X');
+    expect(const RescuePart().properties.map((p) => p.name), ['cause', 'stickingPoint']);
   });
 
-  test('rescue auto: diagnosis, constraint decision, scaffold and remainder parts, report flag', () async {
+  test('rescue auto: one diagnosis call, the next attempt gets the capped handover block', () async {
     final fx = _Fx(root);
     final bundle = await fx.load('auto');
-    expect(bundle.run.stepsOf<ImplementSpec>().single.rescue, 'auto');
-    final provider = FakeProvider('claude', [
-      _truncated(),
-      _diagnosis(),
-      _implemented(_src, "/// Greets.\nString greeting(String n) => 'Hello, \$n!';\n"),
-      _implemented(_test, 'void main() {}\n'),
-    ]);
+    final provider = FakeProvider('claude', [_truncated(), _diagnosis(), _implemented()]);
     final ctx = await fx.context(bundle, provider);
     final result = await fx.executor(ctx).execute(bundle.plan!.workPackages.single, fixAttempts: 1);
 
     expect(result.red, isFalse, reason: result.stopReason);
-    expect(provider.requests, hasLength(4));
+    expect(provider.requests, hasLength(3));
+    expect(provider.requests.where((r) => r.part is RescuePart), hasLength(1));
     expect(provider.requests[1].part, isA<RescuePart>());
-    expect(provider.requests[1].input, contains('let me reconsider'));
     expect(provider.requests[1].input, contains('FAILED REASONING TAIL'));
-    final scaffoldInput = provider.requests[2].input;
-    expect(scaffoldInput, contains(kRescuePartInstruction));
-    expect(scaffoldInput, contains('(rescue scaffold)'));
-    expect(scaffoldInput, contains('[r1] WP 1 approach: Return a plain string'));
-    final remainderInput = provider.requests[3].input;
-    expect(remainderInput, contains(rescueRemainderLead(1)));
-    expect(remainderInput, contains('(rescue remainder)'));
+    expect(provider.requests[1].input, contains('let me reconsider'));
+    expect(provider.requests[0].input, isNot(contains(handoverLabel(_route))));
+    final block = _block(provider.requests[2].input);
+    expect(block.length, lessThanOrEqualTo(kHandoverMaxChars));
+    expect(block, contains('cause: too_large'));
     expect(ctx.escalations.list(), isEmpty);
-
-    expect(result.rescue, isNotNull);
-    expect(result.rescue!.cause, 'verification_spiral');
-    expect(result.rescue!.fallback, isFalse);
-    expect(result.applied.map((a) => a.path), [_src, _test]);
-    expect(fx.commits, hasLength(2));
-    expect(fx.commits.first, contains('WP 1a'));
-    expect(fx.commits.last, contains('WP 1b'));
-
-    final r1 = ctx.state.decisions.singleWhere((d) => d.id == 'r1');
-    expect(r1.source, kRescueDecisionSource);
-    expect(r1.isConstraint, isTrue);
-
-    final stored = (ctx.blackboard[WpExecutor.resultsKey] as List).single as Map;
-    expect(stored['rescued'], isTrue);
-    expect((stored['rescue'] as Map)['cause'], 'verification_spiral');
-
-    final failed = Directory(ctx.folder.callsDir)
-        .listSync()
-        .map((f) => f.uri.pathSegments.last)
-        .where((n) => n.endsWith('_FAILED.json'))
-        .single;
-    final record = ctx.folder.readJson('calls/$failed') as Map;
-    expect((record['rawResponseTail'] as String).length, kImplementFailedRawTailChars);
-
-    final md = await ReportBuilder.build(ctx);
-    expect(md, contains('[rescued]'));
-    expect(md, contains('Rescued WPs: look at them before merging'));
-    expect(md, contains('verification_spiral'));
-    expect(md, contains('| r1 |'));
   });
 
-  test('rescue ask (deprecated) behaves as auto: no escalation, the rescue runs unasked', () async {
+  test('rescue ask (deprecated) behaves as auto: exactly one diagnosis', () async {
     final fx = _Fx(root);
     final bundle = await fx.load('ask');
-    expect(bundle.run.stepsOf<ImplementSpec>().single.rescue, 'auto');
-    final provider = FakeProvider('claude', [
-      _truncated(),
-      _diagnosis(),
-      _implemented(_src, "/// Greets.\nString greeting(String n) => 'Hi \$n';\n"),
-      _implemented(_test, 'void main() {}\n'),
-    ]);
+    expect(bundle.run.stepsOf<ImplementSpec>().single.rescue, isNot(kRescueOff));
+    final provider = FakeProvider('claude', [_truncated(), _diagnosis(), _implemented()]);
     final ctx = await fx.context(bundle, provider);
     final result = await fx.executor(ctx).execute(bundle.plan!.workPackages.single, fixAttempts: 1);
 
+    expect(result.red, isFalse, reason: result.stopReason);
+    expect(provider.requests.where((r) => r.part is RescuePart), hasLength(1));
     expect(ctx.escalations.list(), isEmpty);
-    expect(result.red, isFalse, reason: result.stopReason);
-    expect(result.rescue, isNotNull);
-    expect(provider.requests, hasLength(4));
   });
 
-  test('an invalid diagnosis partition falls back to the estimate split', () async {
-    final fx = _Fx(root);
-    final bundle = await fx.load('auto');
-    final provider = FakeProvider('claude', [
-      _truncated(),
-      _diagnosis(scaffold: const ['hello_pkg/lib/src/other.dart']),
-      _implemented(_src, "/// Greets.\nString greeting(String n) => 'Hi \$n';\n"),
-      _implemented(_test, 'void main() {}\n'),
-    ]);
-    final ctx = await fx.context(bundle, provider);
-    final result = await fx.executor(ctx).execute(bundle.plan!.workPackages.single, fixAttempts: 1);
-
-    expect(result.red, isFalse, reason: result.stopReason);
-    expect(result.rescue!.fallback, isTrue);
-    expect(result.rescue!.scaffoldFiles, [_src]);
-    expect(result.rescue!.remainderFiles, [_test]);
-    expect(
-      ctx.folder.readEvents().any((e) => e.type == RunEventType.warning && '${e.data['message']}'.contains('fallback')),
-      isTrue,
-    );
-  });
-
-  test('a second failure inside a rescued part escalates without the rescue option', () async {
-    final fx = _Fx(root);
-    final bundle = await fx.load('auto');
-    final provider = FakeProvider('claude', [_truncated(), _diagnosis(), _truncated()]);
-    final ctx = await fx.context(bundle, provider);
-    fx.answer(ctx, 1, 'abort');
-    final result = await fx.executor(ctx).execute(bundle.plan!.workPackages.single, fixAttempts: 1);
-
-    final escalation = ctx.escalations.list().single;
-    expect(escalation.options.map((o) => o.id), isNot(contains('rescue')));
-    expect(result.red, isTrue);
-    expect(result.stopReason, contains('rescue scaffold WP 1a'));
-    expect(provider.requests, hasLength(3));
-    expect(result.rescue, isNotNull);
-  });
-
-  test('rescue off keeps the plain call_failure escalation', () async {
+  test('rescue off: no diagnosis, the handover block carries the end of the failed tail', () async {
     final fx = _Fx(root);
     final bundle = await fx.load('off');
-    final provider = FakeProvider('claude', [_truncated()]);
+    final provider = FakeProvider('claude', [_truncated(), _implemented()]);
     final ctx = await fx.context(bundle, provider);
-    fx.answer(ctx, 1, 'abort');
     final result = await fx.executor(ctx).execute(bundle.plan!.workPackages.single, fixAttempts: 1);
 
-    final escalation = ctx.escalations.list().single;
-    expect(escalation.options.map((o) => o.id), ['retry', 'reroute', 'reroute_wp', 'abort']);
-    expect(result.red, isTrue);
-    expect(result.rescue, isNull);
-    expect(result.stopReason, contains('implement call failed'));
-    expect(provider.requests, hasLength(1));
+    expect(result.red, isFalse, reason: result.stopReason);
+    expect(provider.requests, hasLength(2));
+    expect(provider.requests.where((r) => r.part is RescuePart), isEmpty);
+    final block = _block(provider.requests[1].input);
+    expect(block.length, lessThanOrEqualTo(kHandoverMaxChars));
+    expect(block, contains('END-MARKER'));
+    expect(block, isNot(contains('START-MARKER')));
+    expect(result.routeAttempts.first.cause, '');
+    expect(ctx.escalations.list(), isEmpty);
+  });
+
+  test('no split traces: no part commits, no r decisions, no rescued flag in REPORT', () async {
+    final fx = _Fx(root);
+    final bundle = await fx.load('auto');
+    final provider = FakeProvider('claude', [_truncated(), _diagnosis(), _implemented()]);
+    final ctx = await fx.context(bundle, provider);
+    final result = await fx.executor(ctx).execute(bundle.plan!.workPackages.single, fixAttempts: 1);
+
+    expect(result.red, isFalse, reason: result.stopReason);
+    expect(fx.commits, hasLength(1));
+    expect(fx.commits.single, contains('WP 1 Greeting function'));
+    expect(fx.commits.any((m) => m.contains('WP 1a') || m.contains('WP 1b')), isFalse);
+    expect(ctx.state.decisions.any((d) => RegExp(r'^r\d+$').hasMatch(d.id)), isFalse);
+    expect(ctx.state.decisions.any((d) => d.source == kRescueDecisionSource), isFalse);
+
+    final md = await ReportBuilder.build(ctx);
+    expect(md, isNot(contains('Rescued WPs')));
+    expect(md, isNot(contains('[rescued]')));
+  });
+
+  test('WpResult JSON lists every attempt in order and the finishing route', () async {
+    final fx = _Fx(root);
+    final bundle = await fx.load('auto');
+    final provider = FakeProvider('claude', [_truncated(), _diagnosis(), _implemented()]);
+    final ctx = await fx.context(bundle, provider);
+    final result = await fx.executor(ctx).execute(bundle.plan!.workPackages.single, fixAttempts: 1);
+
+    expect(result.red, isFalse, reason: result.stopReason);
+    final stored = (ctx.blackboard[WpExecutor.resultsKey] as List).single as Map;
+    expect(stored.containsKey('rescued'), isFalse);
+    expect(stored.containsKey('rescue'), isFalse);
+    final attempts = [for (final a in stored['routeAttempts'] as List) a as Map];
+    expect(attempts, hasLength(2));
+    expect(attempts[0]['route'], _route);
+    expect(attempts[0]['outcome'], 'failed');
+    expect(attempts[0]['cause'], 'too_large');
+    expect(attempts[0]['inputTokens'], isIn([0, 1000]));
+    expect(attempts[1]['route'], _route);
+    expect(attempts[1]['outcome'], 'finished');
+    expect(attempts[1]['cause'], '');
+    expect(attempts[1]['inputTokens'], 1000);
+    expect(stored['finishingRoute'], _route);
+    expect(stored['attempts'], 2);
   });
 }
