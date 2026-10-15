@@ -292,6 +292,99 @@ void main() {
     expect(cost, contains('| implement | claude-opus-5-5 | false | 1 | OUTPUT_TRUNCATED |'));
   });
 
+  test('models per WP: a failed primary and a finished fallback attempt show two rows in order', () async {
+    final ctx = await _context(root);
+    ctx.blackboard['wpResults'] = [
+      {
+        'index': 1,
+        'title': 'Auth',
+        'red': false,
+        'attempts': 2,
+        'attemptLog': [
+          {'route': 'lyceum:cheap-model', 'outcome': 'failed', 'cause': 'verification_spiral', 'inputTokens': 12000},
+          {'route': 'lyceum:moonshotai/kimi-k3', 'outcome': 'green', 'cause': '', 'inputTokens': 15000},
+        ],
+        'finishedRoute': 'lyceum:moonshotai/kimi-k3',
+      },
+    ];
+
+    final report = await ReportBuilder.build(ctx);
+    expect(report, contains('## Models per WP'));
+    final models = _section(report, '## Models per WP');
+    expect(models, contains('finished on `lyceum:moonshotai/kimi-k3`'));
+    final row1 = _row(models, '1');
+    expect(row1, contains('lyceum:cheap-model'));
+    expect(row1, contains('failed'));
+    expect(row1, contains('verification_spiral'));
+    expect(row1, contains('12000'));
+    final row2 = _row(models, '2');
+    expect(row2, contains('lyceum:moonshotai/kimi-k3'));
+    expect(row2, contains('green'));
+    expect(row2, contains('15000'));
+    expect(models.indexOf(row1), lessThan(models.indexOf(row2)));
+    expect(report.indexOf('## Models per WP'), lessThan(report.indexOf('## 9. Cost and duration')));
+    expect(models, isNot(contains('Fallback calls outside WPs')));
+  });
+
+  test('a review call on a fallback route is listed below the per-WP table; WP calls are not', () async {
+    final ctx = await _context(root);
+    ctx.folder
+      ..append(RunEventType.callFinished, {
+        'role': 'review',
+        'stage': 'review',
+        'fallback': true,
+        'route': 'claude:claude-opus',
+        'ok': true,
+        'inputTokens': 9000,
+      }, step: 'review')
+      ..append(RunEventType.callFinished, {
+        'role': 'review',
+        'stage': 'review',
+        'fallback': false,
+        'route': 'claude:plain-route',
+        'ok': true,
+        'inputTokens': 100,
+      }, step: 'review')
+      ..append(RunEventType.callFinished, {
+        'role': 'implement',
+        'stage': 'implement',
+        'fallback': true,
+        'wp': 1,
+        'route': 'lyceum:wp-route',
+        'ok': true,
+        'inputTokens': 500,
+      }, step: 'implement');
+
+    final report = await ReportBuilder.build(ctx);
+    final heading = report.indexOf('### Fallback calls outside WPs');
+    expect(heading, isNot(-1));
+    expect(heading, greaterThan(report.indexOf('## Models per WP')));
+    final list = _section(report, '## Models per WP');
+    expect(list, contains('review'));
+    expect(list, contains('claude:claude-opus'));
+    expect(list, contains('9000 input tokens'));
+    expect(list, isNot(contains('lyceum:wp-route')));
+    expect(list, isNot(contains('claude:plain-route')));
+  });
+
+  test('a run without fallbacks and without attempt lists shows no models section', () async {
+    final ctx = await _context(root);
+    ctx.blackboard['wpResults'] = [
+      {'index': 1, 'title': 'Auth', 'red': false, 'attempts': 1},
+    ];
+    ctx.folder.append(RunEventType.callFinished, {
+      'role': 'implement',
+      'ok': true,
+      'model': 'claude-opus-5-5',
+      'route': 'claude:claude-opus-5-5',
+      'fallback': false,
+      'inputTokens': 1000,
+    }, step: 'implement');
+    final report = await ReportBuilder.build(ctx);
+    expect(report, isNot(contains('Fallback calls outside WPs')));
+    expect(report, isNot(contains('## Models per WP')));
+  });
+
   test('section 10 drops non-lesson code facts and keeps a plain lesson', () async {
     final ctx = await _context(root);
     ctx.blackboard['knowledgeProposals'] = [

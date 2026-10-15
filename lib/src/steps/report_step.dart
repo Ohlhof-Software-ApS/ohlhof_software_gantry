@@ -51,8 +51,10 @@ String _oneLine(String s, {int max = 300}) {
 }
 
 /// Builds REPORT.md: intent, outcome, decisions, steps, files, gates,
-/// findings, assumptions, escalations, manual tasks, cost (failed calls with
-/// reported usage priced), lessons, pointers.
+/// findings, assumptions, escalations, manual tasks, the models-per-WP table
+/// (every attempt with route, outcome, cause and input tokens, plus non-WP
+/// fallback calls), cost (failed calls with reported usage priced), lessons,
+/// pointers.
 abstract final class ReportBuilder {
   /// Upper bound of the report size.
   static const int maxChars = 60000;
@@ -113,8 +115,105 @@ abstract final class ReportBuilder {
   static String _sourceLabel(RunDecision d) {
     if (d.source.isEmpty) return 'run.yaml';
     if (d.source == 'plan') return 'plan';
-    if (d.source == kRescueDecisionSource) return 'rescue';
+    if (d.source == 'rescue') return 'rescue';
     return 'answer ${d.source}';
+  }
+
+  static int? _intOf(Object? v) {
+    if (v is int) return v;
+    if (v is num) return v.toInt();
+    if (v is String) return int.tryParse(v.trim()) ?? double.tryParse(v.trim())?.toInt();
+    return null;
+  }
+
+  static String _str(Object? v) => v == null || v is Map || v is List ? '' : '$v'.trim();
+
+  static bool _isWpEvent(Map<String, Object?> data) {
+    if (data['wp'] != null) return true;
+    final tags = data['tags'];
+    return tags is Map && tags['wp'] != null;
+  }
+
+  static String _modelsSection(List<Object?> wpResults, List<RunEvent> events) {
+    final tables = StringBuffer();
+    for (final w in wpResults) {
+      if (w is! Map) continue;
+      final rawLog = w['attemptLog'] is List ? w['attemptLog'] : w['routeAttempts'];
+      if (rawLog is! List) continue;
+      final attempts = [
+        for (final a in rawLog)
+          if (a is Map) a,
+      ];
+      if (attempts.isEmpty) continue;
+      var finished = _str(w['finishedRoute']);
+      if (finished.isEmpty) finished = _str(w['finishingRoute']);
+      tables
+        ..writeln(
+          '**WP ${w['index']} ${_oneLine('${w['title'] ?? ''}', max: 120)}**: '
+          '${finished.isEmpty ? 'not finished' : 'finished on `$finished`'}',
+        )
+        ..writeln()
+        ..writeln('| # | route | outcome | cause | input tokens |')
+        ..writeln('|---|---|---|---|---|');
+      for (var i = 0; i < attempts.length; i++) {
+        final a = attempts[i];
+        final cause = _str(a['cause']);
+        final tokens = _intOf(a['inputTokens']);
+        tables.writeln(
+          '| ${i + 1} | ${_cell(_str(a['route']))} | ${_cell(_str(a['outcome']))} | '
+          '${cause.isEmpty ? '-' : _cell(cause)} | ${tokens == null || tokens == 0 ? '-' : tokens} |',
+        );
+      }
+      tables.writeln();
+    }
+
+    final fallbacks = <String>[];
+    for (final e in events) {
+      if (e.type != RunEventType.callFinished) continue;
+      final data = e.data;
+      if (data['fallback'] != true || _isWpEvent(data)) continue;
+      var route = _str(data['route']);
+      if (route.isEmpty) {
+        var provider = _str(data['provider']);
+        if (provider.isEmpty) provider = _str(data['providerId']);
+        route = '$provider:${_str(data['model'])}';
+      }
+      var stage = _str(data['stage']);
+      if (stage.isEmpty) stage = e.step ?? _str(data['role']);
+      if (stage.isEmpty) stage = '-';
+      final okRaw = data['ok'];
+      final bool ok;
+      if (okRaw is bool) {
+        ok = okRaw;
+      } else if (data['error'] != null) {
+        ok = false;
+      } else {
+        final status = _str(data['status']).toLowerCase();
+        ok = !(status == 'failed' || status == 'error' || status == 'false');
+      }
+      var tokens = _intOf(data['inputTokens']);
+      final usage = data['usage'];
+      if (tokens == null && usage is Map) tokens = _intOf(usage['inputTokens']);
+      fallbacks.add(
+        '- ${_cell(stage)}: `$route` ${ok ? 'ok' : 'failed'}${tokens == null ? '' : ', $tokens input tokens'}',
+      );
+    }
+
+    if (tables.isEmpty && fallbacks.isEmpty) return '';
+    final sb = StringBuffer()
+      ..writeln()
+      ..writeln('## Models per WP')
+      ..writeln();
+    sb.write(tables.toString());
+    if (fallbacks.isNotEmpty) {
+      sb
+        ..writeln('### Fallback calls outside WPs')
+        ..writeln();
+      for (final l in fallbacks) {
+        sb.writeln(l);
+      }
+    }
+    return sb.toString().trimRight();
   }
 
   static List<({String text, String line})> _dossierAssumptions(StepContext ctx) {
@@ -506,6 +605,11 @@ abstract final class ReportBuilder {
       }
     }
 
+    // Models per WP: every attempt per WP, then non-WP calls on a fallback route
+    final events = ctx.folder.readEvents();
+    final models = _modelsSection(wps, events);
+    if (models.isNotEmpty) sb.writeln(models);
+
     // 9. Cost and duration: ok calls plus failed calls whose usage the provider reported
     final byKey = <String, List<num>>{};
     final failedCalls = <Map<String, Object?>>[];
@@ -514,7 +618,7 @@ abstract final class ReportBuilder {
     var failedPriced = 0;
     var failedNoPrice = 0;
     var failedUnknown = 0;
-    for (final e in ctx.folder.readEvents()) {
+    for (final e in events) {
       if (e.type != RunEventType.callFinished) continue;
       final ok = e.data['ok'];
       if (ok != true && ok != false) continue;
