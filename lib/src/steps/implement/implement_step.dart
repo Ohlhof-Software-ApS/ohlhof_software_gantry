@@ -21,7 +21,8 @@ typedef _Oversized = ({PlanWorkPackage wp, SplitProposal split});
 /// fits the implement output budget and that every binding decision is
 /// covered, escalates the open design questions of the skeleton before any
 /// details call, then executes the work packages in order through the
-/// WpExecutor; red when any WP ends red.
+/// WpExecutor; red when any WP ends red. The derive calls run on the routing
+/// role `derive`, the work packages on `implement`.
 class ImplementStep implements RunStep {
   /// Creates the step for [spec].
   ImplementStep(this.spec);
@@ -37,6 +38,9 @@ class ImplementStep implements RunStep {
 
   /// Signature prefix of the open-questions escalation.
   static const String openQuestionsSignaturePrefix = 'open_questions:derive:';
+
+  /// The routing role of the derive skeleton and details calls.
+  static const String deriveRole = 'derive';
 
   /// The step settings.
   final ImplementSpec spec;
@@ -193,7 +197,7 @@ class ImplementStep implements RunStep {
       DecisionCoverage.requiredDecisions([...plan.decisions, ...?ctx.bundle.plan?.decisions, ...ctx.decisions]);
 
   static ModelProfile _profile(StepContext ctx) {
-    final route = ctx.bundle.run.routeFor('implement');
+    final route = ctx.bundle.run.routeFor(deriveRole);
     return route == null ? ModelProfile.builtIn : ctx.bundle.machine.profileFor(route.label);
   }
 
@@ -457,7 +461,7 @@ class ImplementStep implements RunStep {
       implementBudgetTokens: WpExecutor.outputBudgetOf(ctx),
       splitNote: splitNote,
     );
-    final result = await ctx.stageRunner('implement').execute(
+    final result = await ctx.stageRunner(deriveRole).execute(
       stage: 'derive_skeleton',
       part: const DeriveSkeletonPart(),
       input: input,
@@ -520,7 +524,7 @@ class ImplementStep implements RunStep {
         decisions: decisions,
         budgetTokens: budget,
       );
-      final result = await ctx.stageRunner('implement').execute(
+      final result = await ctx.stageRunner(deriveRole).execute(
         stage: 'derive_details',
         part: const DeriveDetailsPart(),
         input: input,

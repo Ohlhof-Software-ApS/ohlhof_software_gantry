@@ -206,6 +206,9 @@ class WpExecutor extends RunHook {
   /// Blackboard key of the per-WP results.
   static const String resultsKey = 'wpResults';
 
+  /// The default routing role of WP calls (plan WPs).
+  static const String defaultRole = 'implement';
+
   /// Project -> worktree root override.
   final String Function(String project)? projectRootOf;
 
@@ -423,8 +426,11 @@ class WpExecutor extends RunHook {
   /// fix attempt; when [rescue] (default: the implement step's `rescue`) is
   /// not off, an exhausted-output failure first gets a diagnosis whose
   /// sticking point is handed to the next attempt, and the last route of an
-  /// exhausted chain is diagnosed before the escalation. Throws RunCancelled
-  /// when cancelled.
+  /// exhausted chain is diagnosed before the escalation.
+  /// role: the routing role of the calls (implement for plan WPs, fix for
+  /// triage/review fix WPs); its WP overrides and fallback chain walk follow
+  /// that role, the stage and the output budget stay implement. Throws
+  /// RunCancelled when cancelled.
   Future<WpResult> execute(
     PlanWorkPackage wp, {
     String? fixHint,
@@ -434,6 +440,7 @@ class WpExecutor extends RunHook {
     int? contextBudgetTokens,
     bool restrictContext = false,
     String? rescue,
+    String role = defaultRole,
   }) {
     final mode = rescue ?? rescueModeOf(context);
     return _run(
@@ -445,6 +452,7 @@ class WpExecutor extends RunHook {
       contextBudgetTokens: contextBudgetTokens,
       restrictContext: restrictContext,
       diagnosisMode: mode,
+      role: role,
     );
   }
 
@@ -457,8 +465,8 @@ class WpExecutor extends RunHook {
     return tail.length > kRescueTailChars ? tail.substring(tail.length - kRescueTailChars) : tail;
   }
 
-  static String _routeLabelOf(StepContext ctx, CallFailureStageRunner? runner, int wp) =>
-      runner?.runResolver.routeFor('implement', wp: wp)?.label ?? ctx.bundle.run.routeFor('implement')?.label ?? '';
+  static String _routeLabelOf(StepContext ctx, CallFailureStageRunner? runner, int wp, String role) =>
+      runner?.runResolver.routeFor(role, wp: wp)?.label ?? ctx.bundle.run.routeFor(role)?.label ?? '';
 
   Future<({String cause, String handover})> _afterFailure(
     StepContext ctx,
@@ -559,6 +567,7 @@ class WpExecutor extends RunHook {
     int? contextBudgetTokens,
     required bool restrictContext,
     required String diagnosisMode,
+    required String role,
   }) async {
     final ctx = context;
     final label = '${wp.index}';
@@ -596,6 +605,7 @@ class WpExecutor extends RunHook {
       'wp': wp.index,
       'files': wp.files,
       'hubFiles': wp.hubFiles,
+      if (role != defaultRole) 'role': role,
       if (restrictContext) 'restrictedContext': true,
       if (covered.isNotEmpty) 'covers': [for (final d in covered) d.id],
     });
@@ -672,9 +682,9 @@ class WpExecutor extends RunHook {
         handover = '';
       }
 
-      final runner = ctx.stageRunner('implement');
+      final runner = ctx.stageRunner(role);
       final failureRunner = runner is CallFailureStageRunner ? runner : null;
-      final before = _routeLabelOf(ctx, failureRunner, wp.index);
+      final before = _routeLabelOf(ctx, failureRunner, wp.index, role);
       String? exhaustedCause;
       if (failureRunner != null) {
         final active = failureRunner;
@@ -728,7 +738,7 @@ class WpExecutor extends RunHook {
           ),
         );
         handover = next.handover;
-        final nextRoute = _routeLabelOf(ctx, failureRunner, wp.index);
+        final nextRoute = _routeLabelOf(ctx, failureRunner, wp.index, role);
         ctx.emit(RunEventType.warning, {
           'message':
               'WP $label attempt $attempt: implement call failed on $failedRoute (${request.code}) - the next attempt '
@@ -746,7 +756,7 @@ class WpExecutor extends RunHook {
         callFailed = true;
         routeAttempts.add(
           WpAttempt(
-            route: _routeLabelOf(ctx, failureRunner, wp.index),
+            route: _routeLabelOf(ctx, failureRunner, wp.index, role),
             outcome: kWpAttemptFailed,
             cause: exhaustedCause ?? CallFailureStageRunner.chainCauseOf(error) ?? '',
             inputTokens: usageOfError(error)?.inputTokens ?? 0,
@@ -759,7 +769,7 @@ class WpExecutor extends RunHook {
       returned++;
       routeAttempts.add(
         WpAttempt(
-          route: _routeLabelOf(ctx, failureRunner, wp.index),
+          route: _routeLabelOf(ctx, failureRunner, wp.index, role),
           outcome: kWpAttemptRed,
           inputTokens: inputTokens,
         ),

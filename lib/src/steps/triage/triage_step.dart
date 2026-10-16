@@ -47,11 +47,20 @@ class _RedGate {
 /// The `triage` step: runs only when a final gate or a work package ended
 /// red. Sends the new red signatures (never env output), the diffs and the
 /// failing code to a model, validates every evidence citation, fixes
-/// mechanical root causes through the WpExecutor, escalates the rest and
-/// re-evaluates the red gates - at most [maxCycles] cycles under the stop rules.
+/// mechanical root causes through the WpExecutor (routing role `fix`),
+/// escalates the rest and re-evaluates the red gates - at most [maxCycles]
+/// cycles under the stop rules.
 class TriageStep implements RunStep {
-  /// Creates the step; [diffOf] overrides the sandbox diff (tests).
-  TriageStep(this.spec, {this.diffOf});
+  /// Creates the step; [diffOf] overrides the sandbox diff (tests),
+  /// [fixIndexBase] moves the fix WP indices, [recordPrefix] the run-folder
+  /// records and [finalGatesOnly] ignores red work packages.
+  TriageStep(
+    this.spec, {
+    this.diffOf,
+    int? fixIndexBase,
+    this.recordPrefix = 'triage/',
+    this.finalGatesOnly = false,
+  }) : indexBase = fixIndexBase ?? TriageStep.fixIndexBase;
 
   /// Triage cycles per step.
   static const int maxCycles = 2;
@@ -68,11 +77,27 @@ class TriageStep implements RunStep {
   /// Blackboard key of the triage record.
   static const String triageKey = 'triage';
 
+  /// The routing role of the triage fix work packages.
+  static const String fixRole = 'fix';
+
   /// The step settings.
   final TriageSpec spec;
 
   /// Project -> diff override.
   final Future<String> Function(String project)? diffOf;
+
+  /// First index of the synthetic fix WPs of this instance.
+  final int indexBase;
+
+  /// Folder prefix of the run-folder records (`triage/` by default).
+  final String recordPrefix;
+
+  /// True when only the red final gates are triaged (red work packages are ignored).
+  final bool finalGatesOnly;
+
+  /// The blackboard key of this instance's record: [recordPrefix] without its trailing slash.
+  String get artifactKey =>
+      recordPrefix.endsWith('/') ? recordPrefix.substring(0, recordPrefix.length - 1) : recordPrefix;
 
   static const List<EscalationOption> _defaultOptions = [
     EscalationOption(
@@ -94,8 +119,9 @@ class TriageStep implements RunStep {
   @override
   Future<StepOutcome> run(StepContext ctx) async {
     final redWps = [
-      for (final w in _list(ctx.blackboard[WpExecutor.resultsKey]))
-        if (w is Map && w['red'] == true) w,
+      if (!finalGatesOnly)
+        for (final w in _list(ctx.blackboard[WpExecutor.resultsKey]))
+          if (w is Map && w['red'] == true) w,
     ];
     final gatesRed = ctx.blackboard['finalGatesRed'] == true;
     if (!gatesRed && redWps.isEmpty) {
@@ -191,7 +217,7 @@ class TriageStep implements RunStep {
         valid.add(f.withEvidence(checked.kept));
       }
       CitationValidator.record(ctx, source: 'triage', rejected: rejected);
-      ctx.folder.writeJson('triage/cycle_${cycle.toString().padLeft(2, '0')}.json', {
+      ctx.folder.writeJson('${recordPrefix}cycle_${cycle.toString().padLeft(2, '0')}.json', {
         'cycle': cycle,
         'summary': output.summary,
         'attached': [for (final f in slice.files) f.path],
@@ -200,7 +226,7 @@ class TriageStep implements RunStep {
       });
 
       var fixed = 0;
-      var nextIndex = fixIndexBase + cycle * 10;
+      var nextIndex = indexBase + cycle * 10;
       final flaky = <TriageFinding>[];
       for (final f in valid) {
         ctx.cancel.throwIfCancelled();
@@ -315,14 +341,14 @@ class TriageStep implements RunStep {
       'summaries': summaries,
       'remainingRed': [for (final r in reds) r.key],
     };
-    ctx.folder.writeJson('triage/summary.json', record);
+    ctx.folder.writeJson('${recordPrefix}summary.json', record);
     final note =
         '$cycle cycle(s), ${actions.where((a) => a['action'] == 'fix_wp').length} fix WP(s), '
         '${actions.where((a) => a['action'] == 'decision_recorded' || a['action'] == 'escalated').length} escalation(s)';
     if (green) {
-      return StepOutcome.succeeded(note: '$note - red gates are green again', artifacts: {triageKey: record});
+      return StepOutcome.succeeded(note: '$note - red gates are green again', artifacts: {artifactKey: record});
     }
-    return StepOutcome.red('$note - still red: $stopReason', artifacts: {triageKey: record});
+    return StepOutcome.red('$note - still red: $stopReason', artifacts: {artifactKey: record});
   }
 
   List<_RedGate> _collectReds(StepContext ctx) {
@@ -346,8 +372,10 @@ class TriageStep implements RunStep {
     }
 
     if (ctx.blackboard['finalGatesRed'] == true) take(ctx.blackboard['finalGates']);
-    for (final w in _list(ctx.blackboard[WpExecutor.resultsKey])) {
-      if (w is Map && w['red'] == true) take(w['gates']);
+    if (!finalGatesOnly) {
+      for (final w in _list(ctx.blackboard[WpExecutor.resultsKey])) {
+        if (w is Map && w['red'] == true) take(w['gates']);
+      }
     }
     return out.values.toList();
   }
@@ -543,7 +571,7 @@ class TriageStep implements RunStep {
       files: files,
       details: details.toString().trim(),
     );
-    return executor.execute(wp, fixHint: hint, perWpGates: const [], fixAttempts: 0);
+    return executor.execute(wp, fixHint: hint, perWpGates: const [], fixAttempts: 0, role: fixRole);
   }
 
   static Map<String, Object?> _action(
