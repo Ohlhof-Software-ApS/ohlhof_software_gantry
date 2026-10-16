@@ -4,6 +4,7 @@ import '../../config/validation.dart';
 import '../../context/context_selector.dart';
 import '../../context/output_estimate.dart';
 import '../../context/surface_map.dart';
+import '../../engine/ai_wiring.dart' show kNoEscalateTag;
 import '../../engine/cancel_token.dart';
 import '../../engine/escalation.dart';
 import '../../engine/run_state.dart';
@@ -105,11 +106,15 @@ typedef _GitAccess = ({GitClient git, String Function(String project) root, List
 /// while every final gate is green - otherwise the last verdict stands (NOT
 /// PASSED) and only accept or stop is offered. accept succeeds with the
 /// findings listed as accepted, stop leaves the step red so the run ends
-/// needs_changes. Writes review.json/review.md.
+/// needs_changes. Writes review.json/review.md. In review-only mode (the
+/// `gantry review` command) exactly one mapper and reducer pass runs, without
+/// escalation, fix round or needs_changes flag.
 class ReviewStep implements RunStep {
-  /// Creates the step; [diffOf] overrides the sandbox diff and
-  /// [changedFilesOf] the changed files of the final gate re-run (tests).
-  ReviewStep(this.spec, {this.diffOf, this.changedFilesOf});
+  /// Creates the step; [diffOf] overrides the sandbox diff,
+  /// [changedFilesOf] the changed files of the final gate re-run (tests),
+  /// [reviewOnly] runs one review pass only and [projectRootOf] reads the
+  /// project snapshot from these roots instead of the sandbox.
+  ReviewStep(this.spec, {this.diffOf, this.changedFilesOf, this.reviewOnly = false, this.projectRootOf});
 
   /// Blackboard key of the review record.
   static const String reviewKey = 'review';
@@ -119,6 +124,9 @@ class ReviewStep implements RunStep {
 
   /// Blackboard key of the project to commit map recorded before the first review fix WP.
   static const String preFixCommitsKey = 'reviewPreFixCommits';
+
+  /// The human decision recorded by a review-only pass.
+  static const String reviewOnlyDecision = 'review-only';
 
   /// Diff cap per project.
   static const int diffCapChars = 60000;
@@ -143,6 +151,12 @@ class ReviewStep implements RunStep {
 
   /// Project -> changed files override for the final gate re-run (tests).
   final Future<List<ChangedFile>> Function(String project)? changedFilesOf;
+
+  /// True for a review-only pass: one mapper and reducer pass, no escalation, no fix round, no loop.
+  final bool reviewOnly;
+
+  /// Project -> worktree root override for the review snapshot (no workspace sandbox needed).
+  final String Function(String project)? projectRootOf;
 
   /// The review_red options offered: the shared `kReviewRedOptions`, without
   /// fix when [canFix] is false.
@@ -202,7 +216,8 @@ class ReviewStep implements RunStep {
 
   @override
   Future<StepOutcome> run(StepContext ctx) async {
-    final executor = ctx.services.maybe<WpExecutor>();
+    final rootOf = projectRootOf;
+    final executor = rootOf == null ? ctx.services.maybe<WpExecutor>() : WpExecutor(projectRootOf: rootOf);
     if (executor == null) return const StepOutcome.failed('no wp executor registered');
     executor.attach(ctx);
     if (!executor.canResolveRoots) return const StepOutcome.failed('workspace sandbox is not prepared');
@@ -210,6 +225,7 @@ class ReviewStep implements RunStep {
     if (touched.isEmpty) return const StepOutcome.skipped('nothing changed - nothing to review');
     final plan = _plan(ctx);
     final loop = _Loop(spec.fixRounds > 0 ? spec.fixRounds : (spec.autoFix ? 1 : 0));
+    if (reviewOnly) return _reviewOnlyPass(ctx, executor, touched, plan, loop);
 
     while (true) {
       ctx.cancel.throwIfCancelled();
@@ -276,6 +292,31 @@ class ReviewStep implements RunStep {
       }
       return _finish(ctx, pass, loop, choice == 'accept' ? 'accept' : 'stop');
     }
+  }
+
+  Future<StepOutcome> _reviewOnlyPass(
+    StepContext ctx,
+    WpExecutor executor,
+    List<String> touched,
+    PlanConfig? plan,
+    _Loop loop,
+  ) async {
+    ctx.cancel.throwIfCancelled();
+    final result = await _reviewOnce(ctx, executor, touched, plan, loop);
+    final failure = result.failure;
+    if (failure != null) return failure;
+    final pass = result.pass!;
+    _mergeLessons(ctx, pass);
+    loop.history.add(_roundJson(pass, 0, reviewOnlyDecision));
+    final record = _persist(ctx, pass, loop, reviewOnlyDecision);
+    final review = pass.review;
+    final gaps = review.coverage.where((r) => !r.isCovered).length;
+    final note =
+        'review-only ${review.passed ? 'PASSED' : 'NOT PASSED'}: ${pass.maps.length} mapper(s), '
+        '${pass.blockerOrMajor} blocker/major, ${review.followUps.length} follow-up(s)'
+        '${review.coverage.isEmpty ? '' : ', ${review.coverage.length - gaps}/${review.coverage.length} decision(s) covered'}'
+        ' - no fix round';
+    return StepOutcome.succeeded(note: note, artifacts: {reviewKey: record});
   }
 
   Future<StepOutcome> _skipReReview(StepContext ctx, _ReviewPass pass, List<String> touched, _Loop loop) async {
@@ -380,7 +421,12 @@ class ReviewStep implements RunStep {
           input: input,
           files: selection.attachments,
           contextSections: selection.contextSections,
-          tags: {'project': p, 'reviewRound': round, if (reReview != null) 'reReview': true},
+          tags: {
+            'project': p,
+            'reviewRound': round,
+            if (reReview != null) 'reReview': true,
+            if (reviewOnly) kNoEscalateTag: true,
+          },
         );
         out = ReviewMapOutput.parse(result.json, project: p);
       } on RunCancelled {
@@ -422,7 +468,12 @@ class ReviewStep implements RunStep {
           coverDecisions: coverDecisions,
           reReview: reReview,
         ),
-        tags: {'mode': 'reduce', 'reviewRound': round, if (reReview != null) 'reReview': true},
+        tags: {
+          'mode': 'reduce',
+          'reviewRound': round,
+          if (reReview != null) 'reReview': true,
+          if (reviewOnly) kNoEscalateTag: true,
+        },
       );
       reduced = ReviewReduceOutput.parse(result.json);
     } on RunCancelled {
@@ -1298,6 +1349,7 @@ class ReviewStep implements RunStep {
         'accept' => 'accept - the open findings are accepted',
         'stop' => 'stop - needs changes',
         'fix' => 'fix - the fix round did not complete',
+        reviewOnlyDecision => 'none - review-only pass (no fix round, no escalation)',
         _ => 'pending (review_red escalation)',
       };
       sb.writeln('- Human decision: $label');

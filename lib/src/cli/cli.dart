@@ -9,13 +9,16 @@ import 'package:ohlhof_software_ai_core/workspace.dart' show ShellRunner;
 
 import '../config/config_bundle.dart';
 import '../config/machine_config.dart';
+import '../config/run_config.dart';
 import '../config/validation.dart';
 import '../config/yaml_loader.dart';
+import '../engine/ai_wiring.dart' show RunStageResolver;
 import '../engine/escalation.dart';
 import '../engine/merge_hook.dart';
 import '../engine/run_engine.dart';
 import '../engine/run_state.dart';
 import '../engine/step_context.dart';
+import '../events/run_event.dart' show RunEventType;
 import '../events/run_folder.dart';
 import '../gates/gate_runner.dart';
 import '../knowledge/findings_ledger.dart';
@@ -29,6 +32,8 @@ import '../sandbox/toolchain_resolver.dart';
 import '../sandbox/workspace_sandbox.dart';
 import '../server/run_queue.dart' show processAlive;
 import '../steps/implement/wp_executor.dart';
+import '../steps/review/citation_validator.dart' show kRejectedCitationsKey;
+import '../steps/review/review_step.dart' show ReviewStep;
 import '../steps/step_registry.dart';
 import 'doctor.dart';
 
@@ -140,6 +145,336 @@ BuiltEngine buildEngine({
     listenSigint: listenSigint,
   );
   return BuiltEngine(engine: engine, services: services, sandbox: sandbox, allowlist: list);
+}
+
+/// The file-name label of a review-only route: `providerId:model` with the colon replaced by `_`, then made safe.
+String reviewOnlyLabel(String routeLabel) => RunFolder.safeName(routeLabel.replaceAll(':', '_'));
+
+/// The outcome of one review-only pass (`gantry review`).
+class ReviewOnlyResult {
+  /// Creates the record.
+  const ReviewOnlyResult({
+    required this.mdPath,
+    required this.jsonPath,
+    required this.passed,
+    required this.costUsd,
+    required this.calls,
+    required this.commits,
+  });
+
+  /// The written `review-label.md` file.
+  final String mdPath;
+
+  /// The written `review-label.json` file.
+  final String jsonPath;
+
+  /// True when the re-review passed.
+  final bool passed;
+
+  /// Cost of the review-only calls in USD.
+  final double costUsd;
+
+  /// Number of AI calls of the review-only pass.
+  final int calls;
+
+  /// Project to the commit that was reviewed.
+  final Map<String, String> commits;
+}
+
+Map<String, String> _strings(Object? raw) =>
+    raw is Map ? {for (final e in raw.entries) '${e.key}': '${e.value}'} : <String, String>{};
+
+int _intOf(Object? v) => v is num ? v.toInt() : 0;
+
+Map<String, String> _storedPreFixCommits(RunFolder run, Map<String, Object?> original) {
+  final direct = _strings(original[ReviewStep.preFixCommitsKey]);
+  if (direct.isNotEmpty) return direct;
+  final record = original[ReviewStep.reviewKey];
+  if (record is Map) {
+    final fromRecord = _strings(record['preFixCommits']);
+    if (fromRecord.isNotEmpty) return fromRecord;
+  }
+  final reviewJson = run.readJson('review.json');
+  if (reviewJson is Map) return _strings(reviewJson['preFixCommits']);
+  return <String, String>{};
+}
+
+/// Re-runs the review mapper and reducer of the finished run [run] on [route] against its run branch HEAD (or,
+/// with [beforeFix], the commits before the first review fix WP) in temporary detached worktrees. All AI calls
+/// land in a scratch run below the run folder; the run itself only gains `review-label[-before-fix].md/.json`.
+/// Refusals and failures throw a StateError.
+Future<ReviewOnlyResult> runReviewOnly({
+  required ConfigBundle bundle,
+  required RunFolder run,
+  required GitClient git,
+  required String home,
+  required RouteSpec route,
+  bool beforeFix = false,
+  Map<String, StructuredProvider>? providers,
+  Map<String, String>? environment,
+}) async {
+  final runId = run.runId;
+  final state = run.readState();
+  if (state == null || !state.status.isTerminal) {
+    throw StateError(
+      'run $runId is not finished (status ${state?.status.jsonName ?? 'unknown'}); review-only needs a finished run',
+    );
+  }
+  final reviewSpec = bundle.run.stepsOf<ReviewSpec>().firstOrNull;
+  if (reviewSpec == null) throw StateError('run $runId has no review step - nothing to re-review');
+  if (!bundle.machine.providers.containsKey(route.providerId)) {
+    throw StateError(
+      'unknown provider "${route.providerId}" in --route (machine providers: ${bundle.machine.providers.keys.join(', ')})',
+    );
+  }
+
+  final original = run.readArtifacts();
+  final bases = _strings(original['baseCommits']);
+  if (bases.isEmpty) {
+    final env = run.readJson('env.json');
+    final projects = env is Map ? env['projects'] : null;
+    if (projects is Map) {
+      for (final e in projects.entries) {
+        final v = e.value;
+        if (v is Map && v['baseCommit'] != null) bases['${e.key}'] = '${v['baseCommit']}';
+      }
+    }
+  }
+  final preFix = _storedPreFixCommits(run, original);
+  final cache = RepoCache(home: home, git: git);
+  final repoDirs = <String, String>{};
+  final commits = <String, String>{};
+  var anyPreFix = false;
+  for (final spec in bundle.workspace.projects) {
+    final p = spec.name;
+    final base = bases[p];
+    if (base == null) continue;
+    final repoDir = cache.dirFor(p);
+    if (!Directory(repoDir).existsSync()) continue;
+    final head = await WorkspaceSandbox.runBranchHead(git, repoDir, runId);
+    String? commit = head;
+    if (beforeFix) {
+      final found = preFix[p] ?? await WorkspaceSandbox.preFixCommitFromHistory(git, repoDir, runId, base);
+      if (found != null) {
+        anyPreFix = true;
+        commit = found;
+      }
+    }
+    if (commit == null) continue;
+    repoDirs[p] = repoDir;
+    commits[p] = commit;
+  }
+  if (beforeFix && !anyPreFix) {
+    throw StateError(
+      'run $runId has no pre-fix record and no review fix commit (WP 2xx); nothing to review before the fix',
+    );
+  }
+  final reviewed = [
+    for (final e in commits.entries)
+      if (e.value != bases[e.key]) e.key,
+  ];
+  if (reviewed.isEmpty) {
+    throw StateError('run $runId has no committed change against its base commits - nothing to review');
+  }
+
+  final label = reviewOnlyLabel(route.label);
+  final baseName = 'review-$label${beforeFix ? '-before-fix' : ''}';
+  final tmp = Directory.systemTemp.createTempSync('gantry-review-');
+  final created = <String>[];
+  try {
+    for (final p in commits.keys) {
+      await WorkspaceSandbox.addDetachedWorktree(git, repoDirs[p]!, '${tmp.path}/$p', commits[p]!);
+      created.add(p);
+    }
+
+    final scratchHome = Directory('${run.path}/$baseName');
+    if (scratchHome.existsSync()) scratchHome.deleteSync(recursive: true);
+    scratchHome.createSync(recursive: true);
+
+    final seed = Map<String, Object?>.of(original)
+      ..remove(ReviewStep.reviewKey)
+      ..remove(ReviewStep.needsChangesKey)
+      ..remove(kRejectedCitationsKey)
+      ..['touchedProjects'] = reviewed;
+    final step = _ReviewOnlyStep(
+      spec: reviewSpec,
+      seed: seed,
+      decisions: state.decisions,
+      route: route,
+      rootOf: (p) => '${tmp.path}/$p',
+      diffOf: (p) => WorkspaceSandbox.commitDiff(
+        git,
+        repoDirs[p]!,
+        bases[p]!,
+        commits[p]!,
+        maxChars: ReviewStep.diffCapChars,
+      ),
+    );
+    final engine = RunEngine(
+      bundle: bundle,
+      registry: _ReviewOnlyRegistry(reviewSpec, step),
+      services: ServiceRegistry(),
+      hooks: const [],
+      notifier: const NoOpRunNotifier(),
+      providers: providers,
+      env: environment,
+    );
+    final scratch = await engine.prepare(scratchHome.path);
+    final status = await engine.execute(scratch);
+
+    final reviewJson = scratch.readJson('review.json');
+    if (reviewJson is! Map) {
+      throw StateError(
+        'review-only of $runId produced no review.json (scratch run ${status.jsonName}) - see ${scratch.logPath}',
+      );
+    }
+    final mdFile = File('${scratch.path}/review.md');
+    var scratchMd = mdFile.existsSync() ? mdFile.readAsStringSync() : '';
+    final costUsd = scratch.readState()?.spentUsd ?? 0;
+    var calls = 0;
+    var inputTokens = 0;
+    var outputTokens = 0;
+    for (final e in scratch.readEvents()) {
+      if (e.type != RunEventType.callFinished) continue;
+      calls++;
+      inputTokens += _intOf(e.data['inputTokens']);
+      outputTokens += _intOf(e.data['outputTokens']) + _intOf(e.data['thoughtsTokens']);
+    }
+    final passed = reviewJson['passed'] == true;
+
+    if (!scratchMd.contains('## Decision coverage')) {
+      final rows = reviewJson['coverage'];
+      final sb = StringBuffer()
+        ..writeln()
+        ..writeln('## Decision coverage')
+        ..writeln()
+        ..writeln('| decision | status | evidence | note |')
+        ..writeln('|---|---|---|---|');
+      if (rows is List) {
+        for (final r in rows) {
+          if (r is! Map) continue;
+          final evidence = r['evidence'] is List ? (r['evidence'] as List).join(', ') : '';
+          sb.writeln('| ${r['decisionId']} | ${r['status']} | $evidence | ${r['note'] ?? ''} |');
+        }
+      }
+      scratchMd = '$scratchMd${sb.toString()}';
+    }
+
+    final jsonName = '$baseName.json';
+    final mdName = '$baseName.md';
+    run.writeJson(jsonName, {
+      'runId': runId,
+      'route': route.label,
+      'label': label,
+      'beforeFix': beforeFix,
+      'reviewedState': beforeFix ? 'before the first review fix WP' : 'run branch HEAD',
+      'commits': commits,
+      'baseCommits': {
+        for (final p in commits.keys)
+          if (bases[p] != null) p: bases[p],
+      },
+      'reviewedProjects': reviewed,
+      'passed': passed,
+      'review': reviewJson,
+      'cost': {'usd': costUsd, 'calls': calls, 'inputTokens': inputTokens, 'outputTokens': outputTokens},
+      'scratchFolder': scratch.path,
+      'scratchStatus': status.jsonName,
+      'note':
+          'review-only: no fix round ran and the run is unchanged; the gate results are the run\'s recorded final gates',
+    });
+    final header = StringBuffer()
+      ..writeln('# Review-only — $runId')
+      ..writeln()
+      ..writeln('- Route: ${route.label}')
+      ..writeln('- Reviewed state: ${beforeFix ? 'before the first review fix WP' : 'run branch HEAD'}');
+    for (final e in commits.entries) {
+      header.writeln('- Commit ${e.key}: ${e.value} (base ${bases[e.key] ?? '?'})');
+    }
+    header
+      ..writeln('- Result: ${passed ? 'PASSED' : 'NOT PASSED'}')
+      ..writeln('- Cost: ${formatUsd(costUsd, digits: 4)} in $calls call(s)')
+      ..writeln('- No fix round, run unchanged (state, artifacts, review.md and the run branch are untouched)')
+      ..writeln('- Gate results: the run\'s recorded final gates')
+      ..writeln('- Scratch run: ${scratch.path}')
+      ..writeln()
+      ..writeln('---')
+      ..writeln();
+    run.writeText(mdName, '${header.toString()}$scratchMd');
+    return ReviewOnlyResult(
+      mdPath: '${run.path}/$mdName',
+      jsonPath: '${run.path}/$jsonName',
+      passed: passed,
+      costUsd: costUsd,
+      calls: calls,
+      commits: Map.unmodifiable(commits),
+    );
+  } finally {
+    for (final p in created) {
+      await WorkspaceSandbox.removeDetachedWorktree(git, repoDirs[p]!, '${tmp.path}/$p');
+    }
+    try {
+      if (tmp.existsSync()) tmp.deleteSync(recursive: true);
+    } catch (_) {
+      // Temp leftovers are harmless.
+    }
+  }
+}
+
+class _ReviewOnlyRegistry extends StepRegistry {
+  _ReviewOnlyRegistry(this.reviewSpec, this.reviewStep);
+
+  final ReviewSpec reviewSpec;
+
+  final RunStep reviewStep;
+
+  @override
+  RunStep create(StepSpec spec) =>
+      spec is ReviewSpec && spec.index == reviewSpec.index ? reviewStep : _SkippedStep(spec.type);
+}
+
+class _SkippedStep implements RunStep {
+  const _SkippedStep(this.type);
+
+  @override
+  final String type;
+
+  @override
+  Future<StepOutcome> run(StepContext ctx) async => const StepOutcome.skipped('review-only');
+}
+
+class _ReviewOnlyStep implements RunStep {
+  _ReviewOnlyStep({
+    required this.spec,
+    required this.seed,
+    required this.decisions,
+    required this.route,
+    required this.rootOf,
+    required this.diffOf,
+  });
+
+  final ReviewSpec spec;
+  final Map<String, Object?> seed;
+  final List<RunDecision> decisions;
+  final RouteSpec route;
+  final String Function(String project) rootOf;
+  final Future<String> Function(String project) diffOf;
+
+  @override
+  String get type => 'review';
+
+  @override
+  Future<StepOutcome> run(StepContext ctx) async {
+    ctx.blackboard.addAll(seed);
+    final known = {for (final d in ctx.state.decisions) d.id};
+    for (final d in decisions) {
+      if (known.add(d.id)) ctx.state.decisions.add(d);
+    }
+    ctx.state.routeOverrides['review'] = route.label;
+    ctx.folder.writeRoutingOverrides({...ctx.folder.readRoutingOverrides(), 'review': route.label});
+    ctx.persistState();
+    ctx.folder.writeArtifacts(ctx.blackboard);
+    return ReviewStep(spec, reviewOnly: true, projectRootOf: rootOf, diffOf: diffOf).run(ctx);
+  }
 }
 
 /// Streams new content of a log file to a sink while a run executes.
@@ -255,6 +590,7 @@ class GantryCommandRunner extends CommandRunner<int> {
     addCommand(ResumeCommand(this));
     addCommand(AnswerCommand(this));
     addCommand(SubmitCommand(this));
+    addCommand(ReviewCommand(this));
   }
 
   /// Standard output.
@@ -820,6 +1156,81 @@ class SubmitCommand extends GantryCommand {
       return 1;
     } catch (error) {
       err.writeln('submit to $base failed: $error');
+      return 1;
+    }
+  }
+}
+
+/// `gantry review <runId> --route <providerId:model> [--before-fix]`: re-reviews a finished run on another route.
+class ReviewCommand extends GantryCommand {
+  /// Creates the command.
+  ReviewCommand(super.cli) {
+    argParser
+      ..addOption('route', help: 'providerId:model')
+      ..addFlag(
+        'before-fix',
+        negatable: false,
+        help: 'Review each project at its last commit before the first review fix WP.',
+      );
+  }
+
+  @override
+  String get name => 'review';
+
+  @override
+  String get description => 'Re-reviews a finished run on another route (no fix round, run unchanged).';
+
+  @override
+  Future<int> run() async {
+    final home = resolveHome();
+    final runId = positional(0, 'runId');
+    final raw = argResults!['route'] as String?;
+    if (raw == null || raw.trim().isEmpty) usageException('give --route <providerId:model>');
+    final route = RunStageResolver.parseRoute('review', raw);
+    if (route == null) usageException('--route must be providerId:model, got "$raw"');
+    final beforeFix = argResults!['before-fix'] as bool;
+    try {
+      final run = await openRun(home, runId);
+      final origin = run.readJson('origin.json');
+      if (origin is! Map || origin['runFile'] is! String) {
+        err.writeln('origin.json missing in ${run.path} - cannot locate the run file to re-review.');
+        return 1;
+      }
+      final rawMachine = origin['machineFile'];
+      final bundle = await ConfigBundle.load(
+        configRoot: '${origin['configRoot'] ?? configRoot}',
+        runFile: '${origin['runFile']}',
+        machineFile: machineFile ?? (rawMachine is String ? rawMachine : null),
+      );
+      final env = Platform.environment;
+      const shell = ShellRunner();
+      final toolchains = ToolchainResolver(bundle.machine, shell: shell, parentEnvironment: env);
+      final git = GitClient(shell, toolchains.buildEnvironment());
+      final result = await runReviewOnly(
+        bundle: bundle,
+        run: run,
+        git: git,
+        home: home,
+        route: route,
+        beforeFix: beforeFix,
+        environment: env,
+      );
+      out
+        ..writeln('review-only of $runId on ${route.label}${beforeFix ? ' (before fix)' : ''}: '
+            '${result.passed ? 'PASSED' : 'NOT PASSED'}')
+        ..writeln('cost: ${formatUsd(result.costUsd, digits: 4)} in ${result.calls} call(s)')
+        ..writeln('markdown: ${result.mdPath}')
+        ..writeln('json: ${result.jsonPath}');
+      return 0;
+    } on UsageException {
+      rethrow;
+    } on ConfigException catch (error) {
+      for (final issue in error.issues) {
+        err.writeln(issue.toLabeledString());
+      }
+      return 1;
+    } catch (error) {
+      err.writeln('review-only failed: $error');
       return 1;
     }
   }

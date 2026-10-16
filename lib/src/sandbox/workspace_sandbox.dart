@@ -53,6 +53,73 @@ class WorkspaceSandbox extends RunHook {
   /// The run branch of [runId].
   static String branchFor(String runId) => 'gantry/$runId';
 
+  /// The sha the run branch of [runId] points to in the cached clone [repoDir], or null when the branch does not exist.
+  static Future<String?> runBranchHead(GitClient git, String repoDir, String runId) async {
+    final ref = 'refs/heads/${branchFor(runId)}';
+    if (!await git.hasRef(repoDir, ref)) return null;
+    return git.revParse(repoDir, ref);
+  }
+
+  /// The parent of the earliest review fix commit (subject `gantry(runId): WP 2xx`) on the run branch of [runId]
+  /// after [baseCommit] in [repoDir], or null when no such commit exists.
+  static Future<String?> preFixCommitFromHistory(GitClient git, String repoDir, String runId, String baseCommit) async {
+    final branch = 'refs/heads/${branchFor(runId)}';
+    if (!await git.hasRef(repoDir, branch)) return null;
+    final out = await git.run([
+      '-c',
+      'core.quotepath=off',
+      'log',
+      '--reverse',
+      '--format=%H%x09%P%x09%s',
+      '$baseCommit..$branch',
+    ], cwd: repoDir);
+    final pattern = RegExp('^gantry\\(${RegExp.escape(runId)}\\): WP 2\\d\\d(?!\\d)');
+    for (final line in out.split('\n')) {
+      final parts = line.split('\t');
+      if (parts.length < 3) continue;
+      final subject = parts.sublist(2).join('\t').trim();
+      if (!pattern.hasMatch(subject)) continue;
+      final parents = parts[1].trim().split(' ').where((s) => s.isNotEmpty).toList();
+      return parents.isEmpty ? null : parents.first;
+    }
+    return null;
+  }
+
+  /// The unified diff of the committed changes [base] to [commit] in [repoDir], capped at [maxChars].
+  static Future<String> commitDiff(GitClient git, String repoDir, String base, String commit, {int maxChars = 60000}) async {
+    var text = await git.run(['-c', 'core.quotepath=off', 'diff', base, commit], cwd: repoDir);
+    if (text.length > maxChars) {
+      text = '${text.substring(0, maxChars)}\n[... diff truncated, ${text.length - maxChars} more chars ...]';
+    }
+    return text;
+  }
+
+  /// Adds a detached worktree of the cached clone [repoDir] at [dir], checked out at [commit].
+  static Future<void> addDetachedWorktree(GitClient git, String repoDir, String dir, String commit) async {
+    await git.worktreePrune(repoDir);
+    await git.worktreeAdd(repoDir, dir, baseRef: commit, detach: true);
+  }
+
+  /// Removes the detached worktree [dir] of [repoDir] (forced, pruned, folder deleted); never throws.
+  static Future<void> removeDetachedWorktree(GitClient git, String repoDir, String dir) async {
+    try {
+      await git.worktreeRemove(repoDir, dir);
+    } catch (_) {
+      // Best effort - the folder delete and prune below still clean up.
+    }
+    try {
+      final d = Directory(dir);
+      if (d.existsSync()) d.deleteSync(recursive: true);
+    } catch (_) {
+      // Temp leftovers are harmless.
+    }
+    try {
+      await git.worktreePrune(repoDir);
+    } catch (_) {
+      // Best effort.
+    }
+  }
+
   /// True after [beforeSteps] succeeded.
   bool get isPrepared => _runFolderPath != null;
 
