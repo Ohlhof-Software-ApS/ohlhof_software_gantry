@@ -40,11 +40,17 @@ import 'doctor.dart';
 /// The Gantry CLI version.
 const String kGantryVersion = '0.1.0';
 
-/// Runs the `gantry` CLI with [args] and returns the exit code.
-Future<int> runCli(List<String> args, {IOSink? out, IOSink? err}) async {
+/// Runs the `gantry` CLI with [args] and returns the exit code; [providers] replaces the machine providers of
+/// commands that make AI calls (tests).
+Future<int> runCli(
+  List<String> args, {
+  IOSink? out,
+  IOSink? err,
+  Map<String, StructuredProvider>? providers,
+}) async {
   final o = out ?? stdout;
   final e = err ?? stderr;
-  final runner = GantryCommandRunner(out: o, err: e);
+  final runner = GantryCommandRunner(out: o, err: e, providers: providers);
   try {
     return await runner.run(args) ?? 0;
   } on UsageException catch (error) {
@@ -197,6 +203,28 @@ Map<String, String> _storedPreFixCommits(RunFolder run, Map<String, Object?> ori
   final reviewJson = run.readJson('review.json');
   if (reviewJson is Map) return _strings(reviewJson['preFixCommits']);
   return <String, String>{};
+}
+
+/// The run file a review-only pass of [run] loads: the frozen `run.yaml` copy of the run folder; when it names a
+/// plan, a temporary JSON copy whose `plan` points at the frozen plan copy (the caller deletes `tmp`).
+({String path, Directory? tmp}) _frozenRunFile(RunFolder run) {
+  final frozen = '${run.path}/run.yaml';
+  if (!File(frozen).existsSync()) {
+    throw StateError('no frozen run.yaml in ${run.path} - cannot re-review run ${run.runId}');
+  }
+  final map = loadConfigMap(frozen, <ValidationIssue>[]);
+  if (map == null || map['plan'] == null) return (path: frozen, tmp: null);
+  final plan = [
+    for (final name in const ['plan.json', 'plan.yaml'])
+      if (File('${run.path}/$name').existsSync()) '${run.path}/$name',
+  ].firstOrNull;
+  if (plan == null) {
+    throw StateError('run ${run.runId} names a plan but its run folder has no frozen plan copy');
+  }
+  final tmp = Directory.systemTemp.createTempSync('gantry-review-run-');
+  final path = '${tmp.path}/run.json';
+  File(path).writeAsStringSync(jsonEncode({...map, 'plan': plan}));
+  return (path: path, tmp: tmp);
 }
 
 /// Re-runs the review mapper and reducer of the finished run [run] on [route] against its run branch HEAD (or,
@@ -574,8 +602,8 @@ String? _escalationClassOf(String runDir, String escalationId) {
 
 /// The `gantry` command runner with the global options.
 class GantryCommandRunner extends CommandRunner<int> {
-  /// Creates the runner.
-  GantryCommandRunner({required this.out, required this.err})
+  /// Creates the runner; [providers] replaces the machine providers of AI commands (tests).
+  GantryCommandRunner({required this.out, required this.err, this.providers})
     : super('gantry', 'Gantry $kGantryVersion - run-file driven AI build engine.') {
     argParser
       ..addOption('config-root', help: 'Config root (env GANTRY_CONFIG_ROOT, default: current directory).')
@@ -598,6 +626,9 @@ class GantryCommandRunner extends CommandRunner<int> {
 
   /// Error output.
   final IOSink err;
+
+  /// Injected AI providers by machine provider id (null builds them from the machine and the environment).
+  final Map<String, StructuredProvider>? providers;
 }
 
 /// Base of all gantry commands: global option resolution.
@@ -1161,7 +1192,8 @@ class SubmitCommand extends GantryCommand {
   }
 }
 
-/// `gantry review <runId> --route <providerId:model> [--before-fix]`: re-reviews a finished run on another route.
+/// `gantry review <runId> --route <providerId:model> [--before-fix]`: re-reviews a finished run on another route,
+/// with the run spec of the frozen `run.yaml` copy in the run folder.
 class ReviewCommand extends GantryCommand {
   /// Creates the command.
   ReviewCommand(super.cli) {
@@ -1192,36 +1224,44 @@ class ReviewCommand extends GantryCommand {
     try {
       final run = await openRun(home, runId);
       final origin = run.readJson('origin.json');
-      if (origin is! Map || origin['runFile'] is! String) {
-        err.writeln('origin.json missing in ${run.path} - cannot locate the run file to re-review.');
-        return 1;
+      final originMap = origin is Map ? origin : const <String, Object?>{};
+      final rawMachine = originMap['machineFile'];
+      final frozen = _frozenRunFile(run);
+      try {
+        final bundle = await ConfigBundle.load(
+          configRoot: '${originMap['configRoot'] ?? configRoot}',
+          runFile: frozen.path,
+          machineFile: machineFile ?? (rawMachine is String ? rawMachine : null),
+        );
+        final env = Platform.environment;
+        const shell = ShellRunner();
+        final toolchains = ToolchainResolver(bundle.machine, shell: shell, parentEnvironment: env);
+        final git = GitClient(shell, toolchains.buildEnvironment());
+        final result = await runReviewOnly(
+          bundle: bundle,
+          run: run,
+          git: git,
+          home: home,
+          route: route,
+          beforeFix: beforeFix,
+          providers: cli.providers,
+          environment: env,
+        );
+        out
+          ..writeln('review-only of $runId on ${route.label}${beforeFix ? ' (before fix)' : ''}: '
+              '${result.passed ? 'PASSED' : 'NOT PASSED'}')
+          ..writeln('cost: ${formatUsd(result.costUsd, digits: 4)} in ${result.calls} call(s)')
+          ..writeln('markdown: ${result.mdPath}')
+          ..writeln('json: ${result.jsonPath}');
+        return 0;
+      } finally {
+        final tmp = frozen.tmp;
+        try {
+          if (tmp != null && tmp.existsSync()) tmp.deleteSync(recursive: true);
+        } catch (_) {
+          // Temp leftovers are harmless.
+        }
       }
-      final rawMachine = origin['machineFile'];
-      final bundle = await ConfigBundle.load(
-        configRoot: '${origin['configRoot'] ?? configRoot}',
-        runFile: '${origin['runFile']}',
-        machineFile: machineFile ?? (rawMachine is String ? rawMachine : null),
-      );
-      final env = Platform.environment;
-      const shell = ShellRunner();
-      final toolchains = ToolchainResolver(bundle.machine, shell: shell, parentEnvironment: env);
-      final git = GitClient(shell, toolchains.buildEnvironment());
-      final result = await runReviewOnly(
-        bundle: bundle,
-        run: run,
-        git: git,
-        home: home,
-        route: route,
-        beforeFix: beforeFix,
-        environment: env,
-      );
-      out
-        ..writeln('review-only of $runId on ${route.label}${beforeFix ? ' (before fix)' : ''}: '
-            '${result.passed ? 'PASSED' : 'NOT PASSED'}')
-        ..writeln('cost: ${formatUsd(result.costUsd, digits: 4)} in ${result.calls} call(s)')
-        ..writeln('markdown: ${result.mdPath}')
-        ..writeln('json: ${result.jsonPath}');
-      return 0;
     } on UsageException {
       rethrow;
     } on ConfigException catch (error) {
