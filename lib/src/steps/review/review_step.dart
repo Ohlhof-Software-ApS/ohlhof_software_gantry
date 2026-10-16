@@ -10,17 +10,21 @@ import '../../engine/run_state.dart';
 import '../../engine/step_context.dart';
 import '../../events/run_event.dart';
 import '../../gates/seam_check.dart';
-import '../../sandbox/git_client.dart' show ChangedFile;
+import '../../sandbox/git_client.dart' show ChangedFile, GitClient;
 import '../../sandbox/workspace_sandbox.dart';
 import '../gate_step.dart';
 import '../implement/implement_parts.dart' show DecisionCoverage;
 import '../implement/implement_step.dart';
 import '../implement/wp_executor.dart';
 import '../investigate/investigate_step.dart';
+import '../triage/triage_step.dart';
 import 'citation_validator.dart';
 import 'review_parts.dart';
 
 List<Object?> _list(Object? raw) => raw is List ? raw : const <Object?>[];
+
+Map<String, String> _stringMap(Object? raw) =>
+    raw is Map ? {for (final e in raw.entries) '${e.key}': '${e.value}'} : <String, String>{};
 
 class _ReviewPass {
   _ReviewPass({
@@ -70,6 +74,12 @@ class _Loop {
   int nextIndex = ReviewStep.followUpIndexBase + 1;
   ReReviewContext? reReview;
   List<ReviewCoverageRow>? firstCoverage;
+  int revertedRound = 0;
+  String revertReason = '';
+  bool reReviewSkipped = false;
+  List<String> triageFiles = const <String>[];
+
+  bool get reverted => revertedRound > 0;
 }
 
 typedef _Candidates = ({
@@ -78,19 +88,23 @@ typedef _Candidates = ({
   List<Map<String, Object?>> tooLarge,
 });
 
+typedef _GitAccess = ({GitClient git, String Function(String project) root, List<String> projects});
+
 /// The `review` step (mode map_reduce): one mapper per touched project with
 /// that project in full, citations validated by the tool, a reducer that
 /// sees mapper outputs + seams + final gates (no code) and builds the
 /// decision coverage table, and the honest oracle: the tool verdict fails
 /// on a red final gate, the failOn severities (blockers and majors need a
 /// reachable trigger) and coverage gaps. A red verdict raises a review_red
-/// escalation offering `kReviewRedOptions`: fix runs the blocker/major
-/// follow-ups as fix WPs (each sized against the implement output budget
-/// first: split into parts that fit, or reported as too large for one call
-/// and not run), re-runs the final gates and reviews again in re-review mode
-/// (the prior follow-ups and the files the fix changed are judged; findings
-/// outside the fix diff become notes outside failOn), accept succeeds with
-/// the findings listed as accepted, stop leaves the step red so the run ends
+/// escalation offering `kReviewRedOptions`: fix records the pre-fix commit of
+/// every project, runs the blocker/major follow-ups as fix WPs on routing role
+/// fix with the implement fixAttempts (each sized against the implement output
+/// budget first), re-runs the final gates, triages red final gates with the
+/// triage step logic, resets every touched project to its pre-fix commit when
+/// they are still red (and re-gates), and reviews again in re-review mode only
+/// while every final gate is green - otherwise the last verdict stands (NOT
+/// PASSED) and only accept or stop is offered. accept succeeds with the
+/// findings listed as accepted, stop leaves the step red so the run ends
 /// needs_changes. Writes review.json/review.md.
 class ReviewStep implements RunStep {
   /// Creates the step; [diffOf] overrides the sandbox diff and
@@ -103,11 +117,20 @@ class ReviewStep implements RunStep {
   /// Blackboard key set to true when a human answered stop on a red review.
   static const String needsChangesKey = 'reviewNeedsChanges';
 
+  /// Blackboard key of the project to commit map recorded before the first review fix WP.
+  static const String preFixCommitsKey = 'reviewPreFixCommits';
+
   /// Diff cap per project.
   static const int diffCapChars = 60000;
 
   /// First index of follow-up work packages executed as fix WPs.
   static const int followUpIndexBase = 200;
+
+  /// Fix index base of the triage that runs after a review fix round (fix WPs 310, 320).
+  static const int triageFixIndexBase = 300;
+
+  /// Run-folder record prefix of the triage that runs after a review fix round.
+  static const String triageRecordPrefix = 'review_triage/';
 
   /// The marker text of a follow-up that cannot be split into parts that fit one implement call.
   static const String tooLargeLabel = 'too large for one call';
@@ -233,21 +256,58 @@ class ReviewStep implements RunStep {
         }
         final roundFixes = loop.fixes.skip(fixStart).toList();
         final ran = _ranFollowUps(pass.review.followUps, candidates.wps);
+        final revertedNow = loop.revertedRound == loop.round;
         loop.reReview = ReReviewContext(
           round: loop.round,
           followUps: ran,
-          fixFiles: _fixFilesOf(roundFixes),
-          greenFollowUps: [
-            for (final up in ran)
-              if (_fixedGreen(up.title, roundFixes)) up.title,
-          ],
+          fixFiles: revertedNow ? const <String>[] : _union([_fixFilesOf(roundFixes), loop.triageFiles]),
+          greenFollowUps: revertedNow
+              ? const <String>[]
+              : [
+                  for (final up in ran)
+                    if (_fixedGreen(up.title, roundFixes)) up.title,
+                ],
         );
         touched = _union([touched, await _touched(ctx), _projectsOf(ctx, candidates.wps)]);
+        if (ctx.blackboard['finalGatesRed'] == true) {
+          return _skipReReview(ctx, pass, touched, loop);
+        }
         continue;
       }
       return _finish(ctx, pass, loop, choice == 'accept' ? 'accept' : 'stop');
     }
   }
+
+  Future<StepOutcome> _skipReReview(StepContext ctx, _ReviewPass pass, List<String> touched, _Loop loop) async {
+    loop.reReviewSkipped = true;
+    final red = _redGateLabels(ctx);
+    ctx.emit(RunEventType.warning, {
+      'message':
+          'review: ${loop.reverted ? 'fix round reverted, ' : ''}re-review skipped (gates red: '
+          '${red.isEmpty ? '(none listed)' : red.join(', ')}) - the last verdict stands: NOT PASSED',
+      'round': loop.round,
+      'redGates': red,
+    });
+    _persist(ctx, pass, loop, null);
+    final choice = await _askReviewRed(
+      ctx,
+      pass,
+      touched,
+      (
+        wps: const <PlanWorkPackage>[],
+        dropped: const <Map<String, Object?>>[],
+        tooLarge: const <Map<String, Object?>>[],
+      ),
+      loop,
+    );
+    loop.history.add({..._roundJson(pass, loop.round, choice), 'reReviewSkipped': true});
+    return _finish(ctx, pass, loop, choice == 'accept' ? 'accept' : 'stop');
+  }
+
+  static List<String> _redGateLabels(StepContext ctx) => [
+    for (final g in _list(ctx.blackboard['finalGates']))
+      if (g is Map && '${g['status']}' == 'red') '${g['project']}/${g['level']}',
+  ];
 
   static List<PlanWorkPackage> _ranFollowUps(List<PlanWorkPackage> followUps, List<PlanWorkPackage> ran) => [
     for (final up in followUps)
@@ -418,6 +478,10 @@ class ReviewStep implements RunStep {
     final String whyNoFix;
     if (canFix) {
       whyNoFix = '';
+    } else if (loop.reReviewSkipped) {
+      whyNoFix =
+          'a final gate is still red after the fix round${loop.reverted ? ' and its revert' : ''} - '
+          'no re-review and no further fix round run while a final gate is red';
     } else if (review.followUps.isEmpty) {
       whyNoFix = 'no blocker/major follow-up work package exists';
     } else if (loop.round >= loop.maxRounds) {
@@ -427,8 +491,12 @@ class ReviewStep implements RunStep {
     } else {
       whyNoFix = 'no follow-up has a valid file inside the write scopes';
     }
+    final skipped = loop.reReviewSkipped
+        ? '${loop.reverted ? 'The fix round was reverted (${loop.revertReason}) and a' : 'A'} final gate is still red; '
+            're-review skipped (gates red), the last verdict stands. '
+        : '';
     final question =
-        'The review of ${touched.join(', ')} is NOT PASSED ($counts)'
+        '${skipped}The review of ${touched.join(', ')} is NOT PASSED ($counts)'
         '${uncovered.isEmpty ? '' : '; uncovered decisions: ${uncovered.join(', ')}'}'
         '${titles.isEmpty ? '' : '; follow-ups: ${titles.join('; ')}'}'
         '${tooLargeTitles.isEmpty ? '' : '; $tooLargeLabel (not run): ${tooLargeTitles.join('; ')}'}. '
@@ -444,6 +512,10 @@ class ReviewStep implements RunStep {
       ..writeln('- Findings: $counts')
       ..writeln('- Uncovered/partial decisions: ${uncovered.isEmpty ? 'none' : uncovered.join(', ')}')
       ..writeln('- Fix rounds used: ${loop.round} of ${loop.maxRounds}');
+    if (loop.reverted) context.writeln('- Fix round reverted: ${loop.revertReason}');
+    if (loop.reReviewSkipped) {
+      context.writeln('- Re-review skipped: a final gate is still red (${_redGateLabels(ctx).join(', ')})');
+    }
     if (review.reReview) {
       context.writeln('- Re-review: ${review.followUpStatus.where((r) => r.isClosed).length} of '
           '${review.followUpStatus.length} follow-up(s) closed; ${review.notes.length} note(s) outside failOn');
@@ -580,7 +652,9 @@ class ReviewStep implements RunStep {
         }
       }
       sb.writeln(
-        'Fix exactly these findings and keep everything else intact. Every public member you add or change gets a one-line doc comment.',
+        'Fix exactly these findings and keep everything else intact: only the code the follow-up names may change, '
+        'and every other line of an owned file stays byte-identical - no reformatting, no reordering, no renaming, '
+        'no comment edits outside the named code. Every public member you add or change gets a one-line doc comment.',
       );
       final candidate = PlanWorkPackage(
         index: index,
@@ -666,6 +740,50 @@ class ReviewStep implements RunStep {
     return null;
   }
 
+  static _GitAccess? _gitAccess(StepContext ctx, WpExecutor executor) {
+    final sandbox = ctx.services.maybe<WorkspaceSandbox>();
+    if (sandbox != null && sandbox.isPrepared) {
+      return (git: sandbox.git, root: sandbox.projectRoot, projects: sandbox.projects);
+    }
+    final git = ctx.services.maybe<GitClient>();
+    if (git == null || !executor.canResolveRoots) return null;
+    return (git: git, root: executor.projectRootFor, projects: ctx.bundle.workspace.projectNames.toList());
+  }
+
+  Future<Map<String, String>> _preFixCommits(StepContext ctx, WpExecutor executor) async {
+    final stored = ctx.blackboard[preFixCommitsKey];
+    if (stored is Map) return _stringMap(stored);
+    final out = <String, String>{};
+    final access = _gitAccess(ctx, executor);
+    if (access == null) {
+      ctx.emit(RunEventType.warning, {
+        'message': 'review: no git access - pre-fix commits not recorded; a red fix round cannot be reverted',
+      });
+    } else {
+      for (final p in access.projects) {
+        try {
+          out[p] = await access.git.revParse(access.root(p), 'HEAD');
+        } on RunCancelled {
+          rethrow;
+        } catch (error) {
+          ctx.emit(RunEventType.warning, {
+            'message': 'review: pre-fix commit of $p not recorded: $error',
+            'project': p,
+          });
+        }
+      }
+    }
+    ctx.blackboard[preFixCommitsKey] = out;
+    ctx.folder.writeArtifacts(ctx.blackboard);
+    if (out.isNotEmpty) {
+      ctx.emit(RunEventType.info, {
+        'message': 'review: pre-fix commits recorded: ${out.entries.map((e) => '${e.key} ${e.value}').join(', ')}',
+        'preFixCommits': out,
+      });
+    }
+    return out;
+  }
+
   Future<StepOutcome?> _fixRound(
     StepContext ctx,
     WpExecutor executor,
@@ -674,14 +792,27 @@ class ReviewStep implements RunStep {
     _Loop loop,
   ) async {
     final round = loop.round;
-    final perWp = ctx.bundle.run.stepsOf<ImplementSpec>().firstOrNull?.perWpGates ?? const <String>[];
+    final implement = ctx.bundle.run.stepsOf<ImplementSpec>().firstOrNull;
+    final perWp = implement?.perWpGates ?? const <String>[];
+    final fixAttempts = implement?.fixAttempts ?? const ImplementSpec(0).fixAttempts;
+    loop.triageFiles = const <String>[];
+    final preFix = await _preFixCommits(ctx, executor);
     ctx.emit(RunEventType.info, {
-      'message': 'review fix round $round: ${wps.length} fix WP(s): ${wps.map((w) => 'WP ${w.index} ${w.title}').join('; ')}',
+      'message':
+          'review fix round $round: ${wps.length} fix WP(s) on role ${TriageStep.fixRole} with $fixAttempts fix '
+          'attempt(s): ${wps.map((w) => 'WP ${w.index} ${w.title}').join('; ')}',
       'round': round,
     });
     for (final wp in wps) {
       ctx.cancel.throwIfCancelled();
-      final r = await executor.execute(wp, perWpGates: perWp, fixAttempts: 1, plan: plan, restrictContext: true);
+      final r = await executor.execute(
+        wp,
+        perWpGates: perWp,
+        fixAttempts: fixAttempts,
+        plan: plan,
+        restrictContext: true,
+        role: TriageStep.fixRole,
+      );
       loop.fixes.add({
         'round': round,
         'wp': r.index,
@@ -691,6 +822,7 @@ class ReviewStep implements RunStep {
         'files': wp.writtenFiles,
         'written': [for (final a in r.applied) a.path, ...r.deleted],
         'covers': wp.covers,
+        'committed': r.committedProjects,
       });
     }
     final gateSpec = ctx.bundle.run.stepsOf<GateSpec>().lastOrNull;
@@ -698,6 +830,62 @@ class ReviewStep implements RunStep {
       ctx.emit(RunEventType.info, {'message': 'review fix round $round: no gate step in the run - final gates not re-run'});
       return null;
     }
+    var outcome = await _rerunFinalGates(ctx, executor, gateSpec, round, '');
+    if (outcome.status == StepStatus.failed) {
+      return StepOutcome.failed('final gate re-run after review fix round $round failed: ${outcome.note}');
+    }
+    var triageCommitted = const <String>[];
+    if (ctx.blackboard['finalGatesRed'] == true) {
+      final work = await _triage(ctx, round);
+      loop.triageFiles = work.files;
+      triageCommitted = work.committed;
+      outcome = await _rerunFinalGates(ctx, executor, gateSpec, round, ' after triage');
+      if (outcome.status == StepStatus.failed) {
+        return StepOutcome.failed(
+          'final gate re-run after the triage of review fix round $round failed: ${outcome.note}',
+        );
+      }
+    }
+    if (ctx.blackboard['finalGatesRed'] == true) {
+      final red = _redGateLabels(ctx);
+      final reason =
+          'final gates still red after fix round $round and triage: ${red.isEmpty ? '(no gate listed)' : red.join(', ')}';
+      final reset = await _revert(ctx, executor, preFix, loop, round, triageCommitted);
+      if (reset.isEmpty) {
+        ctx.emit(RunEventType.warning, {
+          'message': 'review fix round $round: $reason - cannot revert (no pre-fix commit recorded or no reset possible)',
+          'round': round,
+        });
+      } else {
+        loop.revertedRound = round;
+        loop.revertReason = reason;
+        loop.triageFiles = const <String>[];
+        ctx.emit(RunEventType.warning, {
+          'message':
+              'review fix round $round reverted: $reason - ${reset.join(', ')} reset to the pre-fix commit(s)',
+          'round': round,
+          'reset': reset,
+          'reason': reason,
+        });
+        outcome = await _rerunFinalGates(ctx, executor, gateSpec, round, ' after the revert');
+        if (outcome.status == StepStatus.failed) {
+          return StepOutcome.failed(
+            'final gate re-run after the revert of review fix round $round failed: ${outcome.note}',
+          );
+        }
+      }
+    }
+    if (outcome.status != StepStatus.red) _markGatesResolved(ctx, round);
+    return null;
+  }
+
+  Future<StepOutcome> _rerunFinalGates(
+    StepContext ctx,
+    WpExecutor executor,
+    GateSpec gateSpec,
+    int round,
+    String phase,
+  ) async {
     final override = changedFilesOf;
     final outcome = await runFinalGates(
       ctx,
@@ -708,14 +896,106 @@ class ReviewStep implements RunStep {
     ctx.blackboard.addAll(outcome.artifacts);
     ctx.folder.writeArtifacts(ctx.blackboard);
     ctx.emit(RunEventType.info, {
-      'message': 'review fix round $round: final gates re-run - ${outcome.status.name}: ${outcome.note}',
+      'message': 'review fix round $round: final gates re-run$phase - ${outcome.status.name}: ${outcome.note}',
       'round': round,
     });
-    if (outcome.status == StepStatus.failed) {
-      return StepOutcome.failed('final gate re-run after review fix round $round failed: ${outcome.note}');
+    return outcome;
+  }
+
+  Future<({List<String> files, List<String> committed})> _triage(StepContext ctx, int round) async {
+    final triageSpec = ctx.bundle.run.stepsOf<TriageSpec>().firstOrNull ?? TriageSpec(spec.index);
+    ctx.emit(RunEventType.info, {
+      'message':
+          'review fix round $round: final gates red - triage of the red final gates '
+          '(fix WPs from ${triageFixIndexBase + 10}, records in $triageRecordPrefix)',
+      'round': round,
+    });
+    final outcome = await TriageStep(
+      triageSpec,
+      diffOf: diffOf,
+      fixIndexBase: triageFixIndexBase,
+      recordPrefix: triageRecordPrefix,
+      finalGatesOnly: true,
+    ).run(ctx);
+    final artifacts = Map<String, Object?>.of(outcome.artifacts)..remove(TriageStep.triageKey);
+    ctx.blackboard.addAll(artifacts);
+    ctx.folder.writeArtifacts(ctx.blackboard);
+    ctx.emit(RunEventType.info, {
+      'message': 'review fix round $round: triage ${outcome.status.name}: ${outcome.note}',
+      'round': round,
+    });
+    final files = <String>[];
+    final committed = <String>[];
+    for (final w in _list(ctx.blackboard[WpExecutor.resultsKey])) {
+      if (w is! Map) continue;
+      final idx = w['index'];
+      if (idx is! num || idx < triageFixIndexBase || idx >= triageFixIndexBase + 100) continue;
+      for (final a in _list(w['applied'])) {
+        if (a is! Map) continue;
+        final p = normalizeRelPath('${a['path'] ?? ''}');
+        if (p.isNotEmpty && !files.contains(p)) files.add(p);
+      }
+      for (final d in _list(w['deleted'])) {
+        final p = normalizeRelPath('$d');
+        if (p.isNotEmpty && !files.contains(p)) files.add(p);
+      }
+      for (final c in _list(w['committed'])) {
+        if (!committed.contains('$c')) committed.add('$c');
+      }
     }
-    if (outcome.status != StepStatus.red) _markGatesResolved(ctx, round);
-    return null;
+    return (files: files, committed: committed);
+  }
+
+  Future<List<String>> _revert(
+    StepContext ctx,
+    WpExecutor executor,
+    Map<String, String> preFix,
+    _Loop loop,
+    int round,
+    List<String> triageCommitted,
+  ) async {
+    final access = _gitAccess(ctx, executor);
+    if (access == null || preFix.isEmpty) return const <String>[];
+    final candidates = <String>[
+      for (final p in _list(ctx.blackboard['touchedProjects'])) '$p',
+      for (final f in loop.fixes)
+        if (f['round'] == round)
+          for (final p in _list(f['committed'])) '$p',
+      ...triageCommitted,
+    ];
+    for (final e in preFix.entries) {
+      try {
+        if (await access.git.revParse(access.root(e.key), 'HEAD') != e.value) candidates.add(e.key);
+      } on RunCancelled {
+        rethrow;
+      } catch (_) {
+        candidates.add(e.key);
+      }
+    }
+    final reset = <String>[];
+    for (final p in _union([candidates])) {
+      if (ctx.bundle.workspace.project(p) == null) continue;
+      final sha = preFix[p];
+      if (sha == null) {
+        ctx.emit(RunEventType.warning, {
+          'message': 'review revert: no pre-fix commit recorded for $p - left as is',
+          'project': p,
+        });
+        continue;
+      }
+      try {
+        await access.git.resetHard(access.root(p), sha);
+        reset.add(p);
+      } on RunCancelled {
+        rethrow;
+      } catch (error) {
+        ctx.emit(RunEventType.warning, {
+          'message': 'review revert: reset of $p to $sha failed: $error',
+          'project': p,
+        });
+      }
+    }
+    return reset;
   }
 
   static void _markGatesResolved(StepContext ctx, int round) {
@@ -814,6 +1094,8 @@ class ReviewStep implements RunStep {
         '${pass.failing.length - pass.blockerOrMajor} minor, ${review.followUps.length} follow-up(s)'
         '${review.coverage.isEmpty ? '' : ', ${review.coverage.length - gaps}/${review.coverage.length} decision(s) covered'}'
         '${loop.round == 0 ? '' : ', ${loop.round} fix round(s) with ${loop.fixes.length} fix WP(s)'}'
+        '${loop.reverted ? ', fix round reverted' : ''}'
+        '${loop.reReviewSkipped ? ', re-review skipped (gates red)' : ''}'
         '${review.notes.isEmpty ? '' : ', ${review.notes.length} note(s) outside failOn'}'
         '${loop.tooLarge.isEmpty ? '' : ', ${loop.tooLarge.length} follow-up(s) $tooLargeLabel'}'
         '${accepted ? ' - accepted by a human' : ''}'
@@ -845,6 +1127,7 @@ class ReviewStep implements RunStep {
 
   Map<String, Object?> _persist(StepContext ctx, _ReviewPass pass, _Loop loop, String? decision) {
     final review = pass.review;
+    final preFix = _stringMap(ctx.blackboard[preFixCommitsKey]);
     final json = <String, Object?>{
       'passed': review.passed,
       'reducerPassed': review.reducerPassed,
@@ -869,6 +1152,10 @@ class ReviewStep implements RunStep {
       'reReview': pass.reReview?.toJson(),
       'followUpStatus': [for (final r in review.followUpStatus) r.toJson()],
       'notes': review.notes,
+      'preFixCommits': preFix,
+      'fixRoundReverted': loop.reverted,
+      'fixRevertReason': loop.revertReason,
+      'reReviewSkipped': loop.reReviewSkipped,
     };
     ctx.folder.writeJson('review.json', json);
     ctx.folder.writeText('review.md', _markdown(ctx, pass, loop, decision, spec.failOn));
@@ -889,6 +1176,10 @@ class ReviewStep implements RunStep {
         'partial': review.coverage.where((r) => r.isPartial).length,
       },
       if (review.notes.isNotEmpty) 'notes': review.notes.length,
+      'preFixCommits': preFix,
+      'fixRoundReverted': loop.reverted,
+      'fixRevertReason': loop.revertReason,
+      'reReviewSkipped': loop.reReviewSkipped,
     };
     ctx.blackboard[reviewKey] = record;
     ctx.folder.writeArtifacts(ctx.blackboard);
@@ -991,6 +1282,17 @@ class ReviewStep implements RunStep {
       ..writeln('- Fails on: ${failOn.isEmpty ? '(no severity)' : failOn.join(', ')}; uncovered decisions always, partial ones count as major')
       ..writeln('- Mappers: ${maps.map((m) => m.project).join(', ')}')
       ..writeln('- Fix rounds: ${loop.round} of ${loop.maxRounds}${loop.autoUsed ? ' (one answered by autoFix)' : ''}');
+    if (loop.reverted) {
+      sb.writeln(
+        '- fix round reverted (round ${loop.revertedRound}): ${loop.revertReason}; every touched project was reset '
+        'to its pre-fix commit and the final gates re-ran',
+      );
+    }
+    if (loop.reReviewSkipped) {
+      sb.writeln(
+        '- ${loop.reverted ? 'fix round reverted, ' : ''}re-review skipped (gates red): the last verdict stands - NOT PASSED',
+      );
+    }
     if (!review.passed) {
       final label = switch (decision) {
         'accept' => 'accept - the open findings are accepted',
@@ -1120,6 +1422,9 @@ class ReviewStep implements RunStep {
         final stop = f['stopReason'] == null ? '' : ' - ${f['stopReason']}';
         sb.writeln('- round ${f['round']}: WP ${f['wp']} ${f['title']}: ${f['red'] == true ? 'RED' : 'green'}$stop');
       }
+      if (loop.reverted) {
+        sb.writeln('- round ${loop.revertedRound}: fix round reverted - ${loop.revertReason}');
+      }
     }
     if (loop.history.isNotEmpty) {
       sb
@@ -1129,6 +1434,7 @@ class ReviewStep implements RunStep {
         final reasons = _list(h['verdictReasons']);
         sb.writeln(
           '- round ${h['round']}: ${h['passed'] == true ? 'PASSED' : 'NOT PASSED'} -> ${h['decision']}'
+          '${h['reReviewSkipped'] == true ? ' (re-review skipped, gates red)' : ''}'
           '${reasons.isEmpty ? '' : ' (${reasons.join('; ')})'}',
         );
       }

@@ -1,6 +1,8 @@
 import 'dart:io';
 
+import 'package:ohlhof_software_ai_core/providers.dart' show StructuredProvider;
 import 'package:ohlhof_software_ai_core/routing.dart' show StageRunner;
+import 'package:ohlhof_software_ai_core/workspace.dart' show ShellRunner;
 import 'package:ohlhof_software_gantry/gantry.dart';
 import 'package:test/test.dart';
 
@@ -12,6 +14,9 @@ name: test
 home: "$home"
 providers:
   claude:
+    kind: anthropic
+    keyEnv: GANTRY_TEST_KEY
+  fixer:
     kind: anthropic
     keyEnv: GANTRY_TEST_KEY
 toolchains:
@@ -65,6 +70,10 @@ final _runNoFix = _run.replaceFirst('  - review: {}', '  - review: {fixRounds: 0
 
 final _runAutoFix = _run.replaceFirst('  - review: {}', '  - review: {autoFix: true}');
 
+final _runFixRole = _run
+    .replaceFirst('  default: "claude:claude-opus-5-5"\n', '  default: "claude:claude-opus-5-5"\n  fix: "fixer:fix-model"\n')
+    .replaceFirst('      perWpGates: [static]\n', '      perWpGates: [static]\n      fixAttempts: 2\n');
+
 const _plan = '''
 {
   "gantry": 0,
@@ -82,6 +91,8 @@ const _plan = '''
 
 const _greeting = "/// Greets.\nString greeting(String name) => 'Hello, \$name!';\n";
 
+const _broken = "/// Greets.\nString greeting(String name) => 'Hi, \$name';\n";
+
 const _sig = Signature(
   tool: 'analyze',
   file: 'hello_pkg/lib/src/greeting.dart',
@@ -98,6 +109,28 @@ const _red = GateReport(
 );
 
 const _green = GateReport(project: 'hello_pkg', level: 'static', status: GateStatus.green);
+
+String _git(String dir, List<String> args) {
+  final r = Process.runSync('git', [
+    '-c',
+    'user.name=Test',
+    '-c',
+    'user.email=test@example.com',
+    '-c',
+    'commit.gpgsign=false',
+    '-c',
+    'init.defaultBranch=main',
+    ...args,
+  ], workingDirectory: dir);
+  if (r.exitCode != 0) fail('git ${args.join(' ')} failed in $dir: ${r.stderr}');
+  return '${r.stdout}'.trim();
+}
+
+void _gitInit(String dir) {
+  _git(dir, ['init', '-q']);
+  _git(dir, ['add', '-A']);
+  _git(dir, ['commit', '-q', '-m', 'base']);
+}
 
 class _FakeGates extends GateRunner {
   _FakeGates(MachineConfig machine, List<GateReport> script)
@@ -177,10 +210,21 @@ class _Fx {
     FakeProvider provider, {
     GateRunner? gates,
     List<String>? commits,
+    Map<String, StructuredProvider> extraProviders = const {},
+    bool realGit = false,
   }) async {
     final folder = await RunFolder.create(home: home, workspace: 'hello', run: 'review triage test');
     final services = ServiceRegistry();
     if (gates != null) services.register<GateRunner>(gates);
+    if (realGit) {
+      final userHome = Platform.environment['HOME'];
+      services.register<GitClient>(
+        GitClient(const ShellRunner(), {
+          'PATH': Platform.environment['PATH'] ?? '/usr/bin:/bin',
+          'HOME': ?userHome,
+        }),
+      );
+    }
     final resolver = RunStageResolver(bundle.run.routing, bundle.machine);
     final ctx = StepContext(
       bundle: bundle,
@@ -196,7 +240,7 @@ class _Fx {
       clock: RunClock(0),
       runnerFactory: (role, step) => StageRunner(
         resolver: FixedRoleResolver(resolver, role),
-        providers: {'claude': provider},
+        providers: {'claude': provider, ...extraProviders},
         sleep: (_) async {},
       ),
     );
@@ -204,6 +248,11 @@ class _Fx {
       projectRootOf: (p) => '$root/ws/$p',
       commit: (p, m) async {
         commits?.add('$p:$m');
+        if (!realGit) return true;
+        final dir = '$root/ws/$p';
+        _git(dir, ['add', '-A']);
+        if (_git(dir, ['status', '--porcelain']).isEmpty) return false;
+        _git(dir, ['commit', '-q', '-m', m]);
         return true;
       },
     ).attach(ctx);
@@ -266,6 +315,33 @@ const Map<String, Object?> _implementFix = {
   'newDependencies': <Object?>[],
   'summary': 'fixed',
 };
+
+const Map<String, Object?> _implementBroken = {
+  'files': [
+    {'fileName': 'hello_pkg/lib/src/greeting.dart', 'code': _broken},
+  ],
+  'manualTasks': <Object?>[],
+  'newDependencies': <Object?>[],
+  'summary': 'changed',
+};
+
+const Map<String, Object?> _triageMechanical = {
+  'findings': [
+    {
+      'rootCause': 'greeting references an undefined name x',
+      'classification': 'mechanical',
+      'escalationClass': '',
+      'evidence': ['hello_pkg/lib/src/greeting.dart:2'],
+      'proposal': 'Replace x with name.',
+      'fixFiles': ['hello_pkg/lib/src/greeting.dart'],
+      'options': <Object?>[],
+      'recommendation': '',
+    },
+  ],
+  'summary': 'one typo',
+};
+
+const Map<String, Object?> _triageNothing = {'findings': <Object?>[], 'summary': 'no mechanical root cause'};
 
 List<Object> _fixPathResponses() => [
   _mapper([_blankFinding]),
@@ -551,14 +627,29 @@ void main() {
     expect((review['fixes'] as List).single, containsPair('title', '[major] handle blank names'));
     expect(review['tooLargeFollowUps'] as List, isEmpty);
     expect((review['rounds'] as List).map((r) => (r as Map)['decision']), ['fix', 'passed']);
+    expect(review['fixRoundReverted'], isFalse);
+    expect(review['fixRevertReason'], '');
+    expect(review['reReviewSkipped'], isFalse);
   });
 
-  test('review autoFix answers fix once without an escalation', () async {
-    final bundle = await fx.load(run: _runAutoFix);
-    final provider = FakeProvider('claude', _fixPathResponses());
-    final gates = _FakeGates(bundle.machine, const [_green, _green]);
-    final ctx = await fx.context(bundle, provider, gates: gates, commits: <String>[]);
+  test('review fix round: red final gates are triaged, the original triage records stay untouched, the re-review runs when green', () async {
+    final bundle = await fx.load();
+    final provider = FakeProvider('claude', [
+      _mapper([_blankFinding]),
+      _reducer(passed: false, followUps: [_wp('[major] handle blank names')]),
+      _implementFix,
+      _triageMechanical,
+      _implementFix,
+      _mapper(const []),
+      _reducer(passed: true),
+    ]);
+    final gates = _FakeGates(bundle.machine, const [_green, _red, _green, _green]);
+    final commits = <String>[];
+    final ctx = await fx.context(bundle, provider, gates: gates, commits: commits);
     _redReviewSetup(ctx);
+    ctx.blackboard['triage'] = {'sentinel': true};
+    ctx.folder.writeJson('triage/summary.json', {'sentinel': true});
+    _answer(ctx, 1, 'fix');
     final outcome = await ReviewStep(
       bundle.run.stepsOf<ReviewSpec>().single,
       diffOf: (p) async => 'diff',
@@ -566,8 +657,139 @@ void main() {
     ).run(ctx);
 
     expect(outcome.status, StepStatus.succeeded, reason: outcome.note);
-    expect(ctx.escalations.list(), isEmpty);
-    expect((ctx.folder.readJson('review.json') as Map)['autoFixUsed'], isTrue);
+    expect(provider.requests.where((r) => r.part is TriagePart), hasLength(1));
+    expect(provider.requests.where((r) => r.part is ReviewMapPart), hasLength(2));
+    expect(gates.calls, hasLength(4));
+    expect(commits.any((c) => c.contains('WP 201')), isTrue);
+    expect(commits.any((c) => c.contains('WP 310')), isTrue);
+    expect(ctx.blackboard['triage'], {'sentinel': true});
+    expect(ctx.folder.readJson('triage/summary.json'), {'sentinel': true});
+    expect(File('${ctx.folder.path}/${ReviewStep.triageRecordPrefix}summary.json').existsSync(), isTrue);
+    expect(ctx.blackboard['finalGatesRed'], isFalse);
+    final review = ctx.folder.readJson('review.json') as Map;
+    expect(review['fixRoundReverted'], isFalse);
+    expect(review['reReviewSkipped'], isFalse);
+  });
+
+  test('review fix round: still red after triage - every touched project is reset, gates re-run, the re-review runs on the green reverted state', () async {
+    final dir = '$root/ws/hello_pkg';
+    _gitInit(dir);
+    final base = _git(dir, ['rev-parse', 'HEAD']);
+    final bundle = await fx.load();
+    final provider = FakeProvider('claude', [
+      _mapper([_blankFinding]),
+      _reducer(passed: false, followUps: [_wp('[major] handle blank names')]),
+      _implementBroken,
+      _triageNothing,
+      _mapper(const []),
+      _reducer(passed: true),
+    ]);
+    final gates = _FakeGates(bundle.machine, const [_green, _red, _red, _green]);
+    final commits = <String>[];
+    final ctx = await fx.context(bundle, provider, gates: gates, commits: commits, realGit: true);
+    _redReviewSetup(ctx);
+    _answer(ctx, 1, 'fix');
+    _answer(ctx, 2, 'accept');
+    final outcome = await ReviewStep(
+      bundle.run.stepsOf<ReviewSpec>().single,
+      diffOf: (p) async => 'diff',
+      changedFilesOf: _changed,
+    ).run(ctx);
+
+    expect(outcome.status, StepStatus.succeeded, reason: outcome.note);
+    expect(commits.single, contains('WP 201'));
+    expect(_git(dir, ['rev-parse', 'HEAD']), base);
+    expect(File('$dir/lib/src/greeting.dart').readAsStringSync(), _greeting);
+    expect(gates.calls, hasLength(4));
+    expect(provider.requests.where((r) => r.part is TriagePart), hasLength(1));
+    expect(provider.requests.where((r) => r.part is ReviewMapPart), hasLength(2));
+    final review = ctx.folder.readJson('review.json') as Map;
+    expect(review['fixRoundReverted'], isTrue);
+    expect('${review['fixRevertReason']}', contains('hello_pkg/static'));
+    expect(review['preFixCommits'], {'hello_pkg': base});
+    expect(review['reReviewSkipped'], isFalse);
+    final record = ctx.blackboard[ReviewStep.reviewKey] as Map;
+    expect(record['fixRoundReverted'], isTrue);
+    expect('${record['fixRevertReason']}', isNotEmpty);
+    expect(record['preFixCommits'], {'hello_pkg': base});
+    expect(File('${ctx.folder.path}/review.md').readAsStringSync(), contains('fix round reverted'));
+  });
+
+  test('review fix round: red after the revert too - no re-review, NOT PASSED, only accept and stop offered', () async {
+    final dir = '$root/ws/hello_pkg';
+    _gitInit(dir);
+    final base = _git(dir, ['rev-parse', 'HEAD']);
+    final bundle = await fx.load();
+    final provider = FakeProvider('claude', [
+      _mapper([_blankFinding]),
+      _reducer(passed: false, followUps: [_wp('[major] handle blank names')]),
+      _implementBroken,
+      _triageNothing,
+    ]);
+    final gates = _FakeGates(bundle.machine, const [_green, _red, _red, _red]);
+    final ctx = await fx.context(bundle, provider, gates: gates, commits: <String>[], realGit: true);
+    _redReviewSetup(ctx);
+    _answer(ctx, 1, 'fix');
+    _answer(ctx, 2, 'stop');
+    final outcome = await ReviewStep(
+      bundle.run.stepsOf<ReviewSpec>().single,
+      diffOf: (p) async => 'diff',
+      changedFilesOf: _changed,
+    ).run(ctx);
+
+    expect(outcome.status, StepStatus.red, reason: outcome.note);
+    expect(outcome.note, contains('NOT PASSED'));
+    expect(outcome.artifacts[ReviewStep.needsChangesKey], isTrue);
+    expect(provider.requests, hasLength(4));
+    expect(provider.requests.where((r) => r.part is ReviewMapPart), hasLength(1));
+    expect(gates.calls, hasLength(4));
+    expect(_git(dir, ['rev-parse', 'HEAD']), base);
+    final escalations = ctx.escalations.list();
+    expect(escalations, hasLength(2));
+    expect(escalations.last.options.map((o) => o.id), ['accept', 'stop']);
+    expect(escalations.last.question, contains('re-review skipped'));
+    final review = ctx.folder.readJson('review.json') as Map;
+    expect(review['passed'], isFalse);
+    expect(review['reReviewSkipped'], isTrue);
+    expect(review['fixRoundReverted'], isTrue);
+    expect('${review['fixRevertReason']}', isNotEmpty);
+    expect(review['preFixCommits'], {'hello_pkg': base});
+    final markdown = File('${ctx.folder.path}/review.md').readAsStringSync();
+    expect(markdown, contains('fix round reverted, re-review skipped (gates red)'));
+    expect(markdown, contains('NOT PASSED'));
+  });
+
+  test('review fix WPs use the implement fixAttempts on role fix and demand byte-identical untouched lines', () async {
+    final bundle = await fx.load(run: _runFixRole);
+    expect(bundle.run.stepsOf<ImplementSpec>().single.fixAttempts, 2);
+    final provider = FakeProvider('claude', [
+      _mapper([_blankFinding]),
+      _reducer(passed: false, followUps: [_wp('[major] handle blank names')]),
+      _mapper(const []),
+      _reducer(passed: true),
+    ]);
+    final fixer = FakeProvider('fixer', [_implementFix, _implementFix]);
+    final gates = _FakeGates(bundle.machine, const [_red, _green, _green]);
+    final commits = <String>[];
+    final ctx = await fx.context(bundle, provider, gates: gates, commits: commits, extraProviders: {'fixer': fixer});
+    _redReviewSetup(ctx);
+    _answer(ctx, 1, 'fix');
+    final outcome = await ReviewStep(
+      bundle.run.stepsOf<ReviewSpec>().single,
+      diffOf: (p) async => 'diff',
+      changedFilesOf: _changed,
+    ).run(ctx);
+
+    expect(outcome.status, StepStatus.succeeded, reason: outcome.note);
+    expect(fixer.requests, hasLength(2));
+    expect(fixer.requests.every((r) => r.part is ImplementPart && r.model == 'fix-model'), isTrue);
+    expect(provider.requests.where((r) => r.part is ImplementPart), isEmpty);
+    expect(fixer.requests.first.input, contains('byte-identical'));
+    expect(fixer.requests.first.input, contains('only the code the follow-up names may change'));
+    expect(gates.calls, hasLength(3));
+    final fix = ((ctx.folder.readJson('review.json') as Map)['fixes'] as List).single as Map;
+    expect(fix['wp'], 201);
+    expect(fix['red'], isFalse);
   });
 
   test('review_red accept: the step succeeds and the findings are listed as accepted', () async {
@@ -676,6 +898,23 @@ void main() {
     expect(escalation.context, contains('no fix round left'));
   });
 
+  test('review autoFix answers fix once without an escalation', () async {
+    final bundle = await fx.load(run: _runAutoFix);
+    final provider = FakeProvider('claude', _fixPathResponses());
+    final gates = _FakeGates(bundle.machine, const [_green, _green]);
+    final ctx = await fx.context(bundle, provider, gates: gates, commits: <String>[]);
+    _redReviewSetup(ctx);
+    final outcome = await ReviewStep(
+      bundle.run.stepsOf<ReviewSpec>().single,
+      diffOf: (p) async => 'diff',
+      changedFilesOf: _changed,
+    ).run(ctx);
+
+    expect(outcome.status, StepStatus.succeeded, reason: outcome.note);
+    expect(ctx.escalations.list(), isEmpty);
+    expect((ctx.folder.readJson('review.json') as Map)['autoFixUsed'], isTrue);
+  });
+
   test('gate: GateStep behaviour is unchanged and the extracted final gate logic is reusable', () async {
     final bundle = await fx.load();
     final spec = bundle.run.stepsOf<GateSpec>().single;
@@ -703,31 +942,7 @@ void main() {
 
   test('triage: a mechanical finding executes a fix WP via WpExecutor and re-evaluates the red gate', () async {
     final bundle = await fx.load();
-    final provider = FakeProvider('claude', [
-      {
-        'findings': [
-          {
-            'rootCause': 'greeting references an undefined name x',
-            'classification': 'mechanical',
-            'escalationClass': '',
-            'evidence': ['hello_pkg/lib/src/greeting.dart:2'],
-            'proposal': 'Replace x with name.',
-            'fixFiles': ['hello_pkg/lib/src/greeting.dart'],
-            'options': <Object?>[],
-            'recommendation': '',
-          },
-        ],
-        'summary': 'one typo',
-      },
-      {
-        'files': [
-          {'fileName': 'hello_pkg/lib/src/greeting.dart', 'code': _greeting},
-        ],
-        'manualTasks': <Object?>[],
-        'newDependencies': <Object?>[],
-        'summary': 'fixed',
-      },
-    ]);
+    final provider = FakeProvider('claude', [_triageMechanical, _implementFix]);
     final gates = _FakeGates(bundle.machine, const [_green]);
     final commits = <String>[];
     final ctx = await fx.context(bundle, provider, gates: gates, commits: commits);
