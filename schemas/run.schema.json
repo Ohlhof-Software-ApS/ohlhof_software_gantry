@@ -29,12 +29,12 @@
     "routing": {
       "type": "object",
       "required": ["default"],
-      "description": "Role to route (providerId:model). The routable roles are listed in propertyNames; the extra key fallback holds the fallback chains (RunConfig.fallback) and is parsed outside the role map.",
-      "propertyNames": {"enum": ["default", "investigate", "implement", "triage", "review"]},
+      "description": "Role to route (providerId:model). The routable roles are listed in propertyNames; the extra key fallback holds the fallback chains (RunConfig.fallback) and is parsed outside the role map. derive (skeleton and details calls) and fix (review and triage fix WPs) use the implement route and the implement chain unless they have their own entry.",
+      "propertyNames": {"enum": ["default", "investigate", "implement", "derive", "fix", "triage", "review"]},
       "properties": {
         "fallback": {
           "type": "object",
-          "description": "Role to ordered fallback routes (providerId:model) tried after the primary route routing[role]. The list of default is inherited only by roles that also inherit their primary route from routing.default. Derive uses the implement chain. Unknown roles are warnings and ignored.",
+          "description": "Role to ordered fallback routes (providerId:model) tried after the primary route routing[role]. The list of default is inherited only by roles that also inherit their primary route from routing.default. derive (skeleton and details calls) and fix (review and triage fix WPs) use the implement chain unless they have their own routing entry; a role with its own routing entry and no own list has no chain. Unknown roles are warnings and ignored.",
           "additionalProperties": {"type": "array", "items": {"type": "string", "pattern": "^[^:]+:.+$"}}
         }
       },

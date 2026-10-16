@@ -4,7 +4,10 @@ import 'validation.dart';
 const List<String> kStepTypes = ['investigate', 'capture', 'implement', 'gate', 'triage', 'review', 'report'];
 
 /// Roles that can be routed to a provider/model.
-const List<String> kRoutingRoles = ['default', 'investigate', 'implement', 'triage', 'review'];
+const List<String> kRoutingRoles = ['default', 'investigate', 'implement', 'derive', 'fix', 'triage', 'review'];
+
+/// The role whose route and chain a routing role uses when it has no own `routing` entry.
+const Map<String, String> kInheritedRoutingRoles = {'derive': 'implement', 'fix': 'implement'};
 
 /// Events a run can notify about.
 const List<String> kNotifyEvents = ['done', 'failed', 'needs_you'];
@@ -429,17 +432,27 @@ class RunConfig {
     this.decisions = const [],
   });
 
-  /// The route of [role], falling back to `default`.
-  RouteSpec? routeFor(String role) => routing[role] ?? routing['default'];
+  /// The route of [role]: its own entry, else the route of its inherited role
+  /// (see [kInheritedRoutingRoles]), else `default`.
+  RouteSpec? routeFor(String role) {
+    final own = routing[role];
+    if (own != null) return own;
+    final parent = kInheritedRoutingRoles[role];
+    return parent != null ? routeFor(parent) : routing['default'];
+  }
 
-  /// The fallback chain of [role]: its own `routing.fallback` list; else, when the
-  /// role has no own primary route (it inherits `routing.default`), the `default`
-  /// list; otherwise empty (a role with its own route and no own list has no chain).
-  /// Derive uses the implement chain; skipping an entry equal to the current
-  /// primary route is done by the caller.
+  /// The fallback chain of [role]: its own `routing.fallback` list; else, for a
+  /// role that inherits from another role (derive and fix inherit implement)
+  /// without an own routing entry, the list of that role; else, when the role
+  /// has no own primary route (it inherits `routing.default`), the `default`
+  /// list; otherwise empty (a role with its own route and no own list has no
+  /// chain). Skipping an entry equal to the current primary route is done by
+  /// the caller.
   List<RouteSpec> fallbackFor(String role) {
     final own = fallback[role];
     if (own != null) return own;
+    final parent = kInheritedRoutingRoles[role];
+    if (parent != null && !routing.containsKey(role)) return fallbackFor(parent);
     if (role != 'default' && !routing.containsKey(role)) return fallback['default'] ?? const [];
     return const [];
   }

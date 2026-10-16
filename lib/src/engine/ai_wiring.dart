@@ -164,8 +164,10 @@ Map<String, StructuredProvider> withRouteProviderAliases(
 }
 
 /// Resolves a role to provider/model/maxTokens/extraBody from the run's routing
-/// (`wpOverrides[role#wp] ?? overrides[role] ?? routing[role] ?? routing.default`)
-/// and the machine's model profiles; also holds the fallback chains of the run file.
+/// (`wpOverrides[role#wp] ?? overrides[role] ?? routing[role]`, then for a role
+/// in `kInheritedRoutingRoles` without an own entry the route of its parent
+/// role, else `routing.default`) and the machine's model profiles; also holds
+/// the fallback chains of the run file.
 class RunStageResolver implements StageConfigResolver {
   /// Creates a resolver; [overrides] are run-wide reroutes, [wpOverrides] WP-scoped reroutes, [fallback] the `routing.fallback` lists.
   RunStageResolver(
@@ -201,23 +203,46 @@ class RunStageResolver implements StageConfigResolver {
   /// The WP override key of [role] and work package [wp] (`role#wp`).
   static String wpKey(String role, int wp) => '$role$wpKeySeparator$wp';
 
-  /// The route of [role]: the override of work package [wp] first, then the run-wide override, the run file, `default`.
+  static RouteSpec _as(String role, RouteSpec r) => RouteSpec(role: role, providerId: r.providerId, model: r.model);
+
+  /// The route of [role]: the override of work package [wp] first, then the run-wide override, the run file; a role
+  /// that inherits another role (derive, fix) without an own entry then resolves like that role (its overrides
+  /// included) and the route is re-labelled to [role]; `default` last.
   RouteSpec? routeFor(String role, {int? wp}) {
     if (wp != null) {
       final scoped = wpOverrides[wpKey(role, wp)];
       if (scoped != null) return scoped;
     }
-    return overrides[role] ?? routing[role] ?? routing['default'];
+    final own = overrides[role] ?? routing[role];
+    if (own != null) return own;
+    final parent = kInheritedRoutingRoles[role];
+    if (parent != null) {
+      final inherited = routeFor(parent, wp: wp);
+      return inherited == null ? null : _as(role, inherited);
+    }
+    return routing['default'];
+  }
+
+  RouteSpec? _fileRouteFor(String role) {
+    final own = routing[role];
+    if (own != null) return own;
+    final parent = kInheritedRoutingRoles[role];
+    return parent != null ? _fileRouteFor(parent) : routing['default'];
   }
 
   /// The ordered chain of [role]: its run-file primary route, then its fallback routes (own list, else the
   /// `default` list when the role inherits its primary route); entries equal to the primary or duplicated are
-  /// dropped, every entry carries [role]. Length 1 means no chain; empty without any route.
+  /// dropped, every entry carries [role]. A role that inherits another role (derive, fix) without an own routing
+  /// entry and without an own list uses the chain of that role. Length 1 means no chain; empty without any route.
   List<RouteSpec> chainFor(String role) {
-    final primary = routing[role] ?? routing['default'];
+    final parent = kInheritedRoutingRoles[role];
+    final own = fallback[role];
+    if (parent != null && !routing.containsKey(role) && own == null) {
+      return [for (final r in chainFor(parent)) _as(role, r)];
+    }
+    final primary = _fileRouteFor(role);
     if (primary == null) return const <RouteSpec>[];
     final List<RouteSpec> extra;
-    final own = fallback[role];
     if (own != null) {
       extra = own;
     } else if (role != 'default' && !routing.containsKey(role)) {
@@ -227,9 +252,9 @@ class RunStageResolver implements StageConfigResolver {
     }
     final seen = <String>{primary.label};
     return [
-      RouteSpec(role: role, providerId: primary.providerId, model: primary.model),
+      _as(role, primary),
       for (final r in extra)
-        if (seen.add(r.label)) RouteSpec(role: role, providerId: r.providerId, model: r.model),
+        if (seen.add(r.label)) _as(role, r),
     ];
   }
 
@@ -299,8 +324,9 @@ class RunStageResolver implements StageConfigResolver {
   /// explicit [route]): the provider key of the route (its route-specific
   /// instance when an exact-route profile sets a watchdog), maxTokens from
   /// the route profile's maxOutputTokens (else the provider-kind default),
-  /// extraBody from the profile for [profileRole] (default: [role]; role
-  /// entry merged over default); throws StateError without a route.
+  /// extraBody from the profile for [profileRole] (default: the inherited
+  /// role of [role] for derive and fix, else [role]; role entry merged over
+  /// default); throws StateError without a route.
   StageConfig configFor(String role, {String? profileRole, int? wp, RouteSpec? route}) {
     final resolved = route ?? routeFor(role, wp: wp);
     if (resolved == null) {
@@ -312,7 +338,7 @@ class RunStageResolver implements StageConfigResolver {
       providerId: providerKeyForRoute(machine, resolved),
       model: resolved.model,
       maxTokens: profile.maxOutputTokens ?? kDefaultMaxTokensByKind[kind] ?? 0,
-      extraBody: profile.extraBodyFor(profileRole ?? role),
+      extraBody: profile.extraBodyFor(profileRole ?? kInheritedRoutingRoles[role] ?? role),
     );
   }
 
@@ -339,9 +365,10 @@ class FixedRoleResolver implements StageConfigResolver {
   /// A route for the next resolved call only (a reroute_wp or a one-shot fallback outside a work package); null uses the routing.
   RouteSpec? callRoute;
 
-  /// The profile role of [stage]: the stage itself for a budget role that is no routing role, else [role].
+  /// The profile role of [stage]: the stage itself for a budget role that is no routing role, else the inherited
+  /// role of [role] (implement for derive and fix), else [role].
   String profileRoleFor(String stage) =>
-      kBudgetRoles.contains(stage) && !kRoutingRoles.contains(stage) ? stage : role;
+      kBudgetRoles.contains(stage) && !kRoutingRoles.contains(stage) ? stage : (kInheritedRoutingRoles[role] ?? role);
 
   @override
   Future<StageConfig> resolve(String stage) async =>
@@ -542,8 +569,10 @@ Map<String, Object?> describeCallError(Object error) {
 /// The usage the provider reported for the failed call [error], or null.
 CallUsage? usageOfError(Object error) => error is AiApiException ? error.usage : null;
 
-/// The FAILED record tail length of [role]: [kImplementFailedRawTailChars] for implement, else [kFailedRawTailChars].
-int failedTailCharsFor(String role) => role == kRescuableStage ? kImplementFailedRawTailChars : kFailedRawTailChars;
+/// The FAILED record tail length of [role]: [kImplementFailedRawTailChars] for implement and fix (fix WPs run
+/// through the same WpExecutor path), else [kFailedRawTailChars].
+int failedTailCharsFor(String role) =>
+    role == kRescuableStage || role == 'fix' ? kImplementFailedRawTailChars : kFailedRawTailChars;
 
 /// The last [maxChars] chars of the raw response of [error], or null.
 String? rawResponseTailOf(Object error, {int maxChars = kFailedRawTailChars}) {
