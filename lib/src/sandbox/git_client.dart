@@ -280,6 +280,12 @@ class GitClient {
     await raw(['worktree', 'prune'], cwd: repoDir);
   }
 
+  /// Moves HEAD of [worktree] (and its branch) hard to [commit] and removes untracked files and folders (ignored files stay).
+  Future<void> resetHard(String worktree, String commit) async {
+    await run(['reset', '--hard', '-q', commit], cwd: worktree);
+    await run(['clean', '-fd'], cwd: worktree);
+  }
+
   /// Stages everything and commits when there are changes; returns whether
   /// a commit was made.
   Future<bool> commitAll(String worktree, String message) async {
@@ -391,6 +397,12 @@ class GitClient {
     final untracked = await untrackedFiles(worktree);
     if (untracked.isEmpty) return stat;
     return '$stat\nuntracked: ${untracked.join(', ')}'.trim();
+  }
+
+  /// The diffstat of the commits [fromRef]..[toRef] in [worktree] (working tree changes ignored).
+  Future<String> diffStatRange(String worktree, String fromRef, {String toRef = 'HEAD'}) async {
+    final stat = await run(['-c', 'core.quotepath=off', 'diff', '--stat', '$fromRef..$toRef'], cwd: worktree);
+    return stat.trim();
   }
 
   /// The unified diff against [baseRef] (capped at [maxChars]) plus a list

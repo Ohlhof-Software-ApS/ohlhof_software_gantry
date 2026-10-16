@@ -7,6 +7,7 @@ import '../engine/run_engine.dart' show computeRunStatus;
 import '../engine/run_state.dart';
 import '../engine/step_context.dart';
 import '../events/run_event.dart';
+import '../sandbox/git_client.dart' show GitClient;
 import '../sandbox/workspace_sandbox.dart';
 import 'implement/implement_step.dart';
 import 'implement/manual_tasks.dart';
@@ -82,6 +83,23 @@ abstract final class ReportBuilder {
       results: results,
       blackboard: ctx.blackboard,
     );
+  }
+
+  /// The per-project diffstat of section 4: committed changes base..HEAD only.
+  static Future<String> projectDiffStat(GitClient git, String projectRoot, String baseCommit) =>
+      git.diffStatRange(projectRoot, baseCommit);
+
+  /// Section 2 lines stating that a review fix round was reverted and why (empty when it was not).
+  static List<String> reviewRevertLines(Map<String, Object?> blackboard) {
+    // The review record lives under ReviewStep.reviewKey ('review').
+    final record = blackboard['review'];
+    if (record is! Map || record['fixRoundReverted'] != true) return const <String>[];
+    final raw = record['fixRevertReason'];
+    final reason = raw is String && raw.trim().isNotEmpty ? raw.trim() : 'reason not recorded';
+    return [
+      '- **Review fix round reverted:** $reason',
+      if (record['reReviewSkipped'] == true) '- Re-review skipped (final gates still red); verdict NOT PASSED.',
+    ];
   }
 
   /// True when [source] looks like a workspace code citation (`project/path:line`).
@@ -328,6 +346,13 @@ abstract final class ReportBuilder {
         sb.writeln('| ${e.key} | $runBranch | ${e.value} |');
       }
     }
+    final revertLines = reviewRevertLines(bb);
+    if (revertLines.isNotEmpty) {
+      sb.writeln();
+      for (final l in revertLines) {
+        sb.writeln(l);
+      }
+    }
 
     // 2a. Decisions
     final decisions = orderDecisions([...run.decisions, ...?plan?.decisions, ...ctx.decisions]);
@@ -433,7 +458,7 @@ abstract final class ReportBuilder {
     } else {
       for (final p in sandbox.projects) {
         try {
-          final stat = (await sandbox.git.diffStat(sandbox.projectRoot(p), sandbox.baseCommit(p))).trim();
+          final stat = (await projectDiffStat(sandbox.git, sandbox.projectRoot(p), sandbox.baseCommit(p))).trim();
           if (stat.isEmpty) {
             sb.writeln('- $p: no changes');
           } else {
