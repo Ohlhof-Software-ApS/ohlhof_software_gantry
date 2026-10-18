@@ -221,11 +221,11 @@ packages:
     dependency: "direct main"
     description:
       path: "."
-      ref: "v0.1.5"
-      resolved-ref: "66f5fd44941e23ce08d0d0bde3fb0540a7cd39e9"
+      ref: "v0.1.6"
+      resolved-ref: "9ed203c0fef7da15379ddb581a5eb776dc74bb7a"
       url: "https://github.com/Ohlhof-Software-ApS/ohlhof_software_ai_core.git"
     source: git
-    version: "0.1.5"
+    version: "0.1.6"
   package_config:
     dependency: transitive
     description:
