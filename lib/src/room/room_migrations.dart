@@ -1,0 +1,156 @@
+import 'package:postgres/postgres.dart';
+
+/// Name of the table that records the applied room schema versions.
+const String kSchemaVersionTable = 'room_schema_migrations';
+
+/// One versioned, append-only migration of the room database.
+class RoomMigration {
+  /// Creates a migration.
+  const RoomMigration({required this.version, required this.name, required this.statements});
+
+  /// Version number (ascending, starting at 1).
+  final int version;
+
+  /// Short human-readable name.
+  final String name;
+
+  /// One SQL statement per entry (the extended protocol runs one statement per execute).
+  final List<String> statements;
+}
+
+/// Every room migration ordered by version; released migrations are never edited, changes are appended.
+const List<RoomMigration> kRoomMigrations = [
+  RoomMigration(
+    version: 1,
+    name: 'initial room schema',
+    statements: [
+      '''
+create table if not exists rooms (
+  id text primary key,
+  kind text not null default 'workspace',
+  workspace text,
+  title text,
+  created timestamptz not null default now()
+)''',
+      '''
+create table if not exists turns (
+  id bigserial primary key,
+  room_id text not null references rooms(id),
+  role text not null,
+  voice text,
+  model text,
+  content text not null,
+  created timestamptz not null default now(),
+  search tsvector generated always as (to_tsvector('simple', coalesce(content, ''))) stored
+)''',
+      'create index if not exists turns_room_id_idx on turns (room_id, id)',
+      'create index if not exists turns_search_idx on turns using gin (search)',
+      '''
+create table if not exists turn_summaries (
+  id bigserial primary key,
+  room_id text not null references rooms(id),
+  turn_id bigint not null unique references turns(id),
+  consensus text,
+  decisions text,
+  status text,
+  open_points text,
+  tags text,
+  created timestamptz,
+  data text not null default '{}',
+  search tsvector generated always as (to_tsvector('simple',
+    coalesce(consensus, '') || ' ' || coalesce(decisions, '') || ' ' || coalesce(status, '') || ' ' ||
+    coalesce(open_points, '') || ' ' || coalesce(tags, ''))) stored
+)''',
+      'create index if not exists turn_summaries_room_idx on turn_summaries (room_id, turn_id)',
+      'create index if not exists turn_summaries_search_idx on turn_summaries using gin (search)',
+      '''
+create table if not exists journal (
+  id bigserial primary key,
+  room_id text not null references rooms(id),
+  day date not null,
+  content text not null,
+  created timestamptz,
+  search tsvector generated always as (to_tsvector('simple', coalesce(content, ''))) stored,
+  unique (room_id, day)
+)''',
+      'create index if not exists journal_search_idx on journal using gin (search)',
+      '''
+create table if not exists artefact_refs (
+  id bigserial primary key,
+  room_id text,
+  turn_id bigint references turns(id),
+  kind text,
+  ref text,
+  content text,
+  created timestamptz,
+  data text not null default '{}'
+)''',
+      'create index if not exists artefact_refs_turn_idx on artefact_refs (turn_id, id)',
+      '''
+create table if not exists actions (
+  id bigserial primary key,
+  room_id text,
+  kind text,
+  argv text,
+  params text,
+  status text not null default 'proposed',
+  proposed_by text,
+  created timestamptz,
+  approved_at timestamptz,
+  executed_at timestamptz,
+  rejected_at timestamptz,
+  exit_code integer,
+  output_tail text,
+  error text,
+  data text not null default '{}'
+)''',
+      '''
+create table if not exists escalation_decisions (
+  id bigserial primary key,
+  escalation_id text not null unique,
+  run_id text,
+  category text,
+  recommendation text,
+  drafted_answer text,
+  final_text text,
+  final_option text,
+  outcome text,
+  created timestamptz,
+  updated timestamptz,
+  data text not null default '{}'
+)''',
+    ],
+  ),
+];
+
+/// Creates the version table when missing and applies every pending migration in version order, each in its own
+/// transaction; returns the versions applied by this call (empty when the schema is current).
+Future<List<int>> applyRoomMigrations(Connection conn) async {
+  await conn.execute(
+    'create table if not exists $kSchemaVersionTable ('
+    'version integer primary key, '
+    'name text not null, '
+    'applied_at timestamptz not null default now())',
+  );
+  final rows = await conn.execute('select version from $kSchemaVersionTable');
+  final applied = <int>{
+    for (final r in rows)
+      if (r[0] is num) (r[0] as num).toInt(),
+  };
+  final pending = [...kRoomMigrations]..sort((a, b) => a.version.compareTo(b.version));
+  final now = <int>[];
+  for (final m in pending) {
+    if (applied.contains(m.version)) continue;
+    await conn.runTx((tx) async {
+      for (final statement in m.statements) {
+        await tx.execute(statement);
+      }
+      await tx.execute(
+        Sql.named('insert into $kSchemaVersionTable (version, name) values (@v, @n) on conflict (version) do nothing'),
+        parameters: {'v': m.version, 'n': m.name},
+      );
+    });
+    now.add(m.version);
+  }
+  return now;
+}
