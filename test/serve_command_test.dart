@@ -24,6 +24,7 @@ void main() {
     machine = '$cfg/machine/machine.yaml';
     File(machine).writeAsStringSync('''
 gantry: 0
+name: serve-test
 home: $home
 providers:
   claude:
