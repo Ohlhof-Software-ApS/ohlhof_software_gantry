@@ -93,7 +93,7 @@ class Condenser {
   /// Size of the verbatim window.
   final int windowTurns;
 
-  /// Runs after each lead answer: condenses pending turns outside the window (one call) and rolls up finished days (one call per day); invoke failures propagate.
+  /// Runs after each lead answer: condenses pending non-failed turns outside the window (one call) and rolls up finished days (one call per day); invoke failures propagate.
   Future<CondenseResult> condenseAfterAnswer(String roomId, {DateTime? now}) async {
     final condensed = await _condense(roomId);
     final days = await _rollUp(roomId, (now ?? DateTime.now()).toUtc());
@@ -113,7 +113,7 @@ class Condenser {
   }
 
   Future<List<int>> _condense(String roomId) async {
-    final turns = await store.listTurns(roomId);
+    final turns = await store.listTurns(roomId, excludeFailed: true);
     if (turns.length <= windowTurns) return const [];
     final outside = turns.sublist(0, turns.length - windowTurns);
     final pending = <int, Turn>{};

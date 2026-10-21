@@ -55,9 +55,19 @@ Every context item starts with a provenance label:
 Before you assert specifics (exact wording, numbers, paths, decisions) that you only know from condensed or journal items, fetch them first: recall(turnId) returns the verbatim turn, open(artefactRef) returns bounded file content.
 Every claim keeps its provenance label.''';
 
-/// [base] with [kLeadMemoryInstructions] appended.
-String leadSystemPrompt(String base) =>
-    base.trim().isEmpty ? kLeadMemoryInstructions : '${base.trimRight()}\n\n$kLeadMemoryInstructions';
+/// The lead system prompt note that run ids and run-folder timestamps are UTC.
+const String kRunFolderUtcNote =
+    'Run ids (yyyy-mm-dd_hhmm prefix) and every timestamp in run folders are UTC; convert with the server time given in your context.';
+
+/// [base] with [kLeadMemoryInstructions] and then [kRunFolderUtcNote] appended (each only when missing).
+String leadSystemPrompt(String base) {
+  final parts = <String>[
+    if (base.trim().isNotEmpty) base.trimRight(),
+    if (!base.contains(kLeadMemoryInstructions)) kLeadMemoryInstructions,
+    if (!base.contains(kRunFolderUtcNote)) kRunFolderUtcNote,
+  ];
+  return parts.join('\n\n');
+}
 
 const Set<String> _kStopWords = {
   'the', 'and', 'for', 'are', 'but', 'not', 'you', 'all', 'any', 'can', 'had', 'her', 'was', 'one', 'our', 'out',
@@ -206,7 +216,7 @@ class ContextAssembler {
 
   final void Function(String message) _log;
 
-  /// The context of a call in [roomId] for a voice with [policy]: full gets M0 (turns before [beforeTurnId] when set) plus M1/M2, summary only M1/M2, none only the prompt, the last lead answer and docs; [docLabels] name the docs (default `[doc N]`).
+  /// The context of a call in [roomId] for a voice with [policy]: full gets M0 (non-failed turns before [beforeTurnId] when set) plus M1/M2, summary only M1/M2, none only the prompt, the last lead answer and docs; [docLabels] name the docs (default `[doc N]`).
   Future<AssembledContext> assemble({
     required String roomId,
     required VoiceMemoryPolicy policy,
@@ -243,7 +253,7 @@ class ContextAssembler {
     final verbatim = <ContextItem>[];
     final windowIds = <int>{};
     if (policy == VoiceMemoryPolicy.full && windowTurns > 0) {
-      for (final t in await store.listTurns(roomId, last: windowTurns, beforeId: beforeTurnId)) {
+      for (final t in await store.listTurns(roomId, last: windowTurns, beforeId: beforeTurnId, excludeFailed: true)) {
         windowIds.add(t.id);
         verbatim.add(ContextItem(label: verbatimLabel(t.id), text: t.content, kind: ContextKind.verbatim));
       }

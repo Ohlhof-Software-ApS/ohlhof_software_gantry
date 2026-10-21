@@ -5,13 +5,15 @@ import 'dart:io';
 import 'package:ohlhof_software_ai_core/call.dart';
 import 'package:ohlhof_software_ai_core/providers.dart' show StructuredProvider;
 import 'package:ohlhof_software_ai_core/schema.dart';
+import 'package:ohlhof_software_ai_core/usage.dart';
 
-import '../engine/ai_wiring.dart' show providerKeyForRoute;
+import '../engine/ai_wiring.dart' show providerKeyForRoute, usageOfError;
 import 'condenser.dart';
 import 'context_assembler.dart';
 import 'escalation_inbox.dart';
 import 'recall_tools.dart';
 import 'room_actions.dart';
+import 'room_debug_log.dart';
 import 'room_models.dart';
 import 'room_store.dart';
 import 'room_tools.dart';
@@ -24,14 +26,26 @@ const int kRoomMaxToolRounds = 4;
 /// Maximum number of tool requests executed per round.
 const int kRoomMaxToolRequestsPerRound = 6;
 
+/// Maximum propose attempts per action kind in one turn (the first try plus one correction).
+const int kRoomMaxProposeAttemptsPerKind = 2;
+
+/// Max chars of the error stored with a failed user turn.
+const int kFailedTurnErrorChars = 500;
+
 /// The provenance rule appended to the input of every voice call.
 const String kRoomProvenanceRule = '''
 ## Provenance rule
 Items labelled [condensed tN] or [journal YYYY-MM-DD] are summaries, not the original words. Phrase knowledge from them as such ("earlier we condensed that ...", "the journal of that day says ...").
 Before you assert a specific (a number, a path, a quote, the wording of a decision) that you only know from a summary, fetch it first: recall(turnId) returns the verbatim turn, open(artefactRef) returns bounded file content. Keep the provenance label with every claim.''';
 
-/// The tool help shown while tools are open.
-const String kRoomToolHelp = '''
+const String _kProposalFeedback =
+    'Each proposal is answered under "Tool results" as "proposed action #id" or "refused" with the reason; you may '
+    'correct a refused proposal once (at most 2 attempts per kind in one turn). Your answer must name exactly the '
+    'actions that were proposed (with their #id) and those that were refused - never claim a proposal that is not '
+    'listed as proposed.';
+
+/// The tool help shown while tools are open (the action part is generated from the action definitions).
+final String kRoomToolHelp = '''
 You may request read-only tools via toolRequests (each {tool, arg}); results come back in the next call under "Tool results". Leave toolRequests empty when you can answer.
 - recall: arg = turn id (e.g. 143) - the verbatim turn
 - open: arg = path, path:line or path:from-to - bounded file content
@@ -40,11 +54,14 @@ You may request read-only tools via toolRequests (each {tool, arg}); results com
 - grep: arg = "pattern [path]" (regular expression, no spaces in the pattern)
 - git_log: arg = "repoPath [file]"; git_show: arg = "repoPath [rev]"; git_diff: arg = "repoPath [from] [to]"
 - run_list: arg empty; run_status, run_escalations, run_review, run_report: arg = run id
-You may only PROPOSE actions via proposedActions (kind answer|validate|run|cancel|merge, runId, project, text, option; for answer put the escalation id into runId; for merge give the runId and, when the workspace has several projects, the project - the repo path comes from workspace.yaml). Frank approves or rejects them; nothing runs without his approval.''';
+${roomActionHelpText()}
+$_kProposalFeedback''';
 
 /// The line shown when tools are closed and the answer is forced.
 const String kRoomForcedFinalLine =
-    'Tools are closed now. Answer now with what you have; any toolRequests are ignored. Say clearly what you could not verify.';
+    'Tools are closed now. Answer now with what you have; any toolRequests are ignored. Proposals in this round are '
+    'still processed but cannot be corrected any more - do not claim their outcome, the server appends the real '
+    'outcome to your answer. Say clearly what you could not verify.';
 
 /// One server-sent event of a room turn.
 class RoomTurnEvent {
@@ -56,6 +73,21 @@ class RoomTurnEvent {
 
   /// The JSON payload of the event.
   final Map<String, Object?> data;
+}
+
+/// The context section with the server date, time and timezone of [nowUtc] plus the UTC instant.
+String serverClockSection(DateTime nowUtc) {
+  final utc = nowUtc.toUtc();
+  final local = utc.toLocal();
+  String two(int n) => n.toString().padLeft(2, '0');
+  String date(DateTime d) => '${d.year.toString().padLeft(4, '0')}-${two(d.month)}-${two(d.day)}';
+  String time(DateTime d) => '${two(d.hour)}:${two(d.minute)}:${two(d.second)}';
+  final offset = local.timeZoneOffset;
+  final sign = offset.isNegative ? '-' : '+';
+  final minutes = offset.inMinutes.abs();
+  final zone = local.timeZoneName.trim();
+  return '## Server clock\nCurrent server time: ${date(local)} ${time(local)}${zone.isEmpty ? '' : ' $zone'} '
+      '(UTC$sign${two(minutes ~/ 60)}:${two(minutes % 60)}); UTC: ${date(utc)}T${time(utc)}Z.';
 }
 
 /// The provider that serves [spec] through [caller]; throws `VoiceUnavailableException` without route or provider.
@@ -74,21 +106,91 @@ StructuredProvider resolveVoiceProvider(VoiceCaller caller, VoiceSpec spec) {
   return provider;
 }
 
-/// A condenser invoke that calls the voice [voiceId] (default condenser) through [caller].
-VoiceInvoke roomVoiceInvoke(VoiceCaller caller, {String voiceId = 'condenser'}) =>
+void _logVoiceCall(
+  RoomDebugLog? log,
+  PriceTable? prices,
+  String voice,
+  String route,
+  int ms, {
+  CallUsage? usage,
+  String error = '',
+}) {
+  if (log == null) return;
+  try {
+    double? cost;
+    if (usage != null) {
+      try {
+        cost = (prices ?? PriceTable.defaults()).costUsd(usage);
+      } catch (_) {
+        cost = null;
+      }
+    }
+    log.add(
+      voiceCallLogLine(
+        voice: voice,
+        route: route,
+        inputTokens: usage?.inputTokens ?? 0,
+        outputTokens: usage?.billableOutputTokens ?? 0,
+        costUsd: cost,
+        ms: ms,
+        error: error,
+      ),
+    );
+  } catch (_) {
+    // Logging never breaks a voice call.
+  }
+}
+
+Future<Map<String, dynamic>> _callVoice({
+  required VoiceCaller caller,
+  required VoiceSpec spec,
+  required StructuredCallPart part,
+  required String input,
+  required List<String> sections,
+  RoomDebugLog? debugLog,
+  PriceTable? prices,
+}) async {
+  final watch = Stopwatch()..start();
+  final route = spec.route?.label ?? '';
+  try {
+    final provider = resolveVoiceProvider(caller, spec);
+    final result = await provider.execute(
+      StructuredRequest(
+        part: part,
+        input: input,
+        model: spec.route!.model,
+        maxTokens: spec.maxTokens,
+        contextSections: sections,
+      ),
+    );
+    _logVoiceCall(debugLog, prices, spec.id, route, watch.elapsedMilliseconds, usage: result.usage);
+    return result.json;
+  } catch (e) {
+    _logVoiceCall(debugLog, prices, spec.id, route, watch.elapsedMilliseconds, usage: usageOfError(e), error: '$e');
+    rethrow;
+  }
+}
+
+/// A condenser invoke that calls the voice [voiceId] (default condenser) through [caller], with the server clock in its context and one [debugLog] line per call.
+VoiceInvoke roomVoiceInvoke(
+  VoiceCaller caller, {
+  String voiceId = 'condenser',
+  DateTime Function()? now,
+  RoomDebugLog? debugLog,
+  PriceTable? prices,
+}) =>
     (StructuredCallPart part, String input, List<String> contextSections) async {
       final spec = caller.config.voice(voiceId);
-      final provider = resolveVoiceProvider(caller, spec);
-      final result = await provider.execute(
-        StructuredRequest(
-          part: part,
-          input: input,
-          model: spec.route!.model,
-          maxTokens: spec.maxTokens,
-          contextSections: contextSections,
-        ),
+      final clock = (now ?? DateTime.now)().toUtc();
+      return _callVoice(
+        caller: caller,
+        spec: spec,
+        part: part,
+        input: input,
+        sections: [...contextSections, serverClockSection(clock)],
+        debugLog: debugLog,
+        prices: prices,
       );
-      return result.json;
     };
 
 class _ToolCall {
@@ -101,9 +203,11 @@ class _ToolCall {
   final bool truncated;
 }
 
+typedef _Proposal = ({String kind, Map<String, String> params});
+
 /// Orchestrates the commando room: turns with layered memory and a bounded tool loop, search, voice state, inbox and approval-gated actions. Knows nothing about HTTP.
 class RoomService {
-  /// Creates the service; every collaborator is injected.
+  /// Creates the service; every collaborator is injected ([debugLog] defaults to a stdout ring buffer, [prices] to the core defaults).
   RoomService({
     required this.store,
     required this.voices,
@@ -115,7 +219,11 @@ class RoomService {
     required this.inbox,
     required this.actions,
     DateTime Function()? now,
-  }) : _now = now ?? _utcNow;
+    RoomDebugLog? debugLog,
+    PriceTable? prices,
+  }) : _now = now ?? _utcNow,
+       debugLog = debugLog ?? RoomDebugLog(),
+       prices = prices ?? PriceTable.defaults();
 
   /// The room store.
   final RoomStore store;
@@ -144,9 +252,17 @@ class RoomService {
   /// The approval-gated actions.
   final RoomActions actions;
 
+  /// The debug log receiving one line per voice call (and turn failures).
+  final RoomDebugLog debugLog;
+
+  /// Prices used for the cost of a voice call in the debug log.
+  final PriceTable prices;
+
   final DateTime Function() _now;
 
   static DateTime _utcNow() => DateTime.now().toUtc();
+
+  static final RegExp _dayPattern = RegExp(r'^\d{4}-\d{2}-\d{2}$');
 
   /// All rooms.
   Future<List<Room>> rooms() => store.listRooms();
@@ -161,11 +277,31 @@ class RoomService {
     return store.ensureRoom(workspace: n);
   }
 
-  /// The newest [limit] turns of [roomId], oldest first.
+  /// The newest [limit] turns of [roomId], oldest first (failed turns included so they can be retried).
   Future<List<Turn>> turns(String roomId, {int limit = 50}) => store.listTurns(roomId, last: limit);
 
   /// The verbatim turn [turnId], or null.
   Future<Turn?> recall(int turnId) => store.turn(turnId);
+
+  /// The tool trace of answer turn [turnId]: tool name, arguments, bounded result and artefact ref per call.
+  Future<List<ArtefactRef>> toolTrace(int turnId) => store.artefactRefsForTurn(turnId);
+
+  /// Bounded content of artefact [ref] inside the configured roots (same rules as the open tool); a blank ref throws ArgumentError.
+  Future<RecallResult> artefact(String ref) async {
+    if (ref.trim().isEmpty) throw ArgumentError('ref must not be empty');
+    return recallTools.open(ref.trim());
+  }
+
+  /// The journal of [roomId] for [day] (`yyyy-mm-dd`), or null when none; a bad day or an unknown room throws ArgumentError.
+  Future<JournalEntry?> journal(String roomId, String day) async {
+    final d = day.trim();
+    final parsed = _dayPattern.hasMatch(d) ? DateTime.tryParse(d) : null;
+    if (parsed == null || dayKey(DateTime.utc(parsed.year, parsed.month, parsed.day)) != d) {
+      throw ArgumentError('day must be yyyy-mm-dd');
+    }
+    if (await store.room(roomId) == null) throw ArgumentError('unknown room $roomId');
+    return store.journalFor(roomId, d);
+  }
 
   /// Full-text search; without [roomId] it spans all rooms.
   Future<List<SearchHit>> search(String query, {String? roomId, int limit = 20}) =>
@@ -213,13 +349,40 @@ class RoomService {
   Stream<RoomTurnEvent> postTurn({required String roomId, required String prompt, String voice = 'lead'}) {
     if (!isKnownVoice(voice)) throw ArgumentError.value(voice, 'voice', 'unknown voice');
     if (prompt.trim().isEmpty) throw ArgumentError.value(prompt, 'prompt', 'must not be empty');
-    return _turn(roomId, prompt.trim(), voice);
+    return _postTurn(roomId, prompt.trim(), voice);
   }
 
-  Stream<RoomTurnEvent> _turn(String roomId, String prompt, String voice) async* {
+  /// Retries the failed user turn [turnId] on [voice], reusing the same turn; throws before streaming for an unknown turn or voice (ArgumentError) or a turn that is not a failed user turn (StateError).
+  Future<Stream<RoomTurnEvent>> retryTurn(int turnId, {String voice = 'lead'}) async {
+    final turn = await store.turn(turnId);
+    if (turn == null) throw ArgumentError('unknown turn $turnId');
+    if (turn.role != TurnRole.user || !turn.isFailed) {
+      throw StateError('turn $turnId is not a failed user turn');
+    }
+    if (!isKnownVoice(voice)) throw ArgumentError.value(voice, 'voice', 'unknown voice');
+    final reset = await store.updateTurnState(turnId, state: TurnState.ok);
+    return _runTurn(reset, voice, retry: true);
+  }
+
+  Stream<RoomTurnEvent> _postTurn(String roomId, String prompt, String voice) async* {
     final user = await store.appendTurn(roomId: roomId, role: TurnRole.user, content: prompt, created: _now());
+    yield* _runTurn(user, voice);
+  }
+
+  static String _cut(String s, int max) => s.length <= max ? s : s.substring(0, max);
+
+  static String _proposalKey(_Proposal p) {
+    final keys = p.params.keys.toList()..sort();
+    return '${p.kind}|${[for (final k in keys) '$k=${p.params[k]}'].join('&')}';
+  }
+
+  Stream<RoomTurnEvent> _runTurn(Turn user, String voice, {bool retry = false}) async* {
+    final roomId = user.roomId;
+    final prompt = user.content;
     var doneId = user.id;
-    yield RoomTurnEvent('started', {'turnId': user.id, 'voice': voice});
+    var answerStored = false;
+    final proposedIds = <int>[];
+    yield RoomTurnEvent('started', {'turnId': user.id, 'voice': voice, if (retry) 'retry': true});
     try {
       final spec = voices.voice(voice);
       final ctx = await _assemble(roomId, spec, prompt, beforeTurnId: user.id);
@@ -232,15 +395,21 @@ class RoomService {
       final sections = ctx.toContextSections();
       final system = _systemFor(spec);
       final calls = <_ToolCall>[];
+      final attemptsByKind = <String, int>{};
+      final seen = <String>{};
+      final outcomes = <String>[];
       var round = 0;
       Map<String, dynamic> json;
       while (true) {
         final forced = round >= kRoomMaxToolRounds;
         json = await _invoke(spec, system, _input(prompt, calls, forced: forced), sections, tools: !forced);
-        if (forced) break;
-        final requests = _requestsOf(json);
-        if (requests.isEmpty) break;
-        round++;
+        final requests = forced ? const <({String tool, String arg})>[] : _requestsOf(json);
+        final proposals = <_Proposal>[
+          for (final p in _proposalsOf(json))
+            if (seen.add(_proposalKey(p))) p,
+        ];
+        if (!forced && requests.isEmpty && proposals.isEmpty) break;
+        if (!forced) round++;
         for (final r in requests.take(kRoomMaxToolRequestsPerRound)) {
           final call = await _runTool(r.tool, r.arg);
           calls.add(call);
@@ -251,34 +420,64 @@ class RoomService {
             'truncated': call.truncated,
           });
         }
+        for (final p in proposals) {
+          final r = await _propose(p, voice, roomId, attemptsByKind);
+          calls.add(r.call);
+          if (r.actionId != null) {
+            proposedIds.add(r.actionId!);
+            outcomes.add('proposed #${r.actionId} ${p.kind}');
+          } else {
+            outcomes.add('refused ${p.kind}: ${r.reason}');
+          }
+          final warning = r.warning;
+          if (warning != null) yield RoomTurnEvent('warning', {'message': warning});
+          yield RoomTurnEvent('tool', {
+            'round': round,
+            'tool': 'propose',
+            'label': r.call.label,
+            'truncated': false,
+            'kind': p.kind,
+            'proposed': r.actionId != null,
+          });
+        }
+        if (forced) break;
       }
-      final answerText = '${json['answer'] ?? ''}'.trim();
+      var answerText = '${json['answer'] ?? ''}'.trim();
+      if (answerText.isEmpty) answerText = '(no answer)';
+      if (outcomes.isNotEmpty) answerText = '$answerText\n\nActions: ${outcomes.join('; ')}';
       final model = spec.route?.model ?? '';
       final answer = await store.appendTurn(
         roomId: roomId,
         role: TurnRole.assistant,
         voice: voice,
         model: model,
-        content: answerText.isEmpty ? '(no answer)' : answerText,
+        content: answerText,
         created: _now(),
       );
+      answerStored = true;
       doneId = answer.id;
-      for (final c in calls) {
-        await store.addArtefactRef(
-          ArtefactRef(roomId: roomId, turnId: answer.id, tool: c.tool, ref: c.label, content: c.text, created: _now()),
-        );
-      }
-      final proposedIds = <int>[];
       final warnings = <String>[];
-      for (final p in _proposalsOf(json)) {
+      for (final c in calls) {
+        final bounded = capOutput(c.text);
         try {
-          final action = await actions.propose(kind: p.kind, params: p.params, proposedBy: voice, roomId: roomId);
-          proposedIds.add(action.id);
+          await store.addArtefactRef(
+            ArtefactRef(
+              roomId: roomId,
+              turnId: answer.id,
+              tool: c.tool,
+              ref: c.label,
+              content: bounded,
+              created: _now(),
+              arguments: c.arg,
+              truncated: c.truncated || bounded.length != c.text.length,
+            ),
+          );
         } catch (e) {
-          warnings.add('proposed action ${p.kind} refused: $e');
+          warnings.add('tool trace ${c.label} of turn ${answer.id} was not stored: $e');
         }
       }
       for (final w in warnings) {
+        debugLog.add('room: $w');
         yield RoomTurnEvent('warning', {'message': w});
       }
       yield RoomTurnEvent('answer', {
@@ -296,12 +495,81 @@ class RoomService {
         } catch (e) {
           failure = 'condenser failed: $e';
         }
-        if (failure != null) yield RoomTurnEvent('warning', {'message': failure});
+        if (failure != null) {
+          debugLog.add('room: $failure');
+          yield RoomTurnEvent('warning', {'message': failure});
+        }
       }
     } catch (e) {
-      yield RoomTurnEvent('error', {'message': '$e'});
+      final msg = '$e';
+      if (answerStored) {
+        debugLog.add('room: turn ${user.id} failed after its answer $doneId was stored: $msg');
+        yield RoomTurnEvent('error', {
+          'message': 'turn ${user.id} failed after the answer was stored: $msg',
+          'turnId': doneId,
+          'retryable': false,
+          'proposedActionIds': proposedIds,
+        });
+      } else {
+        try {
+          await store.updateTurnState(user.id, state: TurnState.failed, error: _cut(msg, kFailedTurnErrorChars));
+        } catch (e2) {
+          debugLog.add('room: marking turn ${user.id} as failed did not work: $e2');
+        }
+        debugLog.add('room: turn ${user.id} failed (voice $voice): ${_cut(msg, kFailedTurnErrorChars)}');
+        yield RoomTurnEvent('error', {
+          'message': 'voice $voice failed: $msg. Retry: POST /room/turns/${user.id}/retry',
+          'turnId': user.id,
+          'retryable': true,
+          'proposedActionIds': proposedIds,
+        });
+      }
     }
     yield RoomTurnEvent('done', {'turnId': doneId});
+  }
+
+  Future<({_ToolCall call, int? actionId, String reason, String? warning})> _propose(
+    _Proposal p,
+    String voice,
+    String roomId,
+    Map<String, int> attemptsByKind,
+  ) async {
+    final kind = p.kind;
+    final args = jsonEncode({'kind': kind, 'params': p.params});
+    final label = '[propose ${kind.isEmpty ? '(no kind)' : kind}]';
+    final attempts = (attemptsByKind[kind] ?? 0) + 1;
+    if (attempts > kRoomMaxProposeAttemptsPerKind) {
+      const reason = 'no further correction allowed in this turn';
+      return (
+        call: _ToolCall(tool: 'propose', arg: args, label: label, text: 'refused ($kind): $reason'),
+        actionId: null,
+        reason: reason,
+        warning: 'proposed action $kind refused: $reason',
+      );
+    }
+    attemptsByKind[kind] = attempts;
+    try {
+      final action = await actions.propose(kind: kind, params: p.params, proposedBy: voice, roomId: roomId);
+      return (
+        call: _ToolCall(
+          tool: 'propose',
+          arg: args,
+          label: label,
+          text: 'proposed action #${action.id} ($kind): ${action.argv.join(' ')}',
+        ),
+        actionId: action.id,
+        reason: '',
+        warning: null,
+      );
+    } catch (e) {
+      final reason = e is RoomActionException ? e.message : 'propose failed: $e';
+      return (
+        call: _ToolCall(tool: 'propose', arg: args, label: label, text: 'refused ($kind): $reason'),
+        actionId: null,
+        reason: reason,
+        warning: 'proposed action $kind refused: $reason',
+      );
+    }
   }
 
   /// The waiting escalations.
@@ -376,7 +644,7 @@ class RoomService {
 
   String _systemFor(VoiceSpec spec) {
     final base = voices.systemPromptFor(spec.id);
-    if (spec.id == 'lead' && !base.contains(kLeadMemoryInstructions)) return leadSystemPrompt(base);
+    if (spec.id == 'lead') return leadSystemPrompt(base);
     return base;
   }
 
@@ -389,17 +657,7 @@ class RoomService {
           itemsType: JsonPropertyType.object,
           objectProperties: {'tool': StringProperty('tool'), 'arg': StringProperty('arg')},
         ),
-      ArrayProperty(
-        'proposedActions',
-        itemsType: JsonPropertyType.object,
-        objectProperties: {
-          'kind': StringProperty('kind'),
-          'runId': StringProperty('runId'),
-          'project': StringProperty('project'),
-          'text': StringProperty('text'),
-          'option': StringProperty('option'),
-        },
-      ),
+      roomProposalProperty(),
     ],
   );
 
@@ -409,19 +667,15 @@ class RoomService {
     String input,
     List<String> sections, {
     required bool tools,
-  }) async {
-    final provider = resolveVoiceProvider(caller, spec);
-    final result = await provider.execute(
-      StructuredRequest(
-        part: _part(system, tools: tools),
-        input: input,
-        model: spec.route!.model,
-        maxTokens: spec.maxTokens,
-        contextSections: sections,
-      ),
-    );
-    return result.json;
-  }
+  }) => _callVoice(
+    caller: caller,
+    spec: spec,
+    part: _part(system, tools: tools),
+    input: input,
+    sections: [...sections, serverClockSection(_now())],
+    debugLog: debugLog,
+    prices: prices,
+  );
 
   String _input(String prompt, List<_ToolCall> calls, {required bool forced}) {
     final sb = StringBuffer()
@@ -431,7 +685,7 @@ class RoomService {
       ..writeln(kRoomProvenanceRule)
       ..writeln()
       ..writeln('## Tools')
-      ..writeln(forced ? kRoomForcedFinalLine : kRoomToolHelp);
+      ..writeln(forced ? '$kRoomForcedFinalLine\n${roomActionHelpText()}' : kRoomToolHelp);
     if (calls.isNotEmpty) {
       sb
         ..writeln()
@@ -456,28 +710,15 @@ class RoomService {
     ];
   }
 
-  static List<({String kind, Map<String, String> params})> _proposalsOf(Map<String, dynamic> json) {
+  static List<_Proposal> _proposalsOf(Map<String, dynamic> json) {
     final raw = json['proposedActions'];
     if (raw is! List) return const [];
-    final out = <({String kind, Map<String, String> params})>[];
+    final out = <_Proposal>[];
     for (final r in raw) {
       if (r is! Map) continue;
-      final kind = '${r['kind'] ?? ''}'.trim();
-      if (kind.isEmpty) continue;
-      final runId = '${r['runId'] ?? ''}'.trim();
-      final project = '${r['project'] ?? ''}'.trim();
-      final text = '${r['text'] ?? ''}'.trim();
-      final option = '${r['option'] ?? ''}'.trim();
-      out.add((
-        kind: kind,
-        params: {
-          if (kind == ActionKind.answer && runId.isNotEmpty) 'escalationId': runId,
-          if (kind != ActionKind.answer && runId.isNotEmpty) 'runId': runId,
-          if (kind == ActionKind.merge && project.isNotEmpty) 'project': project,
-          if (text.isNotEmpty) 'text': text,
-          if (option.isNotEmpty) 'option': option,
-        },
-      ));
+      final p = proposalFromJson(r.map((k, v) => MapEntry('$k', v)));
+      if (p.kind.isEmpty && p.params.isEmpty) continue;
+      out.add(p);
     }
     return out;
   }
@@ -578,7 +819,7 @@ class RoomService {
     String? lastLeadAnswer;
     int? lastLeadTurnId;
     if (spec.memory == VoiceMemoryPolicy.none) {
-      final before = await store.listTurns(roomId, beforeId: beforeTurnId);
+      final before = await store.listTurns(roomId, beforeId: beforeTurnId, excludeFailed: true);
       for (var i = before.length - 1; i >= 0; i--) {
         final t = before[i];
         if (t.role == TurnRole.assistant && t.voice == 'lead') {
