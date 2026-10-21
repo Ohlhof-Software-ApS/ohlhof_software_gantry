@@ -115,6 +115,33 @@ Map<String, dynamic> _answer(String text, {List<Map<String, String>> tools = con
   'proposedActions': <Object>[],
 };
 
+Future<Map<String, dynamic>> _json(Response res) async =>
+    jsonDecode(await res.readAsString()) as Map<String, dynamic>;
+
+Future<String> _waitingEscalation(String home, String runId) async {
+  final folder = await RunFolder.open(home, runId);
+  final escId = '$runId.e1';
+  folder.writeJson(
+    'escalations/$escId.json',
+    Escalation(
+      id: escId,
+      escalationClass: EscalationClass.other,
+      question: 'Continue with the postgres migration?',
+      options: const [
+        EscalationOption(id: 'continue', label: 'Continue'),
+        EscalationOption(id: 'stop', label: 'Stop'),
+      ],
+      recommendation: 'continue',
+      createdAt: DateTime.utc(2025, 1, 1, 12),
+    ).toJson(),
+  );
+  final state = RunState.fresh(runId: runId)
+    ..status = RunStatus.waitingHuman
+    ..waitingEscalationId = escId;
+  folder.writeState(state);
+  return escId;
+}
+
 void main() {
   late Directory tmp;
   late _Fx fx;
@@ -293,5 +320,186 @@ void main() {
     expect((await _call(api.handler, 'GET', '/runs')).statusCode, 200);
     expect((await _call(api.handler, 'GET', '/room/health')).statusCode, 200);
     expect((await _call(api.handler, 'GET', '/room/nope')).statusCode, 404);
+  });
+
+  test('GET /room/search is scoped to one room or spans all rooms', () async {
+    fx.build(const []);
+    final alpha = await fx.store.ensureRoom(workspace: 'alpha');
+    await fx.store.appendTurn(roomId: kGeneralRoomId, role: TurnRole.user, content: 'deploy to hetzner next week');
+    await fx.store.appendTurn(roomId: alpha.id, role: TurnRole.user, content: 'hetzner server sizing');
+    await fx.store.appendTurn(roomId: alpha.id, role: TurnRole.user, content: 'unrelated colours');
+    final h = fx.router.handler;
+
+    final scoped = await _call(h, 'GET', '/room/search?q=hetzner&room=general');
+    expect(scoped.statusCode, 200);
+    final scopedHits = (await _json(scoped))['hits'] as List;
+    expect(scopedHits, hasLength(1));
+    expect({for (final x in scopedHits) (x as Map)['roomId']}, {kGeneralRoomId});
+    expect((scopedHits.single as Map)['text'], contains('hetzner'));
+
+    final all = await _call(h, 'GET', '/room/search?q=hetzner');
+    expect(all.statusCode, 200);
+    final allHits = (await _json(all))['hits'] as List;
+    expect(allHits, hasLength(2));
+    expect({for (final x in allHits) (x as Map)['roomId']}, {kGeneralRoomId, alpha.id});
+
+    final blank = await _call(h, 'GET', '/room/search?q=');
+    expect(blank.statusCode, 200);
+    expect((await _json(blank))['hits'], isEmpty);
+  });
+
+  test('GET /room/voices reports turns since last spoken and the nudge flag at threshold 10', () async {
+    fx.build(const []);
+    await fx.store.appendTurn(roomId: kGeneralRoomId, role: TurnRole.assistant, voice: 'lead', content: 'plan');
+    for (var i = 0; i < 10; i++) {
+      await fx.store.appendTurn(roomId: kGeneralRoomId, role: TurnRole.user, content: 'note $i');
+    }
+    final h = fx.router.handler;
+
+    Future<Map<String, Map<String, dynamic>>> state() async {
+      final res = await _call(h, 'GET', '/room/voices?room=general');
+      expect(res.statusCode, 200);
+      final body = await _json(res);
+      expect(body['room'], kGeneralRoomId);
+      return {
+        for (final v in body['voices'] as List) '${(v as Map)['voiceId']}': Map<String, dynamic>.from(v),
+      };
+    }
+
+    final first = await state();
+    expect(first.keys, containsAll(VoiceConfig.defaultVoiceIds));
+    expect(first['lead']!['turnsSinceLastSpoke'], 10);
+    expect(first['lead']!['everSpoke'], isTrue);
+    expect(first['lead']!['nudge'], isFalse);
+    expect(first['lead']!['available'], isTrue);
+    expect(first['critic']!['everSpoke'], isFalse);
+    expect(first['critic']!['turnsSinceLastSpoke'], 11);
+    expect(first['critic']!['nudge'], isTrue);
+
+    await fx.store.appendTurn(roomId: kGeneralRoomId, role: TurnRole.user, content: 'one more');
+    final second = await state();
+    expect(second['lead']!['turnsSinceLastSpoke'], 11);
+    expect(second['lead']!['nudge'], isTrue);
+  });
+
+  test('GET /room/inbox lists the waiting escalation with its parsed content', () async {
+    fx.build(const []);
+    final escId = await _waitingEscalation(fx.home, runId);
+    final res = await _call(fx.router.handler, 'GET', '/room/inbox');
+    expect(res.statusCode, 200);
+    final items = (await _json(res))['escalations'] as List;
+    expect(items, hasLength(1));
+    final item = items.single as Map;
+    expect(item['id'], escId);
+    expect(item['runId'], runId);
+    expect(item['escalationClass'], EscalationClass.other);
+    expect(item['question'], 'Continue with the postgres migration?');
+    expect(item['recommendation'], 'continue');
+  });
+
+  test('POST /room/inbox/<escId>/draft returns the lead draft and stores it', () async {
+    fx.build([_answer('Take continue: the migration is rehearsed.')]);
+    final escId = await _waitingEscalation(fx.home, runId);
+    final res = await _call(fx.router.handler, 'POST', '/room/inbox/$escId/draft', body: <String, Object?>{});
+    expect(res.statusCode, 200);
+    final body = await _json(res);
+    expect(body['escalationId'], escId);
+    expect(body['draft'], 'Take continue: the migration is rehearsed.');
+    expect(fx.provider.requests, hasLength(1));
+    final record = await fx.store.escalationDecision(escId);
+    expect(record, isNotNull);
+    expect(record!.draftAnswer, 'Take continue: the migration is rehearsed.');
+    expect(record.category, EscalationClass.other);
+    expect(record.recommendation, 'continue');
+
+    final unknown = await _call(fx.router.handler, 'POST', '/room/inbox/$runId.e9/draft', body: <String, Object?>{});
+    expect(unknown.statusCode, 404);
+    expect(fx.provider.requests, hasLength(1));
+  });
+
+  test('POST /room/inbox/<escId>/answer only proposes an answer action and never executes it', () async {
+    fx.build(const []);
+    final escId = await _waitingEscalation(fx.home, runId);
+    final h = fx.router.handler;
+    final res = await _call(h, 'POST', '/room/inbox/$escId/answer', body: {'option': 'continue', 'text': 'go on'});
+    expect(res.statusCode, 200);
+    final action = (await _json(res))['action'] as Map;
+    expect(action['kind'], ActionKind.answer);
+    expect(action['status'], ActionStatus.proposed);
+    expect((action['params'] as Map)['escalationId'], escId);
+    expect((action['params'] as Map)['option'], 'continue');
+    expect(fx.shell.calls, isEmpty);
+    final stored = await fx.store.listActions();
+    expect(stored, hasLength(1));
+    expect(stored.single.status, ActionStatus.proposed);
+    final folder = await RunFolder.open(fx.home, runId);
+    expect(EscalationStore(folder).readAnswer(escId), isNull);
+
+    expect((await _call(h, 'POST', '/room/inbox/$escId/answer', body: <String, Object?>{})).statusCode, 400);
+    expect((await _call(h, 'POST', '/room/inbox/$runId.e9/answer', body: {'text': 'x'})).statusCode, 404);
+    expect(fx.shell.calls, isEmpty);
+  });
+
+  test('POST /room/rooms creates a workspace room idempotently', () async {
+    fx.build(const []);
+    final h = fx.router.handler;
+    final first = await _call(h, 'POST', '/room/rooms', body: {'name': 'alpha'});
+    expect(first.statusCode, 200);
+    final room1 = (await _json(first))['room'] as Map;
+    expect(room1['id'], 'ws-alpha');
+    expect(room1['kind'], RoomKind.workspace);
+    expect(room1['workspace'], 'alpha');
+
+    final second = await _call(h, 'POST', '/room/rooms', body: {'name': 'alpha'});
+    expect(second.statusCode, 200);
+    final room2 = (await _json(second))['room'] as Map;
+    expect(room2['id'], room1['id']);
+    expect(room2['created'], room1['created']);
+
+    final general = await _call(h, 'POST', '/room/rooms', body: {'name': 'general'});
+    expect(((await _json(general))['room'] as Map)['id'], kGeneralRoomId);
+    expect((await _call(h, 'POST', '/room/rooms', body: <String, Object?>{})).statusCode, 400);
+
+    final list = await _call(h, 'GET', '/room/rooms');
+    expect(list.statusCode, 200);
+    final ids = [for (final r in (await _json(list))['rooms'] as List) (r as Map)['id']];
+    expect(ids, unorderedEquals([kGeneralRoomId, 'ws-alpha']));
+  });
+
+  test('GET /room/rooms/<roomId>/turns returns the newest turns oldest first', () async {
+    fx.build(const []);
+    for (final c in ['one', 'two', 'three']) {
+      await fx.store.appendTurn(roomId: kGeneralRoomId, role: TurnRole.user, content: c);
+    }
+    final h = fx.router.handler;
+    final res = await _call(h, 'GET', '/room/rooms/general/turns?limit=2');
+    expect(res.statusCode, 200);
+    final turns = (await _json(res))['turns'] as List;
+    expect([for (final t in turns) (t as Map)['content']], ['two', 'three']);
+    expect((turns.first as Map)['role'], TurnRole.user);
+
+    final all = await _call(h, 'GET', '/room/rooms/general/turns');
+    expect((await _json(all))['turns'] as List, hasLength(3));
+    expect((await _call(h, 'GET', '/room/rooms/ws-missing/turns')).statusCode, 404);
+  });
+
+  test('GET /room/turns/<turnId> returns the verbatim turn or 404', () async {
+    fx.build(const []);
+    final t = await fx.store.appendTurn(
+      roomId: kGeneralRoomId,
+      role: TurnRole.assistant,
+      voice: 'lead',
+      model: 'm',
+      content: 'exact words',
+    );
+    final h = fx.router.handler;
+    final res = await _call(h, 'GET', '/room/turns/${t.id}');
+    expect(res.statusCode, 200);
+    final turn = (await _json(res))['turn'] as Map;
+    expect(turn['id'], t.id);
+    expect(turn['content'], 'exact words');
+    expect(turn['voice'], 'lead');
+    expect((await _call(h, 'GET', '/room/turns/9999')).statusCode, 404);
+    expect((await _call(h, 'GET', '/room/turns/abc')).statusCode, 404);
   });
 }
