@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:ohlhof_software_ai_core/providers.dart' show StructuredProvider;
+import 'package:shelf/shelf.dart' as shelf;
 import 'package:shelf/shelf_io.dart' as shelf_io;
 
 import '../config/machine_config.dart';
@@ -152,11 +153,14 @@ String _parentOf(String path) {
 
 /// Starts the Gantry API plus the /room/* routes in this process and returns the running server. Never calls exit,
 /// never sets exitCode and never watches signals; a short token throws ArgumentError, a bad machine file StateError.
+/// [logRequestLines] adds shelf request logging and [log] receives startup notes such as boot recovery (both off by default).
 Future<StartedServer> startGantryServer(
   ServerConfig config, {
   Spawner? spawner,
   bool startSupervisor = true,
   Map<String, StructuredProvider>? providers,
+  bool logRequestLines = false,
+  void Function(String message)? log,
 }) async {
   final env = config.environment;
   final auth = ServerAuth(config.token, secureCookie: config.secureCookie);
@@ -176,7 +180,10 @@ Future<StartedServer> startGantryServer(
 
   final home = _absolute(config.homeOverride ?? _envValue(env, 'GANTRY_HOME') ?? machine.home, env);
   final queue = RunQueue(home: home, environment: env);
-  await queue.bootRecovery();
+  final recovered = await queue.bootRecovery();
+  if (recovered.isNotEmpty) {
+    log?.call('boot recovery: ${recovered.length} run(s) interrupted: ${recovered.join(', ')}');
+  }
 
   final supervisor = Supervisor(
     queue: queue,
@@ -223,10 +230,13 @@ Future<StartedServer> startGantryServer(
     machineFile: machinePath,
     roomHandler: room.handler,
   );
+  final handler = logRequestLines
+      ? shelf.Pipeline().addMiddleware(shelf.logRequests()).addHandler(api.handler)
+      : api.handler;
 
   final HttpServer server;
   try {
-    server = await shelf_io.serve(api.handler, config.bindAddress, config.port);
+    server = await shelf_io.serve(handler, config.bindAddress, config.port);
   } catch (_) {
     supervisor.stop();
     await store?.close();

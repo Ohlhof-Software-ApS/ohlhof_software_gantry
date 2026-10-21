@@ -1,20 +1,15 @@
-import 'dart:async';
 import 'dart:io';
 
 import 'package:args/args.dart';
-import 'package:ohlhof_software_gantry/gantry.dart';
-import 'package:ohlhof_software_gantry/src/server/api_router.dart';
-import 'package:ohlhof_software_gantry/src/server/auth.dart';
-import 'package:shelf/shelf.dart';
-import 'package:shelf/shelf_io.dart';
+import 'package:ohlhof_software_gantry/src/server/server_start.dart';
 
 String _absolute(String raw) {
   final p = raw.trim();
   return p.startsWith('/') ? p : '${Directory.current.path}/$p';
 }
 
-/// Thin entry point of the Gantry server: machine, home, config root, boot
-/// recovery, supervisor, shelf on PORT (default 8080).
+/// Thin entry point of the Gantry server: resolves config root, machine, home and PORT (default 8080) and starts the
+/// shared `startGantryServer` on 0.0.0.0 (boot recovery, supervisor, API plus room routes).
 Future<void> main(List<String> args) async {
   final parser = ArgParser()
     ..addOption('config-root', help: 'Config root (env GANTRY_CONFIG_ROOT).')
@@ -39,52 +34,45 @@ Future<void> main(List<String> args) async {
 
   final configRoot = _absolute(pick('config-root', 'GANTRY_CONFIG_ROOT') ?? Directory.current.path);
   final machinePath = _absolute(pick('machine', 'GANTRY_MACHINE') ?? '$configRoot/machine/machine.yaml');
-  final issues = <ValidationIssue>[];
-  final map = loadConfigMap(machinePath, issues);
-  final machine = map == null ? null : MachineConfig.fromMap(map, machinePath, issues);
-  if (machine == null || issues.any((i) => i.isError)) {
-    for (final i in issues) {
-      stderr.writeln(i.toLabeledString());
-    }
-    exitCode = 2;
-    return;
-  }
+  final homeRaw = pick('home', 'GANTRY_HOME');
+  final port = int.tryParse(pick('port', 'PORT') ?? '') ?? 8080;
 
-  final ServerAuth auth;
+  final StartedServer started;
   try {
-    auth = ServerAuth(
-      env['GANTRY_SERVER_TOKEN'] ?? '',
-      secureCookie: (env['GANTRY_PUBLIC_URL'] ?? '').trim().startsWith('https://'),
+    started = await startGantryServer(
+      ServerConfig(
+        configRoot: configRoot,
+        machineFile: machinePath,
+        homeOverride: homeRaw == null ? null : _absolute(homeRaw),
+        bindAddress: InternetAddress.anyIPv4.address,
+        port: port,
+        token: env['GANTRY_SERVER_TOKEN'] ?? '',
+        secureCookie: (env['GANTRY_PUBLIC_URL'] ?? '').trim().startsWith('https://'),
+        environment: env,
+      ),
+      logRequestLines: true,
+      log: stdout.writeln,
     );
   } on ArgumentError catch (e) {
     stderr.writeln('refusing to start: ${e.message}');
     exitCode = 78;
     return;
+  } on StateError catch (e) {
+    stderr.writeln(e.message);
+    exitCode = 2;
+    return;
   }
-
-  final home = _absolute(pick('home', 'GANTRY_HOME') ?? machine.home);
-  final queue = RunQueue(home: home);
-  final recovered = await queue.bootRecovery();
-  if (recovered.isNotEmpty) stdout.writeln('boot recovery: ${recovered.length} run(s) interrupted: ${recovered.join(', ')}');
-
-  final supervisor = Supervisor(queue: queue, machine: machine, configRoot: configRoot, machineFile: machinePath)
-    ..start();
-  final api = GantryApi(
-    queue: queue,
-    auth: auth,
-    configRoot: configRoot,
-    supervisor: supervisor,
-    machineFile: machinePath,
+  final server = started.server;
+  stdout.writeln('Gantry server listening on port ${server.port} (config root $configRoot)');
+  stdout.writeln(
+    started.roomStoreAvailable
+        ? 'room store: available'
+        : 'room store: unavailable (${started.roomStoreReason ?? 'unknown reason'})',
   );
-  final handler = Pipeline().addMiddleware(logRequests()).addHandler(api.handler);
-  final port = int.tryParse(pick('port', 'PORT') ?? '') ?? 8080;
-  final server = await serve(handler, InternetAddress.anyIPv4, port);
-  stdout.writeln('Gantry server listening on port ${server.port} (home $home, config root $configRoot)');
 
   try {
     ProcessSignal.sigterm.watch().listen((_) async {
-      supervisor.stop();
-      await server.close();
+      await started.close();
       exit(0);
     });
   } catch (_) {
