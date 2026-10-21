@@ -8,6 +8,8 @@ import 'package:ohlhof_software_ai_core/workspace.dart';
 import 'package:ohlhof_software_gantry/src/room/memory_room_store.dart';
 import 'package:ohlhof_software_gantry/src/room/room_actions.dart';
 import 'package:ohlhof_software_gantry/src/room/room_models.dart';
+import 'package:ohlhof_software_gantry/src/server/supervisor.dart'
+    show resolveGantryBin, isCompiledGantryBinary, kDefaultGantryBin;
 import 'package:test/test.dart';
 
 class _FakeShell extends ShellRunner {
@@ -258,5 +260,61 @@ void main() {
     await injected.approve(_id(a));
     expect(shell.calls.last.$3, repo);
     expect(shell.calls.last.$2, ['merge', '--ff-only', 'gantry/$_runId']);
+  });
+
+  group('GANTRY_BIN default', () {
+    test('unset GANTRY_BIN with a dart executable resolves to gantry via PATH', () {
+      expect(resolveGantryBin(environment: const {}, executable: '/usr/lib/dart/bin/dart'), 'gantry');
+    });
+
+    test('unset GANTRY_BIN with a compiled gantry binary resolves to that path', () {
+      expect(resolveGantryBin(environment: const {}, executable: '/opt/gantry/gantry'), '/opt/gantry/gantry');
+    });
+
+    test('a set GANTRY_BIN wins over the executable', () {
+      expect(
+        resolveGantryBin(environment: const {'GANTRY_BIN': '/custom/bin/gantry-x'}, executable: '/opt/gantry/gantry'),
+        '/custom/bin/gantry-x',
+      );
+    });
+
+    test('a blank GANTRY_BIN behaves like unset', () {
+      expect(resolveGantryBin(environment: const {'GANTRY_BIN': '  '}, executable: '/usr/lib/dart/bin/dart'), 'gantry');
+    });
+
+    test('an explicit bin wins over GANTRY_BIN', () {
+      expect(
+        resolveGantryBin(
+          explicit: '/x/gantry',
+          environment: const {'GANTRY_BIN': '/env/gantry'},
+          executable: '/usr/lib/dart/bin/dart',
+        ),
+        '/x/gantry',
+      );
+    });
+
+    test('isCompiledGantryBinary accepts only a basename of exactly gantry', () {
+      expect(isCompiledGantryBinary('/a/gantry'), isTrue);
+      expect(isCompiledGantryBinary('/a/gantry.exe'), isFalse);
+      expect(isCompiledGantryBinary('/a/dart'), isFalse);
+      expect(isCompiledGantryBinary(''), isFalse);
+      expect(isCompiledGantryBinary('/a/gantry/server'), isFalse);
+    });
+
+    test('the fallback is gantry, never the image path', () {
+      expect(kDefaultGantryBin, 'gantry');
+      expect(kDefaultGantryBin, isNot('/app/bin/gantry'));
+    });
+
+    test('RoomActions takes GANTRY_BIN from its environment', () {
+      final fromEnv = RoomActions(
+        store: MemoryRoomStore(),
+        home: home,
+        configRoot: cfg,
+        shell: shell,
+        environment: const {'GANTRY_BIN': '/env/gantry'},
+      );
+      expect(fromEnv.gantryBin, '/env/gantry');
+    });
   });
 }

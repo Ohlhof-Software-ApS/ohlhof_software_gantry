@@ -9,7 +9,7 @@ import '../engine/escalation.dart';
 import '../events/run_folder.dart';
 import '../sandbox/workspace_sandbox.dart';
 import '../server/run_queue.dart';
-import '../server/supervisor.dart' show kDefaultGantryBin;
+import '../server/supervisor.dart' show resolveGantryBin;
 import 'path_roots.dart';
 import 'room_models.dart';
 import 'room_store.dart';
@@ -70,7 +70,7 @@ class RoomActions {
   /// Machine file passed to the gantry CLI (optional).
   final String? machineFile;
 
-  /// The gantry executable.
+  /// The gantry executable (see `resolveGantryBin`).
   final String gantryBin;
 
   /// Runs the processes (argv, no shell).
@@ -96,12 +96,8 @@ class RoomActions {
     return p;
   }
 
-  static String _bin(String? explicit, Map<String, String> env) {
-    final e = (explicit ?? '').trim();
-    if (e.isNotEmpty) return e;
-    final fromEnv = (env['GANTRY_BIN'] ?? '').trim();
-    return fromEnv.isNotEmpty ? fromEnv : kDefaultGantryBin;
-  }
+  static String _bin(String? explicit, Map<String, String> env) =>
+      resolveGantryBin(explicit: explicit, environment: env);
 
   String _iso() => _now().toUtc().toIso8601String();
 

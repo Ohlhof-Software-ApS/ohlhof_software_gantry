@@ -10,8 +10,36 @@ import '../events/run_event.dart';
 import '../sandbox/toolchain_resolver.dart';
 import 'run_queue.dart';
 
-/// Default path of the gantry executable inside the runtime image.
-const String kDefaultGantryBin = '/app/bin/gantry';
+/// The PATH-resolved fallback name of the gantry executable.
+const String kDefaultGantryBin = 'gantry';
+
+/// True when the last path segment of [executablePath] (split on `/` and `\`) is exactly `gantry`.
+bool isCompiledGantryBinary(String executablePath) {
+  final p = executablePath.trim();
+  if (p.isEmpty) return false;
+  final segments = p.split(RegExp(r'[/\\]'));
+  return segments.last == 'gantry';
+}
+
+/// The gantry executable: [explicit], else `GANTRY_BIN` of [environment], else [executable] (default `Platform.resolvedExecutable`) when it is a compiled gantry binary, else `gantry` via PATH.
+String resolveGantryBin({String? explicit, required Map<String, String> environment, String? executable}) {
+  final e = (explicit ?? '').trim();
+  if (e.isNotEmpty) return e;
+  final fromEnv = (environment['GANTRY_BIN'] ?? '').trim();
+  if (fromEnv.isNotEmpty) return fromEnv;
+  String running;
+  if (executable != null) {
+    running = executable;
+  } else {
+    try {
+      running = Platform.resolvedExecutable;
+    } catch (_) {
+      running = '';
+    }
+  }
+  if (isCompiledGantryBinary(running)) return running.trim();
+  return kDefaultGantryBin;
+}
 
 /// A process the supervisor started.
 class SpawnedProcess {
@@ -135,7 +163,7 @@ class Supervisor {
   /// Machine file passed to every child (optional).
   final String? machineFile;
 
-  /// The gantry executable.
+  /// The gantry executable (see `resolveGantryBin`).
   final String gantryBin;
 
   /// Starts processes.
@@ -166,12 +194,8 @@ class Supervisor {
 
   static void _stderrLog(String m) => stderr.writeln('[gantry-server] $m');
 
-  static String _resolveBin(String? explicit, Map<String, String> env) {
-    final e = (explicit ?? '').trim();
-    if (e.isNotEmpty) return e;
-    final fromEnv = (env['GANTRY_BIN'] ?? '').trim();
-    return fromEnv.isNotEmpty ? fromEnv : kDefaultGantryBin;
-  }
+  static String _resolveBin(String? explicit, Map<String, String> env) =>
+      resolveGantryBin(explicit: explicit, environment: env);
 
   /// Runs executed in parallel.
   int get maxConcurrentRuns => machine.limits.maxConcurrentRuns;
