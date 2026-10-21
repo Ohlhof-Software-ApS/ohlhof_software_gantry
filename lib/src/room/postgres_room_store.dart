@@ -2,6 +2,7 @@ import 'dart:convert';
 
 import 'package:postgres/postgres.dart';
 
+import 'memory_room_store.dart';
 import 'room_migrations.dart';
 import 'room_models.dart';
 import 'room_store.dart';
@@ -64,6 +65,12 @@ class PostgresRoomStore implements RoomStore {
   static String? urlFromEnv(Map<String, String> env) {
     final v = env[kRoomDbUrlEnv]?.trim();
     return v == null || v.isEmpty ? null : v;
+  }
+
+  /// The `to_tsquery` text of [query]: its `MemoryRoomStore.tokenize` tokens joined by ` | `, or null when there is no token.
+  static String? tsQueryOf(String query) {
+    final tokens = MemoryRoomStore.tokenize(query);
+    return tokens.isEmpty ? null : tokens.join(' | ');
   }
 
   /// Opens the database named by [url] and applies the pending migrations; a malformed URL throws ArgumentError
@@ -533,6 +540,8 @@ class PostgresRoomStore implements RoomStore {
     return [for (final r in rows) _decisionFromRow(r)];
   }
 
+  /// Full-text search with OR semantics: the query is tokenized like `MemoryRoomStore.tokenize`, the tokens are
+  /// joined by ` | ` for `to_tsquery('simple', ...)` and hits are ranked by `ts_rank`; no token returns no hits.
   @override
   Future<List<SearchHit>> search(
     String query, {
@@ -540,13 +549,13 @@ class PostgresRoomStore implements RoomStore {
     Set<String> kinds = const {SearchKind.turn, SearchKind.summary, SearchKind.journal},
     int limit = 20,
   }) async {
-    final q = query.trim();
-    if (q.isEmpty || limit <= 0) return <SearchHit>[];
-    final params = <String, Object?>{'q': q, 'limit': limit};
+    final tsq = tsQueryOf(query);
+    if (tsq == null || limit <= 0) return <SearchHit>[];
+    final params = <String, Object?>{'q': tsq, 'limit': limit};
     final roomFilter = roomId == null ? '' : ' and room_id = @room';
     if (roomId != null) params['room'] = roomId;
-    const rank = "ts_rank(search, plainto_tsquery('simple', @q))";
-    const match = "search @@ plainto_tsquery('simple', @q)";
+    const rank = "ts_rank(search, to_tsquery('simple', @q))";
+    const match = "search @@ to_tsquery('simple', @q)";
     final hits = <SearchHit>[];
 
     double rankOf(Object? v) => v is num ? v.toDouble() : 0;

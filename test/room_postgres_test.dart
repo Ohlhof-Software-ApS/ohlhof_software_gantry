@@ -34,6 +34,21 @@ void main() {
     });
   });
 
+  group('tsQueryOf', () {
+    test('joins the tokens with OR', () {
+      expect(PostgresRoomStore.tsQueryOf('Postgres migration!'), 'postgres | migration');
+    });
+
+    test('drops every to_tsquery syntax character', () {
+      expect(PostgresRoomStore.tsQueryOf('a & b | !c'), 'a | b | c');
+    });
+
+    test('blank and punctuation-only queries give null', () {
+      expect(PostgresRoomStore.tsQueryOf('  '), isNull);
+      expect(PostgresRoomStore.tsQueryOf('!!!'), isNull);
+    });
+  });
+
   group(
     'PostgresRoomStore',
     () {
@@ -188,6 +203,15 @@ void main() {
         expect(await store.search(word), hasLength(4));
         expect(await store.search('unrelated$s'), isEmpty);
         expect(await store.search('   '), isEmpty);
+      });
+
+      test('search ORs the query terms and never raises on to_tsquery syntax characters', () async {
+        final s = stamp();
+        final room = await store.ensureRoom(workspace: 'pgtestor-$s');
+        await store.appendTurn(roomId: room.id, role: TurnRole.user, content: 'the postgres rollout $s');
+        final hits = await store.search('unrelated postgres words', roomId: room.id);
+        expect(hits, isNotEmpty);
+        expect(await store.search('& | !', roomId: room.id), isEmpty);
       });
 
       test('actions persist argv, exit code and tail across status changes', () async {

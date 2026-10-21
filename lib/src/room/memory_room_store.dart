@@ -25,7 +25,7 @@ class MemoryRoomStore implements RoomStore {
   int _nextAction = 1;
   int _nextDecision = 1;
 
-  /// Lowercased distinct tokens of [text] in order, split on every run of non-letter, non-digit characters.
+  /// The shared search tokenizer of both room stores: lowercased distinct tokens of [text] in order, split on every run of non-letter, non-digit characters.
   static List<String> tokenize(String text) {
     final seen = <String>{};
     final out = <String>[];
@@ -262,6 +262,7 @@ class MemoryRoomStore implements RoomStore {
     return out;
   }
 
+  /// Full-text search with OR semantics: any shared token matches, ranked by the count of shared tokens (then newest first).
   @override
   Future<List<SearchHit>> search(
     String query, {

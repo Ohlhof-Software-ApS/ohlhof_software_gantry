@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import 'room_models.dart';
 import 'room_store.dart';
 import 'voice_config.dart';
@@ -105,6 +107,8 @@ String renderSummaryText(TurnSummary summary) {
   return lines.join('\n');
 }
 
+void _stderrLog(String message) => stderr.writeln(message);
+
 /// The kinds of a context item.
 abstract final class ContextKind {
   /// A verbatim turn (or the last lead answer).
@@ -181,10 +185,15 @@ class AssembledContext {
   bool containsTurn(int turnId) => verbatim.any((i) => i.label == verbatimLabel(turnId));
 }
 
-/// Assembles the layered context (M0 verbatim, FTS-selected M1/M2, docs) per voice memory policy.
+/// Assembles the layered context (M0 verbatim, M1/M2 selected only through `RoomStore.search`, docs) per voice memory policy.
 class ContextAssembler {
-  /// Creates the assembler over [store].
-  ContextAssembler(this.store, {this.windowTurns = kM0WindowTurns, this.budgetTokens = kDefaultMemoryBudgetTokens});
+  /// Creates the assembler over [store]; [log] receives warnings such as a failed memory search (default stderr).
+  ContextAssembler(
+    this.store, {
+    this.windowTurns = kM0WindowTurns,
+    this.budgetTokens = kDefaultMemoryBudgetTokens,
+    void Function(String message)? log,
+  }) : _log = log ?? _stderrLog;
 
   /// The room store.
   final RoomStore store;
@@ -194,6 +203,8 @@ class ContextAssembler {
 
   /// Token budget of the M1/M2 items.
   final int budgetTokens;
+
+  final void Function(String message) _log;
 
   /// The context of a call in [roomId] for a voice with [policy]: full gets M0 (turns before [beforeTurnId] when set) plus M1/M2, summary only M1/M2, none only the prompt, the last lead answer and docs; [docLabels] name the docs (default `[doc N]`).
   Future<AssembledContext> assemble({
@@ -253,7 +264,7 @@ class ContextAssembler {
       final Object? raw = h.toJson();
       if (raw is Map) return raw.map((k, v) => MapEntry('$k', v));
     } catch (_) {
-      // An unreadable hit is skipped; the local ranking still applies.
+      // An unreadable hit is skipped.
     }
     return const {};
   }
@@ -263,6 +274,18 @@ class ContextAssembler {
   Future<({List<ContextItem> items, int tokens})> _selectMemory(String roomId, String prompt, Set<int> exclude) async {
     final query = buildFtsQuery(prompt);
     if (query.isEmpty) return (items: <ContextItem>[], tokens: 0);
+
+    List<Object> hits;
+    try {
+      hits = List<Object>.of(
+        await store.search(query, roomId: roomId, kinds: {SearchKind.summary, SearchKind.journal}, limit: 50),
+      );
+    } catch (error) {
+      _log('room: memory search failed, no M1/M2 items: $error');
+      return (items: <ContextItem>[], tokens: 0);
+    }
+    if (hits.isEmpty) return (items: <ContextItem>[], tokens: 0);
+
     final summaries = (await store.listSummaries(roomId)).where((s) => !exclude.contains(s.turnId)).toList();
     final journal = await store.listJournal(roomId);
     final byId = {for (final s in summaries) s.id: s};
@@ -271,23 +294,8 @@ class ContextAssembler {
     final journalByDay = {for (final e in journal) e.day.toString(): e};
 
     final candidates = <String, ContextItem>{};
-    void addSummary(TurnSummary s) => candidates.putIfAbsent(
-      's:${s.turnId}',
-      () => ContextItem(label: condensedLabel(s.turnId), text: renderSummaryText(s), kind: ContextKind.condensed),
-    );
-    void addJournal(JournalEntry e) => candidates.putIfAbsent(
-      'j:${e.day}',
-      () => ContextItem(label: journalLabelForKey(e.day.toString()), text: e.content, kind: ContextKind.journal),
-    );
+    void add(ContextItem item) => candidates.putIfAbsent(item.label, () => item);
 
-    List<Object> hits = const [];
-    try {
-      hits = List<Object>.of(
-        await store.search(query, roomId: roomId, kinds: {SearchKind.summary, SearchKind.journal}, limit: 50),
-      );
-    } catch (_) {
-      hits = const [];
-    }
     for (final hit in hits) {
       final j = _hitJson(hit);
       final kind = '${j['kind'] ?? ''}';
@@ -295,34 +303,16 @@ class ContextAssembler {
         final turnId = _int(j['turnId']);
         final ref = _int(j['refId'] ?? j['id']);
         final s = (turnId == null ? null : byTurn[turnId]) ?? (ref == null ? null : (byId[ref] ?? byTurn[ref]));
-        if (s != null) addSummary(s);
+        if (s != null) {
+          add(ContextItem(label: condensedLabel(s.turnId), text: renderSummaryText(s), kind: ContextKind.condensed));
+        }
       } else if (kind == SearchKind.journal) {
         final ref = _int(j['refId'] ?? j['id']);
         final e = journalByDay['${j['day'] ?? ''}'] ?? (ref == null ? null : journalById[ref]);
-        if (e != null) addJournal(e);
+        if (e != null) {
+          add(ContextItem(label: journalLabelForKey(e.day.toString()), text: e.content, kind: ContextKind.journal));
+        }
       }
-    }
-
-    final terms = query.split(' ').toSet();
-    int score(String text) => _tokens(text).toSet().intersection(terms).length;
-    final local = <({int score, int order, void Function() add})>[];
-    var order = 0;
-    for (final s in summaries) {
-      if (candidates.containsKey('s:${s.turnId}')) continue;
-      final sc = score(renderSummaryText(s));
-      if (sc > 0) local.add((score: sc, order: order++, add: () => addSummary(s)));
-    }
-    for (final e in journal) {
-      if (candidates.containsKey('j:${e.day}')) continue;
-      final sc = score(e.content);
-      if (sc > 0) local.add((score: sc, order: order++, add: () => addJournal(e)));
-    }
-    local.sort((a, b) {
-      final c = b.score.compareTo(a.score);
-      return c != 0 ? c : a.order.compareTo(b.order);
-    });
-    for (final l in local) {
-      l.add();
     }
 
     final items = <ContextItem>[];

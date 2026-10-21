@@ -49,6 +49,16 @@ TurnSummary _summary(String roomId, int turnId, String consensus, {DateTime? cre
   },
 );
 
+class _ThrowingStore extends MemoryRoomStore {
+  @override
+  Future<List<SearchHit>> search(
+    String query, {
+    String? roomId,
+    Set<String> kinds = const {SearchKind.turn, SearchKind.summary, SearchKind.journal},
+    int limit = 20,
+  }) async => throw StateError('boom');
+}
+
 void main() {
   late MemoryRoomStore store;
   late String roomId;
@@ -116,19 +126,22 @@ void main() {
   });
 
   test('day roll-up writes a journal for a finished day', () async {
-    final turns = await _turns(store, roomId, 3);
-    final yesterday = DateTime.now().toUtc().subtract(const Duration(days: 1));
+    final now = DateTime.now().toUtc();
+    final clocked = MemoryRoomStore(clock: () => now);
+    final room = (await clocked.ensureRoom()).id;
+    final turns = await _turns(clocked, room, 3);
+    final yesterday = now.subtract(const Duration(days: 1));
     for (final t in turns) {
-      await store.addSummary(_summary(roomId, t.id, 'consensus of ${t.id}', created: yesterday));
+      await clocked.addSummary(_summary(room, t.id, 'consensus of ${t.id}', created: yesterday));
     }
     final fake = FakeProvider('fake', [
       {'journal': 'yesterday we agreed on everything'},
     ]);
-    final result = await Condenser(store, _invoke(fake)).condenseAfterAnswer(roomId, now: DateTime.now().toUtc());
+    final result = await Condenser(clocked, _invoke(fake)).condenseAfterAnswer(room, now: now);
     expect(fake.requests, hasLength(1));
     expect(fake.requests.single.part, isA<JournalPart>());
     expect(result.journalDays, [DateTime.utc(yesterday.year, yesterday.month, yesterday.day)]);
-    final entry = await store.journalFor(roomId, dayKey(yesterday));
+    final entry = await clocked.journalFor(room, dayKey(yesterday));
     expect(entry, isNotNull);
     expect(entry!.content, contains('agreed on everything'));
   });
@@ -146,6 +159,39 @@ void main() {
     expect(sections, matches(RegExp(r'\[journal \d{4}-\d{2}-\d{2}\]')));
     expect(sections, contains('[journal 2026-10-19]'));
     expect(sections, contains(condensedLabel(turns.first.id)));
+  });
+
+  test('a multi-word prompt sharing one term with a stored summary selects it via search', () async {
+    final turns = await _turns(store, roomId, 3);
+    await store.addSummary(_summary(roomId, turns.first.id, 'database choice postgres agreed'));
+    final ctx = await ContextAssembler(store, windowTurns: 1).assemble(
+      roomId: roomId,
+      policy: VoiceMemoryPolicy.full,
+      prompt: 'What is the status of the postgres migration rollout?',
+    );
+    expect(
+      ctx.memory.any((i) => i.label == condensedLabel(turns.first.id) && i.kind == ContextKind.condensed),
+      isTrue,
+    );
+    expect(ctx.memoryTokens, greaterThan(0));
+  });
+
+  test('a failing search yields an empty memory section and one logged warning', () async {
+    final failing = _ThrowingStore();
+    final room = (await failing.ensureRoom()).id;
+    final turns = await _turns(failing, room, 3);
+    await failing.addSummary(_summary(room, turns.first.id, 'database choice postgres agreed'));
+    final logs = <String>[];
+    final ctx = await ContextAssembler(failing, windowTurns: 1, log: logs.add).assemble(
+      roomId: room,
+      policy: VoiceMemoryPolicy.full,
+      prompt: 'What is the status of the postgres migration rollout?',
+    );
+    expect(ctx.memory, isEmpty);
+    expect(ctx.memoryTokens, 0);
+    expect(logs, hasLength(1));
+    expect(logs.single, contains('memory search failed'));
+    expect(ctx.verbatim, hasLength(1));
   });
 
   test('budget cap: selected memory never exceeds the token budget', () async {
