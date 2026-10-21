@@ -3,6 +3,8 @@
 /// search hits. All models are immutable and serialise to plain JSON.
 library;
 
+import 'dart:convert';
+
 final DateTime _epoch = DateTime.fromMillisecondsSinceEpoch(0, isUtc: true);
 
 String _str(Map<String, dynamic> json, String key) {
@@ -27,6 +29,16 @@ int? _intOrNull(Map<String, dynamic> json, String key) {
   return null;
 }
 
+bool _boolOf(Object? v) {
+  if (v is bool) return v;
+  if (v is num) return v != 0;
+  if (v is String) {
+    final s = v.trim().toLowerCase();
+    return s == 'true' || s == '1';
+  }
+  return false;
+}
+
 DateTime? _dateOrNull(Map<String, dynamic> json, String key) {
   final v = json[key];
   if (v is String) {
@@ -45,6 +57,8 @@ List<String> _strings(Map<String, dynamic> json, String key) {
 }
 
 String? _iso(DateTime? d) => d?.toUtc().toIso8601String();
+
+Object? _jsonEncodable(Object? v) => v is DateTime ? v.toUtc().toIso8601String() : '$v';
 
 /// The id of the room that is not bound to a workspace.
 const String kGeneralRoomId = 'general';
@@ -74,6 +88,18 @@ abstract final class TurnRole {
 
   /// Every turn role.
   static const List<String> all = [user, assistant, tool];
+}
+
+/// The states of a turn.
+abstract final class TurnState {
+  /// A normal stored turn.
+  static const String ok = 'ok';
+
+  /// A user turn whose voice call failed (excluded from memory, retryable).
+  static const String failed = 'failed';
+
+  /// Every turn state.
+  static const List<String> all = [ok, failed];
 }
 
 /// The kinds of actions a voice may propose.
@@ -170,7 +196,7 @@ class Room {
 
 /// A verbatim conversation row (M0).
 class Turn {
-  /// Creates a turn; [id] 0 means not stored yet.
+  /// Creates a turn; [id] 0 means not stored yet, [state] defaults to ok.
   const Turn({
     this.id = 0,
     required this.roomId,
@@ -179,6 +205,8 @@ class Turn {
     this.model = '',
     required this.content,
     required this.created,
+    this.state = TurnState.ok,
+    this.error = '',
   });
 
   /// Global, increasing id assigned by the store.
@@ -202,16 +230,43 @@ class Turn {
   /// When the turn was written (UTC).
   final DateTime created;
 
-  /// Parses a turn tolerantly.
-  factory Turn.fromJson(Map<String, dynamic> json) => Turn(
-    id: _int(json, 'id'),
-    roomId: _str(json, 'roomId'),
-    role: _str(json, 'role'),
-    voice: _str(json, 'voice'),
-    model: _str(json, 'model'),
-    content: _str(json, 'content'),
-    created: _date(json, 'created'),
+  /// A `TurnState` value.
+  final String state;
+
+  /// The error of a failed turn ('' when none).
+  final String error;
+
+  /// True when the turn's voice call failed.
+  bool get isFailed => state == TurnState.failed;
+
+  /// A copy with [state] and [error] replaced (null keeps the current value).
+  Turn copyWith({String? state, String? error}) => Turn(
+    id: id,
+    roomId: roomId,
+    role: role,
+    voice: voice,
+    model: model,
+    content: content,
+    created: created,
+    state: state ?? this.state,
+    error: error ?? this.error,
   );
+
+  /// Parses a turn tolerantly; a missing or unknown state becomes ok.
+  factory Turn.fromJson(Map<String, dynamic> json) {
+    final state = _str(json, 'state').trim();
+    return Turn(
+      id: _int(json, 'id'),
+      roomId: _str(json, 'roomId'),
+      role: _str(json, 'role'),
+      voice: _str(json, 'voice'),
+      model: _str(json, 'model'),
+      content: _str(json, 'content'),
+      created: _date(json, 'created'),
+      state: TurnState.all.contains(state) ? state : TurnState.ok,
+      error: _str(json, 'error'),
+    );
+  }
 
   /// JSON representation.
   Map<String, Object?> toJson() => {
@@ -222,6 +277,8 @@ class Turn {
     'model': model,
     'content': content,
     'created': _iso(created),
+    'state': state,
+    'error': error,
   };
 }
 
@@ -341,6 +398,8 @@ class ArtefactRef {
     required this.ref,
     this.content = '',
     required this.created,
+    this.arguments = '',
+    this.truncated = false,
   });
 
   /// Row id assigned by the store.
@@ -364,6 +423,35 @@ class ArtefactRef {
   /// When the reference was stored (UTC).
   final DateTime created;
 
+  /// The tool request argument as the voice sent it ('' when none).
+  final String arguments;
+
+  /// True when the result text was cut by the tool output cap.
+  final bool truncated;
+
+  /// The data column text: [data] plus the `arguments` and `truncated` trace fields, as JSON.
+  static String dataJsonOf(Map<String, Object?> data, {String arguments = '', bool truncated = false}) =>
+      jsonEncode({...data, 'arguments': arguments, 'truncated': truncated}, toEncodable: _jsonEncodable);
+
+  /// The tool arguments and truncated flag read from a data column value; defaults for anything unreadable, never throws.
+  static ({String arguments, bool truncated}) traceFromData(Object? data) {
+    Object? decoded = data;
+    if (data is String) {
+      if (data.trim().isEmpty) return (arguments: '', truncated: false);
+      try {
+        decoded = jsonDecode(data);
+      } catch (_) {
+        return (arguments: '', truncated: false);
+      }
+    }
+    if (decoded is! Map) return (arguments: '', truncated: false);
+    final args = decoded['arguments'];
+    return (arguments: args == null ? '' : '$args', truncated: _boolOf(decoded['truncated']));
+  }
+
+  /// The data column text of this reference (its JSON including the trace fields).
+  String get dataJson => dataJsonOf(toJson(), arguments: arguments, truncated: truncated);
+
   /// Parses an artefact reference tolerantly.
   factory ArtefactRef.fromJson(Map<String, dynamic> json) => ArtefactRef(
     id: _int(json, 'id'),
@@ -373,6 +461,8 @@ class ArtefactRef {
     ref: _str(json, 'ref'),
     content: _str(json, 'content'),
     created: _date(json, 'created'),
+    arguments: _str(json, 'arguments'),
+    truncated: _boolOf(json['truncated']),
   );
 
   /// JSON representation.
@@ -384,6 +474,8 @@ class ArtefactRef {
     'ref': ref,
     'content': content,
     'created': _iso(created),
+    'arguments': arguments,
+    'truncated': truncated,
   };
 }
 

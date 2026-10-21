@@ -81,6 +81,8 @@ class MemoryRoomStore implements RoomStore {
     String model = '',
     required String content,
     DateTime? created,
+    String state = TurnState.ok,
+    String error = '',
   }) async {
     _requireRoom(roomId);
     final turn = Turn(
@@ -91,6 +93,8 @@ class MemoryRoomStore implements RoomStore {
       model: model,
       content: content,
       created: created?.toUtc() ?? _now(),
+      state: state,
+      error: error,
     );
     _turns.add(turn);
     return turn;
@@ -105,16 +109,30 @@ class MemoryRoomStore implements RoomStore {
   }
 
   @override
-  Future<List<Turn>> listTurns(String roomId, {int? last, int? afterId, int? beforeId}) async {
+  Future<List<Turn>> listTurns(String roomId, {int? last, int? afterId, int? beforeId, bool excludeFailed = false}) async {
     final out = [
       for (final t in _turns)
-        if (t.roomId == roomId && (afterId == null || t.id > afterId) && (beforeId == null || t.id < beforeId)) t,
+        if (t.roomId == roomId &&
+            (afterId == null || t.id > afterId) &&
+            (beforeId == null || t.id < beforeId) &&
+            (!excludeFailed || !t.isFailed))
+          t,
     ]..sort((a, b) => a.id.compareTo(b.id));
     if (last != null) {
       if (last <= 0) return <Turn>[];
       if (out.length > last) return out.sublist(out.length - last);
     }
     return out;
+  }
+
+  @override
+  Future<Turn> updateTurnState(int turnId, {required String state, String error = ''}) async {
+    if (!TurnState.all.contains(state)) throw ArgumentError.value(state, 'state', 'unknown turn state');
+    final idx = _turns.indexWhere((t) => t.id == turnId);
+    if (idx < 0) throw RoomStoreException('unknown turn $turnId');
+    final updated = _turns[idx].copyWith(state: state, error: error);
+    _turns[idx] = updated;
+    return updated;
   }
 
   @override
@@ -200,6 +218,8 @@ class MemoryRoomStore implements RoomStore {
       ref: ref.ref,
       content: ref.content,
       created: _isEpoch(ref.created) ? _now() : ref.created.toUtc(),
+      arguments: ref.arguments,
+      truncated: ref.truncated,
     );
     _artefacts.add(stored);
     return stored;

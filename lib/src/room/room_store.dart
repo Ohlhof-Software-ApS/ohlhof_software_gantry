@@ -13,7 +13,7 @@ abstract interface class RoomStore {
   /// All rooms, sorted by created, then id.
   Future<List<Room>> listRooms();
 
-  /// Appends a verbatim turn; throws `RoomStoreException` for an unknown room. Ids are global and increasing.
+  /// Appends a verbatim turn with [state] and [error]; throws `RoomStoreException` for an unknown room. Ids are global and increasing.
   Future<Turn> appendTurn({
     required String roomId,
     required String role,
@@ -21,13 +21,18 @@ abstract interface class RoomStore {
     String model = '',
     required String content,
     DateTime? created,
+    String state = TurnState.ok,
+    String error = '',
   });
 
   /// The turn with [id], or null.
   Future<Turn?> turn(int id);
 
-  /// Turns of [roomId] ascending by id; [afterId] and [beforeId] are exclusive, [last] keeps the newest N.
-  Future<List<Turn>> listTurns(String roomId, {int? last, int? afterId, int? beforeId});
+  /// Turns of [roomId] ascending by id; [afterId] and [beforeId] are exclusive, [excludeFailed] drops failed turns before [last] keeps the newest N.
+  Future<List<Turn>> listTurns(String roomId, {int? last, int? afterId, int? beforeId, bool excludeFailed = false});
+
+  /// Sets state and error of turn [turnId] and returns it; an unknown id throws `RoomStoreException`, an unknown state ArgumentError.
+  Future<Turn> updateTurnState(int turnId, {required String state, String error = ''});
 
   /// Number of turns of [roomId].
   Future<int> countTurns(String roomId);
@@ -50,7 +55,7 @@ abstract interface class RoomStore {
   /// Journal entries of [roomId] ascending by day.
   Future<List<JournalEntry>> listJournal(String roomId);
 
-  /// Stores an artefact reference and assigns its id.
+  /// Stores an artefact reference (with tool arguments and truncated flag) and assigns its id.
   Future<ArtefactRef> addArtefactRef(ArtefactRef ref);
 
   /// The artefact reference with [id], or null.

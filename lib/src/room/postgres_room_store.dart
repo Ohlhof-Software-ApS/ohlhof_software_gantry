@@ -160,15 +160,20 @@ class PostgresRoomStore implements RoomStore {
     created: _time(m['created']) ?? _epoch,
   );
 
-  static Turn _turnFromRow(Map<String, dynamic> m) => Turn(
-    id: _int(m['id']),
-    roomId: '${m['room_id']}',
-    role: '${m['role']}',
-    voice: '${m['voice'] ?? ''}',
-    model: '${m['model'] ?? ''}',
-    content: '${m['content'] ?? ''}',
-    created: _time(m['created']) ?? _epoch,
-  );
+  static Turn _turnFromRow(Map<String, dynamic> m) {
+    final state = '${m['state'] ?? TurnState.ok}'.trim();
+    return Turn(
+      id: _int(m['id']),
+      roomId: '${m['room_id']}',
+      role: '${m['role']}',
+      voice: '${m['voice'] ?? ''}',
+      model: '${m['model'] ?? ''}',
+      content: '${m['content'] ?? ''}',
+      created: _time(m['created']) ?? _epoch,
+      state: TurnState.all.contains(state) ? state : TurnState.ok,
+      error: '${m['error'] ?? ''}',
+    );
+  }
 
   static TurnSummary _summaryFromRow(Map<String, dynamic> m) => TurnSummary.fromJson({
     ..._decode(m['data']),
@@ -186,10 +191,15 @@ class PostgresRoomStore implements RoomStore {
     'created': _iso(m['created']),
   });
 
-  static ArtefactRef _artefactFromRow(Map<String, dynamic> m) => ArtefactRef.fromJson({
-    ..._decode(m['data']),
-    'id': _int(m['id']),
-  });
+  static ArtefactRef _artefactFromRow(Map<String, dynamic> m) {
+    final trace = ArtefactRef.traceFromData(m['data']);
+    return ArtefactRef.fromJson({
+      ..._decode(m['data']),
+      'id': _int(m['id']),
+      'arguments': trace.arguments,
+      'truncated': trace.truncated,
+    });
+  }
 
   static RoomAction _actionFromRow(Map<String, dynamic> m) => RoomAction.fromJson({
     ..._decode(m['data']),
@@ -204,7 +214,7 @@ class PostgresRoomStore implements RoomStore {
     'updated': _iso(m['updated']),
   });
 
-  static const String _turnColumns = 'id, room_id, role, voice, model, content, created';
+  static const String _turnColumns = 'id, room_id, role, voice, model, content, created, state, error';
 
   static const String _journalColumns = "id, room_id, to_char(day, 'YYYY-MM-DD') as day, content, created";
 
@@ -246,11 +256,14 @@ class PostgresRoomStore implements RoomStore {
     String model = '',
     required String content,
     DateTime? created,
+    String state = TurnState.ok,
+    String error = '',
   }) async {
     await _requireRoom(roomId);
     final rows = await _query(
-      'insert into turns (room_id, role, voice, model, content, created) '
-      'values (@room, @role, @voice, @model, @content, cast(@created as timestamptz)) returning $_turnColumns',
+      'insert into turns (room_id, role, voice, model, content, created, state, error) '
+      'values (@room, @role, @voice, @model, @content, cast(@created as timestamptz), @state, @error) '
+      'returning $_turnColumns',
       {
         'room': roomId,
         'role': role,
@@ -258,6 +271,8 @@ class PostgresRoomStore implements RoomStore {
         'model': model,
         'content': content,
         'created': (created ?? _now()).toUtc().toIso8601String(),
+        'state': state,
+        'error': error,
       },
     );
     return _turnFromRow(rows.single);
@@ -270,7 +285,7 @@ class PostgresRoomStore implements RoomStore {
   }
 
   @override
-  Future<List<Turn>> listTurns(String roomId, {int? last, int? afterId, int? beforeId}) async {
+  Future<List<Turn>> listTurns(String roomId, {int? last, int? afterId, int? beforeId, bool excludeFailed = false}) async {
     final where = StringBuffer('room_id = @room');
     final params = <String, Object?>{'room': roomId};
     if (afterId != null) {
@@ -280,6 +295,10 @@ class PostgresRoomStore implements RoomStore {
     if (beforeId != null) {
       where.write(' and id < @before');
       params['before'] = beforeId;
+    }
+    if (excludeFailed) {
+      where.write(' and state <> @failed');
+      params['failed'] = TurnState.failed;
     }
     final String sql;
     if (last != null) {
@@ -291,6 +310,17 @@ class PostgresRoomStore implements RoomStore {
     }
     final rows = await _query(sql, params);
     return [for (final r in rows) _turnFromRow(r)];
+  }
+
+  @override
+  Future<Turn> updateTurnState(int turnId, {required String state, String error = ''}) async {
+    if (!TurnState.all.contains(state)) throw ArgumentError.value(state, 'state', 'unknown turn state');
+    final rows = await _query(
+      'update turns set state = @state, error = @error where id = @id returning $_turnColumns',
+      {'state': state, 'error': error, 'id': turnId},
+    );
+    if (rows.isEmpty) throw RoomStoreException('unknown turn $turnId');
+    return _turnFromRow(rows.single);
   }
 
   @override
@@ -405,7 +435,7 @@ class PostgresRoomStore implements RoomStore {
         'ref': _text(json['ref']),
         'content': _text(json['content']),
         'created': created.toIso8601String(),
-        'data': _encode(json),
+        'data': ArtefactRef.dataJsonOf(json, arguments: ref.arguments, truncated: ref.truncated),
       },
     );
     return _artefactFromRow(rows.single);
