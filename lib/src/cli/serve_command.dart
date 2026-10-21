@@ -64,6 +64,7 @@ class ServeCommand extends GantryCommand {
           environment: Map<String, String>.of(env),
         ),
         providers: cli.providers,
+        roomEnabled: true,
       );
     } on ArgumentError catch (e) {
       err.writeln('refusing to start: ${e.message}');

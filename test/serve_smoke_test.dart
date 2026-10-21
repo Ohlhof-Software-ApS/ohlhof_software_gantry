@@ -56,18 +56,35 @@ void main() {
     expect(jsonDecode(r.body), containsPair('runs', isEmpty));
   });
 
-  test('a room route answers 200 and the store is reported unavailable without ROOM_DB_URL', () async {
+  test('with the default roomEnabled false GET /room/health answers 404 and no store is opened', () async {
     expect(started.roomStoreAvailable, isFalse);
-    expect(started.roomStoreReason, contains('ROOM_DB_URL'));
+    expect(started.store, isNull);
+    expect(started.roomStoreReason, kRoomDisabledReason);
+    final r = await _get(started.baseUri, '/room/health');
+    expect(r.status, 404, reason: r.body);
+  });
+
+  test('with roomEnabled true GET /room/health answers 200', () async {
+    final room = await startGantryServer(config, startSupervisor: false, roomEnabled: true);
+    addTearDown(room.close);
+    final r = await _get(room.baseUri, '/room/health');
+    expect(r.status, 200, reason: r.body);
+  });
+
+  test('a room route answers 200 and the store is reported unavailable without ROOM_DB_URL', () async {
+    final room = await startGantryServer(config, startSupervisor: false, roomEnabled: true);
+    addTearDown(room.close);
+    expect(room.roomStoreAvailable, isFalse);
+    expect(room.roomStoreReason, contains('ROOM_DB_URL'));
     const candidates = ['/room/status', '/room/board', '/room/health', '/room/voices', '/room'];
     final statuses = <String, int>{};
     for (final path in candidates) {
-      final r = await _get(started.baseUri, path);
+      final r = await _get(room.baseUri, path);
       statuses[path] = r.status;
       if (r.status == 200) break;
     }
     expect(statuses.values, contains(200), reason: 'room route statuses: $statuses');
-    final rooms = await _get(started.baseUri, '/room/rooms');
+    final rooms = await _get(room.baseUri, '/room/rooms');
     expect(rooms.status, isNot(200), reason: 'store-backed routes must not serve without a store');
   });
 

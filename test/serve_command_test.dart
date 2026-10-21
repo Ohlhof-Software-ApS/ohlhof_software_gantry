@@ -76,23 +76,29 @@ toolchains:
     expect(hookCalled, isFalse);
   });
 
-  test('starts on port 0, serves 200 from an existing route and stops cleanly', () async {
+  test('starts on port 0, serves 200 from an existing route and the room, and stops cleanly', () async {
     ServeCommand.environmentOverride = {
       'GANTRY_SERVER_TOKEN': _token,
       'HOME': Platform.environment['HOME'] ?? root.path,
       'PATH': Platform.environment['PATH'] ?? '/usr/bin:/bin',
     };
     int? status;
+    int? roomStatus;
     Object? requestError;
     ServeCommand.stopWhen = (started) async {
       final client = HttpClient()..findProxy = (_) => 'DIRECT';
       try {
-        final uri = Uri(scheme: 'http', host: '127.0.0.1', port: started.server.port, path: '/runs');
-        final req = await client.getUrl(uri).timeout(const Duration(seconds: 10));
-        req.headers.set('authorization', 'Bearer $_token');
-        final res = await req.close().timeout(const Duration(seconds: 10));
-        status = res.statusCode;
-        await res.drain<void>();
+        Future<int> get(String path) async {
+          final uri = Uri(scheme: 'http', host: '127.0.0.1', port: started.server.port, path: path);
+          final req = await client.getUrl(uri).timeout(const Duration(seconds: 10));
+          req.headers.set('authorization', 'Bearer $_token');
+          final res = await req.close().timeout(const Duration(seconds: 10));
+          await res.drain<void>();
+          return res.statusCode;
+        }
+
+        status = await get('/runs');
+        roomStatus = await get('/room/health');
       } catch (e) {
         requestError = e;
       } finally {
@@ -115,6 +121,7 @@ toolchains:
     expect(code, 0, reason: err);
     expect(requestError, isNull, reason: err);
     expect(status, 200);
+    expect(roomStatus, 200);
     expect(out, contains('gantry serve listening on http://127.0.0.1:'));
     expect(out, contains('room store: unavailable'));
     expect(out, contains('gantry serve stopped'));

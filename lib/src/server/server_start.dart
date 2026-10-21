@@ -28,7 +28,10 @@ import 'auth.dart';
 import 'run_queue.dart';
 import 'supervisor.dart';
 
-/// Immutable configuration of one in-process Gantry server (API plus commando room).
+/// The room store reason reported when the room is not enabled.
+const String kRoomDisabledReason = 'room disabled';
+
+/// Immutable configuration of one in-process Gantry server (API plus optional commando room).
 class ServerConfig {
   /// Creates the configuration; [port] 0 binds a free port (tests).
   const ServerConfig({
@@ -151,9 +154,11 @@ String _parentOf(String path) {
   return p.substring(0, idx);
 }
 
-/// Starts the Gantry API plus the /room/* routes in this process and returns the running server. Never calls exit,
-/// never sets exitCode and never watches signals; a short token throws ArgumentError, a bad machine file StateError.
-/// [logRequestLines] adds shelf request logging and [log] receives startup notes such as boot recovery (both off by default).
+/// Starts the Gantry API in this process and returns the running server; the /room/* routes (room store, RoomRouter)
+/// are built and mounted only when [roomEnabled] is true - the default false opens no `ROOM_DB_URL` connection and gives
+/// exactly the pre-room route set. Never calls exit, never sets exitCode and never watches signals; a short token throws
+/// ArgumentError, a bad machine file StateError. [logRequestLines] adds shelf request logging and [log] receives startup
+/// notes such as boot recovery (both off by default).
 Future<StartedServer> startGantryServer(
   ServerConfig config, {
   Spawner? spawner,
@@ -161,6 +166,7 @@ Future<StartedServer> startGantryServer(
   Map<String, StructuredProvider>? providers,
   bool logRequestLines = false,
   void Function(String message)? log,
+  bool roomEnabled = false,
 }) async {
   final env = config.environment;
   final auth = ServerAuth(config.token, secureCookie: config.secureCookie);
@@ -197,38 +203,44 @@ Future<StartedServer> startGantryServer(
 
   RoomStore? store;
   String? reason;
-  final url = config.roomDbUrl;
-  if (url == null) {
-    reason = '$kRoomDbUrlEnv not set';
-  } else {
-    try {
-      store = await PostgresRoomStore.connect(url);
-    } catch (error) {
-      store = null;
-      reason = '${error.runtimeType}: ${error is ArgumentError ? error.message : error}';
+  shelf.Handler? roomHandler;
+  if (roomEnabled) {
+    final url = config.roomDbUrl;
+    if (url == null) {
+      reason = '$kRoomDbUrlEnv not set';
+    } else {
+      try {
+        store = await PostgresRoomStore.connect(url);
+      } catch (error) {
+        store = null;
+        reason = '${error.runtimeType}: ${error is ArgumentError ? error.message : error}';
+      }
     }
-  }
 
-  RoomService? service;
-  if (store != null) {
-    service = _buildRoomService(
-      store: store,
-      configRoot: configRoot,
-      home: home,
-      machine: machine,
-      machinePath: machinePath,
-      environment: env,
-      providers: providers,
-    );
+    RoomService? service;
+    if (store != null) {
+      service = _buildRoomService(
+        store: store,
+        configRoot: configRoot,
+        home: home,
+        machine: machine,
+        machinePath: machinePath,
+        environment: env,
+        providers: providers,
+      );
+    }
+    final room = RoomRouter(auth: auth, queue: queue, service: service);
+    roomHandler = room.handler;
+  } else {
+    reason = kRoomDisabledReason;
   }
-  final room = RoomRouter(auth: auth, queue: queue, service: service);
   final api = GantryApi(
     queue: queue,
     auth: auth,
     configRoot: configRoot,
     supervisor: supervisor,
     machineFile: machinePath,
-    roomHandler: room.handler,
+    roomHandler: roomHandler,
   );
   final handler = logRequestLines
       ? shelf.Pipeline().addMiddleware(shelf.logRequests()).addHandler(api.handler)

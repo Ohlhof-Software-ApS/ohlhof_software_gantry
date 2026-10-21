@@ -1,15 +1,16 @@
 import 'dart:io';
 
 import 'package:args/args.dart';
+import 'package:ohlhof_software_gantry/src/server/server_main.dart';
 import 'package:ohlhof_software_gantry/src/server/server_start.dart';
 
-String _absolute(String raw) {
-  final p = raw.trim();
-  return p.startsWith('/') ? p : '${Directory.current.path}/$p';
+String? _opt(ArgResults opts, String name) {
+  final v = opts[name];
+  return v is String ? v : null;
 }
 
-/// Thin entry point of the Gantry server: resolves config root, machine, home and PORT (default 8080) and starts the
-/// shared `startGantryServer` on 0.0.0.0 (boot recovery, supervisor, API plus room routes).
+/// Thin entry point of the Gantry server: parses the options and starts the API and supervisor on 0.0.0.0 via
+/// `startServerMain` (config root, machine, home, PORT default 8080) without /room routes.
 Future<void> main(List<String> args) async {
   final parser = ArgParser()
     ..addOption('config-root', help: 'Config root (env GANTRY_CONFIG_ROOT).')
@@ -24,34 +25,14 @@ Future<void> main(List<String> args) async {
     exitCode = 64;
     return;
   }
-  final env = Platform.environment;
-  String? pick(String option, String envName) {
-    final o = opts[option];
-    if (o is String && o.trim().isNotEmpty) return o.trim();
-    final e = env[envName];
-    return e != null && e.trim().isNotEmpty ? e.trim() : null;
-  }
-
-  final configRoot = _absolute(pick('config-root', 'GANTRY_CONFIG_ROOT') ?? Directory.current.path);
-  final machinePath = _absolute(pick('machine', 'GANTRY_MACHINE') ?? '$configRoot/machine/machine.yaml');
-  final homeRaw = pick('home', 'GANTRY_HOME');
-  final port = int.tryParse(pick('port', 'PORT') ?? '') ?? 8080;
 
   final StartedServer started;
   try {
-    started = await startGantryServer(
-      ServerConfig(
-        configRoot: configRoot,
-        machineFile: machinePath,
-        homeOverride: homeRaw == null ? null : _absolute(homeRaw),
-        bindAddress: InternetAddress.anyIPv4.address,
-        port: port,
-        token: env['GANTRY_SERVER_TOKEN'] ?? '',
-        secureCookie: (env['GANTRY_PUBLIC_URL'] ?? '').trim().startsWith('https://'),
-        environment: env,
-      ),
-      logRequestLines: true,
-      log: stdout.writeln,
+    started = await startServerMain(
+      configRoot: _opt(opts, 'config-root'),
+      machine: _opt(opts, 'machine'),
+      home: _opt(opts, 'home'),
+      port: _opt(opts, 'port'),
     );
   } on ArgumentError catch (e) {
     stderr.writeln('refusing to start: ${e.message}');
@@ -62,13 +43,6 @@ Future<void> main(List<String> args) async {
     exitCode = 2;
     return;
   }
-  final server = started.server;
-  stdout.writeln('Gantry server listening on port ${server.port} (config root $configRoot)');
-  stdout.writeln(
-    started.roomStoreAvailable
-        ? 'room store: available'
-        : 'room store: unavailable (${started.roomStoreReason ?? 'unknown reason'})',
-  );
 
   try {
     ProcessSignal.sigterm.watch().listen((_) async {
