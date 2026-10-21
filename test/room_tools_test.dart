@@ -131,4 +131,66 @@ void main() {
     expect(viaDispatch.text, contains('the room report text'));
     expect((await tools.dispatch({'tool': 'run_status', 'runId': folder.runId})).denied, isTrue);
   });
+
+  group('RunReaders fixture run folder (real layout)', () {
+    test('review.md, REPORT.md, escalations and answers are read where the steps write them', () async {
+      final folder = await RunFolder.create(home: home.path, workspace: 'ws', run: 'r');
+      final escId = '${folder.runId}.e1';
+      folder.writeState(
+        RunState.fresh(runId: folder.runId)
+          ..status = RunStatus.waitingHuman
+          ..waitingEscalationId = escId,
+      );
+      folder.writeText('review.md', '# Review\nREVIEW-MD-MARKER');
+      folder.writeText('REPORT.md', '# Report\nREPORT-MARKER');
+      final store = EscalationStore(folder);
+      store.write(
+        Escalation(
+          id: escId,
+          escalationClass: EscalationClass.other,
+          question: 'Q-MARKER',
+          options: const [EscalationOption(id: 'continue', label: 'Continue')],
+        ),
+      );
+      store.writeAnswer(
+        EscalationAnswer(escalationId: escId, optionId: 'continue', text: 'ANSWER-MARKER', at: DateTime.utc(2025, 1, 1)),
+      );
+      expect(File('${home.path}/runs/${folder.runId}/review.md').existsSync(), isTrue);
+      expect(File('${home.path}/runs/${folder.runId}/escalations/$escId.json').existsSync(), isTrue);
+      expect(File('${home.path}/runs/${folder.runId}/answers/$escId.json').existsSync(), isTrue);
+
+      final readers = RunReaders(home: home.path);
+      final review = await readers.review(folder.runId);
+      expect(review.denied, isFalse);
+      expect(review.text, contains('REVIEW-MD-MARKER'));
+      expect(review.text, contains('review.md'));
+
+      final report = await readers.report(folder.runId);
+      expect(report.text, contains('REPORT-MARKER'));
+
+      final escalations = await readers.escalations(folder.runId);
+      expect(escalations.text, contains(escId));
+      expect(escalations.text, contains('Q-MARKER'));
+      expect(escalations.text, contains('ANSWER-MARKER'));
+      expect(escalations.text, contains('(WAITING)'));
+
+      final list = await readers.escalationsOf(folder.runId);
+      expect(list, hasLength(1));
+      expect(list.single.id, escId);
+    });
+
+    test('a run without review files says so; an unknown run id stays an error', () async {
+      final folder = await RunFolder.create(home: home.path, workspace: 'ws', run: 'r');
+      folder.writeState(RunState.fresh(runId: folder.runId));
+      final readers = RunReaders(home: home.path);
+
+      final review = await readers.review(folder.runId);
+      expect(review.denied, isFalse);
+      expect(review.text, contains('no review yet'));
+
+      final unknown = await readers.review('no-such-run');
+      expect(unknown.denied, isTrue);
+      expect(unknown.text, contains('unknown run'));
+    });
+  });
 }

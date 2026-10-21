@@ -86,23 +86,36 @@ class RunReaders {
     return RoomToolResult.capped('run_escalations', sb.toString());
   }
 
-  /// The recorded review (pretty JSON) plus any `review-*.md` files of the run folder.
+  /// The review.md of the review step, the recorded review (pretty JSON) and any `review-*.md` files of the run folder.
   Future<RoomToolResult> review(String runId) async {
     final error = checkRunId(runId);
     if (error != null) return RoomToolResult.denied('run_review', error);
     final folder = await RunFolder.open(home, runId);
+    final sb = StringBuffer();
+    final md = File('${folder.path}/review.md');
+    if (md.existsSync()) {
+      sb
+        ..writeln('## review.md')
+        ..writeln(md.readAsStringSync());
+    }
     final record = folder.readArtifacts()[ReviewStep.reviewKey];
-    final sb = StringBuffer()..writeln(record == null ? 'no review recorded' : _pretty.convert(record));
+    if (record != null) {
+      if (sb.isNotEmpty) sb.writeln();
+      sb
+        ..writeln('## Recorded review (artifacts.json)')
+        ..writeln(_pretty.convert(record));
+    }
     final files = Directory(folder.path).listSync().whereType<File>().where((f) {
       final name = f.uri.pathSegments.last;
       return name.startsWith('review-') && name.endsWith('.md');
     }).toList()..sort((a, b) => a.path.compareTo(b.path));
     for (final f in files) {
+      if (sb.isNotEmpty) sb.writeln();
       sb
-        ..writeln()
         ..writeln('## ${f.uri.pathSegments.last}')
         ..writeln(f.readAsStringSync());
     }
+    if (sb.isEmpty) return RoomToolResult.capped('run_review', 'no review yet for $runId');
     return RoomToolResult.capped('run_review', sb.toString());
   }
 
