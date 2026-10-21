@@ -363,4 +363,131 @@ void main() {
     expect(MemoryRoomStore.tokenize('Postgres, postgres! Migration-Plan 2026'), ['postgres', 'migration', 'plan', '2026']);
     expect(MemoryRoomStore.tokenize('  '), isEmpty);
   });
+
+  group('turn state and tool trace', () {
+    test('a freshly appended turn is ok with an empty error', () async {
+      await store.ensureRoom();
+      final t = await store.appendTurn(roomId: kGeneralRoomId, role: TurnRole.user, content: 'hi');
+      expect(t.state, TurnState.ok);
+      expect(t.error, '');
+      expect(t.isFailed, isFalse);
+      final back = (await store.turn(t.id))!;
+      expect(back.state, TurnState.ok);
+      expect(back.error, '');
+    });
+
+    test('a failed turn keeps its error, is excluded by excludeFailed and included by default', () async {
+      await store.ensureRoom();
+      final u1 = await store.appendTurn(roomId: kGeneralRoomId, role: TurnRole.user, content: 'first');
+      final a1 = await store.appendTurn(
+        roomId: kGeneralRoomId,
+        role: TurnRole.assistant,
+        voice: 'lead',
+        content: 'answer',
+      );
+      final u2 = await store.appendTurn(roomId: kGeneralRoomId, role: TurnRole.user, content: 'second');
+
+      final updated = await store.updateTurnState(u1.id, state: TurnState.failed, error: 'provider timeout');
+      expect(updated.id, u1.id);
+      expect(updated.state, TurnState.failed);
+      expect(updated.error, 'provider timeout');
+
+      final back = (await store.turn(u1.id))!;
+      expect(back.state, TurnState.failed);
+      expect(back.error, 'provider timeout');
+      expect(back.isFailed, isTrue);
+      expect(back.content, 'first');
+
+      final roundTrip = Turn.fromJson(back.toJson());
+      expect(roundTrip.state, TurnState.failed);
+      expect(roundTrip.error, 'provider timeout');
+
+      expect((await store.listTurns(kGeneralRoomId)).map((t) => t.id), [u1.id, a1.id, u2.id]);
+      expect(
+        (await store.listTurns(kGeneralRoomId, excludeFailed: true)).map((t) => t.id),
+        [a1.id, u2.id],
+      );
+      final lastThree = await store.listTurns(kGeneralRoomId, last: 3, excludeFailed: true);
+      expect(lastThree.map((t) => t.id), [a1.id, u2.id]);
+      expect(lastThree.every((t) => !t.isFailed), isTrue);
+      expect(
+        (await store.listTurns(kGeneralRoomId, last: 1, excludeFailed: true)).map((t) => t.id),
+        [u2.id],
+      );
+    });
+
+    test('retry sets the same turn back to ok and clears its error without appending', () async {
+      await store.ensureRoom();
+      final u1 = await store.appendTurn(roomId: kGeneralRoomId, role: TurnRole.user, content: 'first');
+      await store.appendTurn(roomId: kGeneralRoomId, role: TurnRole.assistant, voice: 'lead', content: 'a');
+      await store.updateTurnState(u1.id, state: TurnState.failed, error: 'provider timeout');
+      final before = await store.countTurns(kGeneralRoomId);
+
+      final retried = await store.updateTurnState(u1.id, state: TurnState.ok);
+      expect(retried.id, u1.id);
+      expect(retried.state, TurnState.ok);
+      expect(retried.error, '');
+      final back = (await store.turn(u1.id))!;
+      expect(back.state, TurnState.ok);
+      expect(back.error, '');
+      expect(await store.countTurns(kGeneralRoomId), before);
+      expect(
+        (await store.listTurns(kGeneralRoomId, excludeFailed: true)).map((t) => t.id),
+        contains(u1.id),
+      );
+    });
+
+    test('updating an unknown turn throws RoomStoreException, an unknown state ArgumentError', () async {
+      await store.ensureRoom();
+      await expectLater(
+        store.updateTurnState(4242, state: TurnState.failed, error: 'x'),
+        throwsA(isA<RoomStoreException>()),
+      );
+      final t = await store.appendTurn(roomId: kGeneralRoomId, role: TurnRole.user, content: 'x');
+      await expectLater(store.updateTurnState(t.id, state: 'weird'), throwsArgumentError);
+    });
+
+    test('tool trace: arguments and truncated survive the round trip, defaults are empty and false', () async {
+      await store.ensureRoom();
+      final answer = await store.appendTurn(
+        roomId: kGeneralRoomId,
+        role: TurnRole.assistant,
+        voice: 'lead',
+        content: 'answer',
+      );
+      final withTrace = await store.addArtefactRef(ArtefactRef(
+        roomId: kGeneralRoomId,
+        turnId: answer.id,
+        tool: 'read',
+        ref: '[artefact lib/x.dart:10]',
+        content: '10: bounded content',
+        created: _epoch,
+        arguments: 'lib/x.dart:10',
+        truncated: true,
+      ));
+      final plain = await store.addArtefactRef(ArtefactRef(
+        roomId: kGeneralRoomId,
+        turnId: answer.id,
+        tool: 'run_list',
+        ref: '[artefact run_list]',
+        content: 'no runs',
+        created: _epoch,
+      ));
+
+      final refs = await store.artefactRefsForTurn(answer.id);
+      expect(refs.map((r) => r.id), [withTrace.id, plain.id]);
+      final first = refs.first;
+      expect(first.tool, 'read');
+      expect(first.ref, '[artefact lib/x.dart:10]');
+      expect(first.content, '10: bounded content');
+      expect(first.arguments, 'lib/x.dart:10');
+      expect(first.truncated, isTrue);
+      expect(refs.last.arguments, '');
+      expect(refs.last.truncated, isFalse);
+
+      final json = ArtefactRef.fromJson(first.toJson());
+      expect(json.arguments, 'lib/x.dart:10');
+      expect(json.truncated, isTrue);
+    });
+  });
 }

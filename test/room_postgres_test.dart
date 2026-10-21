@@ -3,10 +3,20 @@ import 'dart:io';
 import 'package:ohlhof_software_gantry/src/room/postgres_room_store.dart';
 import 'package:ohlhof_software_gantry/src/room/room_migrations.dart';
 import 'package:ohlhof_software_gantry/src/room/room_models.dart';
+import 'package:postgres/postgres.dart';
 import 'package:test/test.dart';
 
+/// The only environment variable the Postgres integration tests read their database URL from.
+const _testDbEnv = 'ROOM_TEST_DB_URL';
+
+/// The trimmed `ROOM_TEST_DB_URL` of the process environment, or null when missing or empty.
+String? _testDbUrl() {
+  final v = Platform.environment[_testDbEnv]?.trim();
+  return v == null || v.isEmpty ? null : v;
+}
+
 void main() {
-  final url = PostgresRoomStore.urlFromEnv(Platform.environment);
+  final url = _testDbUrl();
 
   group('connection string', () {
     test('urlFromEnv returns null for a missing or empty value and trims', () {
@@ -53,9 +63,39 @@ void main() {
     'PostgresRoomStore',
     () {
       late PostgresRoomStore store;
+      final createdRooms = <String>[];
+      final createdEscalations = <String>[];
 
       setUpAll(() async {
         store = await PostgresRoomStore.connect(url!);
+      });
+
+      tearDown(() async {
+        final conn = store.connection;
+        Future<void> run(String sql, Map<String, Object?> params) async {
+          await conn.execute(Sql.named(sql), parameters: params);
+        }
+
+        for (final r in createdRooms.reversed) {
+          final p = {'r': r};
+          await run(
+            'delete from artefact_refs where room_id = @r or turn_id in (select id from turns where room_id = @r)',
+            p,
+          );
+          await run(
+            'delete from turn_summaries where room_id = @r or turn_id in (select id from turns where room_id = @r)',
+            p,
+          );
+          await run('delete from journal where room_id = @r', p);
+          await run('delete from actions where room_id = @r', p);
+          await run('delete from turns where room_id = @r', p);
+          await run('delete from rooms where id = @r', p);
+        }
+        for (final e in createdEscalations) {
+          await run('delete from escalation_decisions where escalation_id = @e', {'e': e});
+        }
+        createdRooms.clear();
+        createdEscalations.clear();
       });
 
       tearDownAll(() async {
@@ -64,11 +104,18 @@ void main() {
 
       String stamp() => '${DateTime.now().microsecondsSinceEpoch}';
 
+      Future<Room> room(String workspace) async {
+        final r = await store.ensureRoom(workspace: workspace);
+        if (!createdRooms.contains(r.id)) createdRooms.add(r.id);
+        return r;
+      }
+
       test('migrations are recorded, idempotent and create tables plus GIN indexes', () async {
         expect(await applyRoomMigrations(store.connection), isEmpty);
         final versions = await store.connection.execute('select version from $kSchemaVersionTable');
         final applied = {for (final r in versions) (r[0] as num).toInt()};
         expect(applied, containsAll([for (final m in kRoomMigrations) m.version]));
+        expect(applied, contains(2));
 
         final tables = await store.connection.execute(
           'select table_name from information_schema.tables where table_schema = current_schema()',
@@ -91,22 +138,25 @@ void main() {
 
       test('rooms and turns round-trip with last-N ordering', () async {
         final s = stamp();
-        final room = await store.ensureRoom(workspace: 'pgtest-$s');
-        expect(room.id, Room.idFor('pgtest-$s'));
-        expect((await store.ensureRoom(workspace: 'pgtest-$s')).id, room.id);
-        expect((await store.room(room.id))!.workspace, 'pgtest-$s');
+        final ws = 'gantrytest-$s';
+        final r = await room(ws);
+        expect(r.id, Room.idFor(ws));
+        expect((await store.ensureRoom(workspace: ws)).id, r.id);
+        expect((await store.room(r.id))!.workspace, ws);
+        final generalExisted = await store.room(kGeneralRoomId) != null;
         final general = await store.ensureRoom();
+        if (!generalExisted) createdRooms.add(kGeneralRoomId);
         expect(general.id, kGeneralRoomId);
 
-        final t1 = await store.appendTurn(roomId: room.id, role: TurnRole.user, content: 'first $s');
+        final t1 = await store.appendTurn(roomId: r.id, role: TurnRole.user, content: 'first $s');
         final t2 = await store.appendTurn(
-          roomId: room.id,
+          roomId: r.id,
           role: TurnRole.assistant,
           voice: 'lead',
           model: 'claude:opus',
           content: 'second $s',
         );
-        final t3 = await store.appendTurn(roomId: room.id, role: TurnRole.user, content: 'third $s');
+        final t3 = await store.appendTurn(roomId: r.id, role: TurnRole.user, content: 'third $s');
         expect(t2.id, greaterThan(t1.id));
 
         final fetched = (await store.turn(t2.id))!;
@@ -114,25 +164,25 @@ void main() {
         expect(fetched.model, 'claude:opus');
         expect(fetched.role, TurnRole.assistant);
         expect(fetched.content, 'second $s');
-        expect(fetched.roomId, room.id);
+        expect(fetched.roomId, r.id);
 
-        final last = await store.listTurns(room.id, last: 2);
+        final last = await store.listTurns(r.id, last: 2);
         expect([for (final t in last) t.id], [t2.id, t3.id]);
-        expect(await store.countTurns(room.id), 3);
-        expect(
-          () => store.appendTurn(roomId: 'missing-$s', role: TurnRole.user, content: 'x'),
+        expect(await store.countTurns(r.id), 3);
+        await expectLater(
+          store.appendTurn(roomId: 'missing-$s', role: TurnRole.user, content: 'x'),
           throwsA(isA<RoomStoreException>()),
         );
       });
 
       test('summary, journal, artefact ref and escalation decision round-trip', () async {
         final s = stamp();
-        final room = await store.ensureRoom(workspace: 'pgtest-$s');
-        final turn = await store.appendTurn(roomId: room.id, role: TurnRole.user, content: 'turn $s');
+        final r = await room('gantrytest-$s');
+        final turn = await store.appendTurn(roomId: r.id, role: TurnRole.user, content: 'turn $s');
 
         await store.addSummary(
           TurnSummary.fromJson({
-            'roomId': room.id,
+            'roomId': r.id,
             'turnId': turn.id,
             'consensus': 'agreed $s',
             'decisions': ['use postgres'],
@@ -145,17 +195,17 @@ void main() {
         expect(summary, isNotNull);
         expect(summary!.turnId, turn.id);
         expect(summary.decisions, ['use postgres']);
-        expect(await store.listSummaries(room.id), hasLength(1));
+        expect(await store.listSummaries(r.id), hasLength(1));
 
-        await store.upsertJournal(roomId: room.id, day: '2026-10-19', content: 'old');
-        await store.upsertJournal(roomId: room.id, day: '2026-10-19', content: 'new');
-        final journal = await store.listJournal(room.id);
+        await store.upsertJournal(roomId: r.id, day: '2026-10-19', content: 'old');
+        await store.upsertJournal(roomId: r.id, day: '2026-10-19', content: 'new');
+        final journal = await store.listJournal(r.id);
         expect(journal, hasLength(1));
-        expect((await store.journalFor(room.id, '2026-10-19'))!.content, 'new');
+        expect((await store.journalFor(r.id, '2026-10-19'))!.content, 'new');
 
         await store.addArtefactRef(
           ArtefactRef.fromJson({
-            'roomId': room.id,
+            'roomId': r.id,
             'turnId': turn.id,
             'tool': 'read',
             'ref': 'pkg/lib/a.dart:1',
@@ -166,11 +216,12 @@ void main() {
         expect(refs, hasLength(1));
         expect(refs.single.tool, 'read');
 
-        final escalationId = 'run-$s.e1';
+        final escalationId = 'gantrytest-run-$s.e1';
+        createdEscalations.add(escalationId);
         final first = await store.saveEscalationDecision(
           EscalationDecision.fromJson({
             'escalationId': escalationId,
-            'runId': 'run-$s',
+            'runId': 'gantrytest-run-$s',
             'category': 'other',
             'recommendation': 'yes',
             'draftAnswer': 'draft',
@@ -188,8 +239,8 @@ void main() {
       test('full-text search finds turns, summaries and journal and honours the room filter', () async {
         final s = stamp();
         final word = 'zebra$s';
-        final roomA = await store.ensureRoom(workspace: 'pgtest-$s');
-        final roomB = await store.ensureRoom(workspace: 'pgtestb-$s');
+        final roomA = await room('gantrytest-a-$s');
+        final roomB = await room('gantrytest-b-$s');
         final turn = await store.appendTurn(roomId: roomA.id, role: TurnRole.user, content: 'talk about $word');
         await store.addSummary(
           TurnSummary.fromJson({'roomId': roomA.id, 'turnId': turn.id, 'consensus': 'the $word plan'}),
@@ -207,19 +258,19 @@ void main() {
 
       test('search ORs the query terms and never raises on to_tsquery syntax characters', () async {
         final s = stamp();
-        final room = await store.ensureRoom(workspace: 'pgtestor-$s');
-        await store.appendTurn(roomId: room.id, role: TurnRole.user, content: 'the postgres rollout $s');
-        final hits = await store.search('unrelated postgres words', roomId: room.id);
+        final r = await room('gantrytest-or-$s');
+        await store.appendTurn(roomId: r.id, role: TurnRole.user, content: 'the postgres rollout $s');
+        final hits = await store.search('unrelated postgres words', roomId: r.id);
         expect(hits, isNotEmpty);
-        expect(await store.search('& | !', roomId: room.id), isEmpty);
+        expect(await store.search('& | !', roomId: r.id), isEmpty);
       });
 
       test('actions persist argv, exit code and tail across status changes', () async {
         final s = stamp();
-        final room = await store.ensureRoom(workspace: 'pgtest-$s');
+        final r = await room('gantrytest-$s');
         final proposed = await store.saveAction(
           RoomAction(
-            roomId: room.id,
+            roomId: r.id,
             kind: ActionKind.run,
             argv: const ['gantry', 'run', 'x.run.yaml'],
             proposedAt: DateTime.now().toUtc(),
@@ -245,7 +296,7 @@ void main() {
 
         final rejected = await store.saveAction(
           RoomAction(
-            roomId: room.id,
+            roomId: r.id,
             kind: ActionKind.cancel,
             argv: const ['gantry', 'cancel', 'r1'],
             status: ActionStatus.rejected,
@@ -253,16 +304,95 @@ void main() {
           ),
         );
         expect((await store.action(rejected.id))!.status, ActionStatus.rejected);
-        expect(await store.listActions(roomId: room.id, status: ActionStatus.rejected), hasLength(1));
-        expect(
-          () => store.saveAction(rejected.copyWith(id: 999999999999)),
+        expect(await store.listActions(roomId: r.id, status: ActionStatus.rejected), hasLength(1));
+        await expectLater(
+          store.saveAction(rejected.copyWith(id: 999999999999)),
           throwsA(isA<RoomStoreException>()),
         );
       });
+
+      test('failed turns: state and error persist, excludeFailed filters, retry reuses the turn', () async {
+        final s = stamp();
+        final r = await room('gantrytest-failed-$s');
+        final u1 = await store.appendTurn(roomId: r.id, role: TurnRole.user, content: 'first $s');
+        expect(u1.state, TurnState.ok);
+        expect(u1.error, '');
+        final a1 = await store.appendTurn(roomId: r.id, role: TurnRole.assistant, voice: 'lead', content: 'a $s');
+        final u2 = await store.appendTurn(roomId: r.id, role: TurnRole.user, content: 'second $s');
+
+        final failed = await store.updateTurnState(u1.id, state: TurnState.failed, error: 'provider timeout');
+        expect(failed.id, u1.id);
+        expect(failed.state, TurnState.failed);
+        expect(failed.error, 'provider timeout');
+        final back = (await store.turn(u1.id))!;
+        expect(back.state, TurnState.failed);
+        expect(back.error, 'provider timeout');
+
+        expect([for (final t in await store.listTurns(r.id)) t.id], [u1.id, a1.id, u2.id]);
+        expect([for (final t in await store.listTurns(r.id, excludeFailed: true)) t.id], [a1.id, u2.id]);
+        expect(
+          [for (final t in await store.listTurns(r.id, last: 3, excludeFailed: true)) t.id],
+          [a1.id, u2.id],
+        );
+        expect(
+          [for (final t in await store.listTurns(r.id, last: 1, excludeFailed: true)) t.id],
+          [u2.id],
+        );
+
+        final before = await store.countTurns(r.id);
+        final retried = await store.updateTurnState(u1.id, state: TurnState.ok);
+        expect(retried.id, u1.id);
+        expect(retried.state, TurnState.ok);
+        expect(retried.error, '');
+        expect(await store.countTurns(r.id), before);
+
+        await expectLater(
+          store.updateTurnState(999999999999, state: TurnState.failed, error: 'x'),
+          throwsA(isA<RoomStoreException>()),
+        );
+      });
+
+      test('tool trace: arguments and truncated survive the round trip, defaults are empty and false', () async {
+        final s = stamp();
+        final r = await room('gantrytest-trace-$s');
+        final answer = await store.appendTurn(roomId: r.id, role: TurnRole.assistant, voice: 'lead', content: 'a $s');
+        final withTrace = await store.addArtefactRef(
+          ArtefactRef(
+            roomId: r.id,
+            turnId: answer.id,
+            tool: 'read',
+            ref: '[artefact lib/x.dart:10]',
+            content: '10: bounded content',
+            created: DateTime.now().toUtc(),
+            arguments: 'lib/x.dart:10',
+            truncated: true,
+          ),
+        );
+        final plain = await store.addArtefactRef(
+          ArtefactRef(
+            roomId: r.id,
+            turnId: answer.id,
+            tool: 'run_list',
+            ref: '[artefact run_list]',
+            content: 'no runs',
+            created: DateTime.now().toUtc(),
+          ),
+        );
+        expect(withTrace.arguments, 'lib/x.dart:10');
+        expect(withTrace.truncated, isTrue);
+
+        final refs = await store.artefactRefsForTurn(answer.id);
+        expect([for (final x in refs) x.id], [withTrace.id, plain.id]);
+        expect(refs.first.tool, 'read');
+        expect(refs.first.ref, '[artefact lib/x.dart:10]');
+        expect(refs.first.content, '10: bounded content');
+        expect(refs.first.arguments, 'lib/x.dart:10');
+        expect(refs.first.truncated, isTrue);
+        expect(refs.last.arguments, '');
+        expect(refs.last.truncated, isFalse);
+        expect((await store.artefactRef(withTrace.id))!.truncated, isTrue);
+      });
     },
-    skip: url == null
-        ? 'ROOM_DB_URL is not set: Postgres integration tests skipped '
-              '(set ROOM_DB_URL to a separate database such as gantry_room to run them)'
-        : false,
+    skip: url == null ? 'set $_testDbEnv to run the Postgres room store integration tests' : false,
   );
 }
