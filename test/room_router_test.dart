@@ -154,6 +154,60 @@ void main() {
     expect(turns.last.content, 'hello Frank');
   });
 
+  test('lead context carries FTS-selected condensed and journal items matching the prompt', () async {
+    fx.build([_answer('noted')]);
+    await fx.store.addSummary(TurnSummary(
+      roomId: kGeneralRoomId,
+      turnId: 87,
+      consensus: 'postgres migration uses versioned sql files',
+      created: DateTime.utc(2025, 1, 1),
+    ));
+    await fx.store.addSummary(TurnSummary(
+      roomId: kGeneralRoomId,
+      turnId: 5,
+      consensus: 'frontend colours stay blue',
+      created: DateTime.utc(2025, 1, 1),
+    ));
+    await fx.store.upsertJournal(roomId: kGeneralRoomId, day: '2025-01-01', content: 'postgres migration rehearsal planned');
+    final res = await _call(
+      fx.router.handler,
+      'POST',
+      '/room/rooms/general/turns',
+      body: {'prompt': 'what about the postgres migration plan'},
+    );
+    expect(_events(await res.readAsString()).last, 'done');
+    final sections = fx.provider.requests.first.contextSections;
+    final condensed = sections.where((s) => s.startsWith('[condensed t87]')).toList();
+    expect(condensed, hasLength(1));
+    expect(condensed.single, contains('postgres'));
+    expect(sections.any((s) => s.startsWith('[journal 2025-01-01]')), isTrue);
+    expect(sections.any((s) => s.startsWith('[condensed t5]')), isFalse);
+    expect(sections.any((s) => s.contains('what about the postgres migration plan')), isFalse);
+  });
+
+  test('critic context has no earlier user turns, only the last lead answer', () async {
+    final earlier = await fx.store.appendTurn(roomId: kGeneralRoomId, role: TurnRole.user, content: 'secret earlier note');
+    final lead = await fx.store.appendTurn(
+      roomId: kGeneralRoomId,
+      role: TurnRole.assistant,
+      voice: 'lead',
+      content: 'lead proposes a plan',
+    );
+    fx.build([_answer('critique')]);
+    final res = await _call(
+      fx.router.handler,
+      'POST',
+      '/room/rooms/general/turns',
+      body: {'prompt': 'challenge it', 'voice': 'critic'},
+    );
+    expect(_events(await res.readAsString()).last, 'done');
+    expect(fx.provider.requests, hasLength(1));
+    final sections = fx.provider.requests.first.contextSections;
+    expect(sections.any((s) => s.contains('secret earlier note')), isFalse);
+    expect(sections.any((s) => s.startsWith(verbatimLabel(earlier.id))), isFalse);
+    expect(sections.where((s) => s.startsWith('[verbatim')).toList(), ['${verbatimLabel(lead.id)}\nlead proposes a plan']);
+  });
+
   test('tool loop: recall then answer; at most 4 tool rounds plus a forced final', () async {
     final earlier = await fx.store.appendTurn(roomId: kGeneralRoomId, role: TurnRole.user, content: 'earlier note');
     final recall = {'tool': 'recall', 'arg': '${earlier.id}'};

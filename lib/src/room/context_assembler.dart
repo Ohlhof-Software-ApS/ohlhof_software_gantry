@@ -195,17 +195,24 @@ class ContextAssembler {
   /// Token budget of the M1/M2 items.
   final int budgetTokens;
 
-  /// The context of a call in [roomId] for a voice with [policy]: full gets M0 plus M1/M2, summary only M1/M2, none only the prompt, the last lead answer and docs.
+  /// The context of a call in [roomId] for a voice with [policy]: full gets M0 (turns before [beforeTurnId] when set) plus M1/M2, summary only M1/M2, none only the prompt, the last lead answer and docs; [docLabels] name the docs (default `[doc N]`).
   Future<AssembledContext> assemble({
     required String roomId,
     required VoiceMemoryPolicy policy,
     required String prompt,
     List<String> docs = const [],
+    List<String> docLabels = const [],
     String? lastLeadAnswer,
     int? lastLeadTurnId,
+    int? beforeTurnId,
   }) async {
     final docItems = [
-      for (var i = 0; i < docs.length; i++) ContextItem(label: '[doc ${i + 1}]', text: docs[i], kind: ContextKind.doc),
+      for (var i = 0; i < docs.length; i++)
+        ContextItem(
+          label: i < docLabels.length ? docLabels[i] : '[doc ${i + 1}]',
+          text: docs[i],
+          kind: ContextKind.doc,
+        ),
     ];
     if (policy == VoiceMemoryPolicy.none) {
       final answer = lastLeadAnswer;
@@ -225,7 +232,7 @@ class ContextAssembler {
     final verbatim = <ContextItem>[];
     final windowIds = <int>{};
     if (policy == VoiceMemoryPolicy.full && windowTurns > 0) {
-      for (final t in await store.listTurns(roomId, last: windowTurns)) {
+      for (final t in await store.listTurns(roomId, last: windowTurns, beforeId: beforeTurnId)) {
         windowIds.add(t.id);
         verbatim.add(ContextItem(label: verbatimLabel(t.id), text: t.content, kind: ContextKind.verbatim));
       }

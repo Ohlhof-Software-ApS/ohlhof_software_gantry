@@ -101,14 +101,6 @@ class _ToolCall {
   final bool truncated;
 }
 
-class _Candidate {
-  const _Candidate(this.item, this.score, this.seq);
-
-  final ContextItem item;
-  final int score;
-  final int seq;
-}
-
 /// Orchestrates the commando room: turns with layered memory and a bounded tool loop, search, voice state, inbox and approval-gated actions. Knows nothing about HTTP.
 class RoomService {
   /// Creates the service; every collaborator is injected.
@@ -134,7 +126,7 @@ class RoomService {
   /// The voice caller (providers and machine of the voices).
   final VoiceCaller caller;
 
-  /// The context assembler (window size and memory budget).
+  /// The context assembler: the only code that selects the layered memory of a voice call.
   final ContextAssembler assembler;
 
   /// The condenser run after each lead answer (null = no condensation).
@@ -562,95 +554,38 @@ class RoomService {
   }
 
   Future<AssembledContext> _assemble(String roomId, VoiceSpec spec, String prompt, {int? beforeTurnId}) async {
-    final verbatim = <ContextItem>[];
-    var memory = <ContextItem>[];
-    var memoryTokens = 0;
-    switch (spec.memory) {
-      case VoiceMemoryPolicy.full:
-        final recent = await store.listTurns(roomId, beforeId: beforeTurnId, last: assembler.windowTurns);
-        for (final t in recent) {
-          verbatim.add(_verbatimItem(t, verbatimLabel(t.id)));
+    String? lastLeadAnswer;
+    int? lastLeadTurnId;
+    if (spec.memory == VoiceMemoryPolicy.none) {
+      final before = await store.listTurns(roomId, beforeId: beforeTurnId);
+      for (var i = before.length - 1; i >= 0; i--) {
+        final t = before[i];
+        if (t.role == TurnRole.assistant && t.voice == 'lead') {
+          lastLeadAnswer = t.content;
+          lastLeadTurnId = t.id;
+          break;
         }
-        final selected = await _selectMemory(roomId, prompt, {for (final t in recent) t.id});
-        memory = selected.items;
-        memoryTokens = selected.tokens;
-      case VoiceMemoryPolicy.summary:
-        final selected = await _selectMemory(roomId, prompt, const <int>{});
-        memory = selected.items;
-        memoryTokens = selected.tokens;
-      case VoiceMemoryPolicy.none:
-        final before = await store.listTurns(roomId, beforeId: beforeTurnId);
-        for (var i = before.length - 1; i >= 0; i--) {
-          final t = before[i];
-          if (t.role == TurnRole.assistant && t.voice == 'lead') {
-            verbatim.add(_verbatimItem(t, verbatimLabel(t.id)));
-            break;
-          }
-        }
+      }
     }
-    final docs = <ContextItem>[];
+    final docs = <String>[];
+    final docLabels = <String>[];
     for (final rel in spec.docs) {
       final file = File(voices.docsPath(rel));
       if (!file.existsSync()) continue;
       var text = file.readAsStringSync();
       if (text.length > kVoiceDocCapChars) text = capOutput(text, maxChars: kVoiceDocCapChars);
-      docs.add(ContextItem(label: '[doc $rel]', text: text, kind: ContextKind.doc));
+      docs.add(text);
+      docLabels.add('[doc $rel]');
     }
-    return AssembledContext(
-      verbatim: verbatim,
-      memory: memory,
-      docs: docs,
+    return assembler.assemble(
+      roomId: roomId,
+      policy: spec.memory,
       prompt: prompt,
-      memoryTokens: memoryTokens,
+      docs: docs,
+      docLabels: docLabels,
+      lastLeadAnswer: lastLeadAnswer,
+      lastLeadTurnId: lastLeadTurnId,
+      beforeTurnId: beforeTurnId,
     );
-  }
-
-  static ContextItem _verbatimItem(Turn t, String label) => ContextItem(
-    label: label,
-    text: '${t.role}${t.voice.isEmpty ? '' : ' (${t.voice})'}: ${t.content}',
-    kind: ContextKind.verbatim,
-  );
-
-  static Set<String> _tokens(String text) =>
-      text.toLowerCase().split(RegExp(r'[^\p{L}\p{N}]+', unicode: true)).where((t) => t.isNotEmpty).toSet();
-
-  Future<({List<ContextItem> items, int tokens})> _selectMemory(String roomId, String prompt, Set<int> windowIds) async {
-    final terms = _tokens(buildFtsQuery(prompt));
-    if (terms.isEmpty) return (items: <ContextItem>[], tokens: 0);
-    final candidates = <_Candidate>[];
-    var seq = 0;
-    for (final s in await store.listSummaries(roomId)) {
-      seq++;
-      if (windowIds.contains(s.turnId)) continue;
-      final text = renderSummaryText(s);
-      final score = _tokens(text).intersection(terms).length;
-      if (score > 0) {
-        candidates.add(
-          _Candidate(ContextItem(label: condensedLabel(s.turnId), text: text, kind: ContextKind.condensed), score, seq),
-        );
-      }
-    }
-    for (final j in await store.listJournal(roomId)) {
-      seq++;
-      final score = _tokens(j.content).intersection(terms).length;
-      if (score > 0) {
-        candidates.add(
-          _Candidate(ContextItem(label: journalLabelForKey(j.day), text: j.content, kind: ContextKind.journal), score, seq),
-        );
-      }
-    }
-    candidates.sort((a, b) {
-      final c = b.score.compareTo(a.score);
-      return c != 0 ? c : b.seq.compareTo(a.seq);
-    });
-    final items = <ContextItem>[];
-    var used = 0;
-    for (final c in candidates) {
-      final cost = estimateTokens(c.item.render());
-      if (used + cost > assembler.budgetTokens) continue;
-      used += cost;
-      items.add(c.item);
-    }
-    return (items: items, tokens: used);
   }
 }
