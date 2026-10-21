@@ -18,6 +18,12 @@ class ServeCommand extends GantryCommand {
       ..addOption('port', help: 'Port (env PORT, default 8080).');
   }
 
+  /// Test seam: replaces the process environment the command reads (null = `Platform.environment`).
+  static Map<String, String>? environmentOverride;
+
+  /// Test seam: when set, the command awaits it with the started server instead of waiting for SIGINT or SIGTERM.
+  static Future<void> Function(StartedServer server)? stopWhen;
+
   @override
   String get name => 'serve';
 
@@ -26,7 +32,7 @@ class ServeCommand extends GantryCommand {
 
   @override
   Future<int> run() async {
-    final env = Platform.environment;
+    final env = environmentOverride ?? Platform.environment;
     final bind = (argResults!['bind'] as String?)?.trim();
     final bindAddress = bind == null || bind.isEmpty ? ServerConfig.defaultBind(env) : bind;
     final rawPort = (argResults!['port'] as String?)?.trim();
@@ -74,6 +80,17 @@ class ServeCommand extends GantryCommand {
     out.writeln(
       started.roomStoreAvailable ? 'room store: available' : 'room store: unavailable (${started.roomStoreReason})',
     );
+
+    final stopHook = stopWhen;
+    if (stopHook != null) {
+      try {
+        await stopHook(started);
+      } finally {
+        await started.close();
+      }
+      out.writeln('gantry serve stopped');
+      return 0;
+    }
 
     final stop = Completer<void>();
     final subscriptions = <StreamSubscription<ProcessSignal>>[];
