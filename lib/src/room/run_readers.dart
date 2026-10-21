@@ -1,0 +1,123 @@
+import 'dart:convert';
+import 'dart:io';
+
+import '../engine/escalation.dart';
+import '../events/run_folder.dart';
+import '../server/run_queue.dart';
+import '../steps/review/review_step.dart' show ReviewStep;
+import 'room_tools.dart';
+
+const JsonEncoder _pretty = JsonEncoder.withIndent('  ');
+
+/// Read-only text readers over Gantry run folders below `home/runs` (status, escalations, review, report).
+class RunReaders {
+  /// Creates the readers; [queue] defaults to a `RunQueue` over [home].
+  RunReaders({required this.home, RunQueue? queue}) : queue = queue ?? RunQueue(home: home);
+
+  /// The Gantry home.
+  final String home;
+
+  /// The file-based run queue used for ids, summaries and states.
+  final RunQueue queue;
+
+  /// An error text when [runId] is invalid or unknown, else null.
+  String? checkRunId(String runId) {
+    if (!RunQueue.isValidRunId(runId) || !queue.exists(runId)) return 'unknown run "$runId"';
+    return null;
+  }
+
+  /// One line per run (id, status, workspace, run), newest first.
+  RoomToolResult runList({int limit = 30}) {
+    final runs = queue.list();
+    if (runs.isEmpty) return RoomToolResult.capped('run_list', 'no runs below ${queue.runsDir}');
+    final sb = StringBuffer();
+    for (final s in runs.take(limit)) {
+      sb.writeln('${s.runId}  ${s.status.jsonName}  ${s.workspace}  ${s.run}');
+    }
+    if (runs.length > limit) sb.writeln('... ${runs.length - limit} more runs');
+    return RoomToolResult.capped('run_list', sb.toString());
+  }
+
+  /// The run summary as pretty JSON plus the waiting escalation id.
+  Future<RoomToolResult> status(String runId) async {
+    final error = checkRunId(runId);
+    if (error != null) return RoomToolResult.denied('run_status', error);
+    final summary = queue.summary(runId);
+    if (summary == null) return RoomToolResult.denied('run_status', 'unknown run "$runId"');
+    final waiting = queue.readState(runId)?.waitingEscalationId;
+    return RoomToolResult.capped(
+      'run_status',
+      '${_pretty.convert(summary.toJson())}\nwaiting escalation: ${waiting ?? 'none'}\n',
+    );
+  }
+
+  /// Every escalation of the run with options, recommendation and answer; the waiting one is marked WAITING.
+  Future<RoomToolResult> escalations(String runId) async {
+    final error = checkRunId(runId);
+    if (error != null) return RoomToolResult.denied('run_escalations', error);
+    final store = EscalationStore(await RunFolder.open(home, runId));
+    final waiting = queue.readState(runId)?.waitingEscalationId;
+    final list = store.list();
+    if (list.isEmpty) return RoomToolResult.capped('run_escalations', 'no escalations in run $runId');
+    final sb = StringBuffer();
+    for (final e in list) {
+      sb
+        ..writeln('## ${e.id}${e.id == waiting ? ' (WAITING)' : ''}')
+        ..writeln('class: ${e.escalationClass}')
+        ..writeln('question: ${e.question}');
+      if (e.context.trim().isNotEmpty) sb.writeln('context:\n${e.context.trim()}');
+      if (e.options.isEmpty) {
+        sb.writeln('options: (free text)');
+      } else {
+        sb.writeln('options:');
+        for (final o in e.options) {
+          sb.writeln('- ${o.id}: ${o.label}');
+        }
+      }
+      sb
+        ..writeln('recommendation: ${e.recommendation.isEmpty ? '(none)' : e.recommendation}')
+        ..writeln('createdAt: ${e.createdAt?.toIso8601String() ?? '(unknown)'}');
+      final answer = store.readAnswer(e.id);
+      if (answer != null) {
+        sb.writeln('answer: option ${answer.optionId ?? '(none)'}, text "${answer.text}" at ${answer.at.toIso8601String()}');
+      }
+      sb.writeln();
+    }
+    return RoomToolResult.capped('run_escalations', sb.toString());
+  }
+
+  /// The recorded review (pretty JSON) plus any `review-*.md` files of the run folder.
+  Future<RoomToolResult> review(String runId) async {
+    final error = checkRunId(runId);
+    if (error != null) return RoomToolResult.denied('run_review', error);
+    final folder = await RunFolder.open(home, runId);
+    final record = folder.readArtifacts()[ReviewStep.reviewKey];
+    final sb = StringBuffer()..writeln(record == null ? 'no review recorded' : _pretty.convert(record));
+    final files = Directory(folder.path).listSync().whereType<File>().where((f) {
+      final name = f.uri.pathSegments.last;
+      return name.startsWith('review-') && name.endsWith('.md');
+    }).toList()..sort((a, b) => a.path.compareTo(b.path));
+    for (final f in files) {
+      sb
+        ..writeln()
+        ..writeln('## ${f.uri.pathSegments.last}')
+        ..writeln(f.readAsStringSync());
+    }
+    return RoomToolResult.capped('run_review', sb.toString());
+  }
+
+  /// The content of REPORT.md, or `no report yet`.
+  Future<RoomToolResult> report(String runId) async {
+    final error = checkRunId(runId);
+    if (error != null) return RoomToolResult.denied('run_report', error);
+    final folder = await RunFolder.open(home, runId);
+    final file = File(folder.reportPath);
+    return RoomToolResult.capped('run_report', file.existsSync() ? file.readAsStringSync() : 'no report yet');
+  }
+
+  /// The escalations of [runId] (empty for invalid or unknown runs).
+  Future<List<Escalation>> escalationsOf(String runId) async {
+    if (checkRunId(runId) != null) return const <Escalation>[];
+    return EscalationStore(await RunFolder.open(home, runId)).list();
+  }
+}
