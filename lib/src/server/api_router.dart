@@ -26,6 +26,7 @@ class GantryApi {
     required this.configRoot,
     this.supervisor,
     this.machineFile,
+    this.roomHandler,
   }) {
     _router = _build();
   }
@@ -45,10 +46,21 @@ class GantryApi {
   /// Machine file used for validation (optional).
   final String? machineFile;
 
+  /// Handler of the /room/* routes; null = no room routes.
+  final Handler? roomHandler;
+
   late final Router _router;
 
   /// The shelf handler.
-  Handler get handler => _router.call;
+  Handler get handler {
+    final room = roomHandler;
+    if (room == null) return _router.call;
+    return (Request request) {
+      final path = request.url.path;
+      if (path == 'room' || path.startsWith('room/')) return room(request);
+      return _router.call(request);
+    };
+  }
 
   Router _build() {
     final r = Router()
