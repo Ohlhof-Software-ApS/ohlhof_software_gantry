@@ -65,6 +65,25 @@ void main() {
   late _FakeShell shell;
   late RoomActions actions;
 
+  void writeRun({String workspace = 'ws'}) {
+    File('$home/runs/$_runId/run.yaml')
+      ..createSync(recursive: true)
+      ..writeAsStringSync('gantry: 0\nworkspace: $workspace\nrun: r1\n');
+  }
+
+  void writeWorkspace(List<(String, String)> projects) {
+    final sb = StringBuffer('gantry: 0\nname: ws\nprojects:\n');
+    for (final p in projects) {
+      sb
+        ..writeln('  - name: ${p.$1}')
+        ..writeln('    repo: ${p.$2}')
+        ..writeln('    stack: dart');
+    }
+    File('$cfg/workspaces/ws/workspace.yaml')
+      ..createSync(recursive: true)
+      ..writeAsStringSync(sb.toString());
+  }
+
   setUp(() {
     tmp = Directory.systemTemp.createTempSync('gantry_room_actions_');
     root = tmp.resolveSymbolicLinksSync();
@@ -152,21 +171,21 @@ void main() {
     expect(shell.calls, isEmpty);
   });
 
-  test('merge refuses on a dirty working tree', () async {
-    shell.script = (_, args) => args.contains('status') ? _result(0, ' M a.dart') : _result(0, 'merged');
-    final a = await actions.propose(kind: 'merge', params: {'runId': _runId, 'repoPath': repo});
-    final done = await actions.approve(_id(a));
-    final j = _j(done);
-    expect(j['status'], ActionStatus.executed);
-    expect(j['exitCode'], 1);
-    expect('${j['outputTail']}', startsWith('refused: working tree of $repo is not clean'));
-    expect(shell.calls.any((c) => c.$2.contains('merge')), isFalse);
+  test('a merge proposed with only runId resolves the developer repo from workspace.yaml', () async {
+    writeRun();
+    writeWorkspace([('pkg', repo)]);
+    final a = await actions.propose(kind: 'merge', params: const {'runId': _runId});
+    expect(_status(a), ActionStatus.proposed);
+    expect('${(_j(a)['params'] as Map)['repoPath']}', repo);
+    expect(_argv(a), ['git', 'merge', '--ff-only', 'gantry/$_runId']);
+    expect(shell.calls, isEmpty);
   });
 
-  test('merge on a clean tree runs status, then merge --ff-only of the run branch', () async {
+  test('merge on a clean tree runs status, then merge --ff-only of the run branch in the resolved repo', () async {
+    writeRun();
+    writeWorkspace([('pkg', repo)]);
     shell.script = (_, args) => args.contains('status') ? _result(0, '') : _result(0, 'Fast-forward');
-    final a = await actions.propose(kind: 'merge', params: {'runId': _runId, 'repoPath': repo});
-    expect(_argv(a), ['git', 'merge', '--ff-only', 'gantry/$_runId']);
+    final a = await actions.propose(kind: 'merge', params: const {'runId': _runId});
     final done = await actions.approve(_id(a));
     expect(shell.calls, hasLength(2));
     expect(shell.calls[0].$1, 'git');
@@ -178,14 +197,66 @@ void main() {
     expect(_j(done)['exitCode'], 0);
   });
 
+  test('merge refuses on a dirty working tree', () async {
+    writeRun();
+    writeWorkspace([('pkg', repo)]);
+    shell.script = (_, args) => args.contains('status') ? _result(0, ' M a.dart') : _result(0, 'merged');
+    final a = await actions.propose(kind: 'merge', params: const {'runId': _runId});
+    final done = await actions.approve(_id(a));
+    final j = _j(done);
+    expect(j['status'], ActionStatus.executed);
+    expect(j['exitCode'], 1);
+    expect('${j['outputTail']}', startsWith('refused: working tree of $repo is not clean'));
+    expect(shell.calls.any((c) => c.$2.contains('merge')), isFalse);
+  });
+
   test('merge refuses the cache clone below home/repos', () async {
     final cacheClone = '$home/repos/pkg';
     Directory(cacheClone).createSync(recursive: true);
-    final a = await actions.propose(kind: 'merge', params: {'runId': _runId, 'repoPath': cacheClone});
+    writeRun();
+    writeWorkspace([('pkg', cacheClone)]);
+    final a = await actions.propose(kind: 'merge', params: const {'runId': _runId});
     final done = await actions.approve(_id(a));
     final j = _j(done);
     expect(j['exitCode'], 1);
     expect('${j['outputTail']}', startsWith('refused:'));
     expect(shell.calls.any((c) => c.$2.contains('merge')), isFalse);
+  });
+
+  test('merge picks the named project and refuses unknown or ambiguous projects with the runId', () async {
+    final other = '$root/other';
+    Directory(other).createSync(recursive: true);
+    writeRun();
+    writeWorkspace([('pkg', repo), ('app', other)]);
+    await expectLater(
+      actions.propose(kind: 'merge', params: const {'runId': _runId}),
+      throwsA(isA<RoomActionException>().having((e) => e.message, 'message', contains(_runId))),
+    );
+    await expectLater(
+      actions.propose(kind: 'merge', params: const {'runId': _runId, 'project': 'nope'}),
+      throwsA(
+        isA<RoomActionException>()
+            .having((e) => e.statusCode, 'statusCode', 400)
+            .having((e) => e.message, 'message', allOf(contains('nope'), contains(_runId))),
+      ),
+    );
+    final a = await actions.propose(kind: 'merge', params: const {'runId': _runId, 'project': 'app'});
+    expect('${(_j(a)['params'] as Map)['repoPath']}', other);
+  });
+
+  test('the repo resolver is injectable', () async {
+    final injected = RoomActions(
+      store: MemoryRoomStore(),
+      home: home,
+      configRoot: cfg,
+      shell: shell,
+      environment: const {'PATH': '/usr/bin:/bin'},
+      repoResolver: (runId, project) => runId == _runId ? repo : throw RoomActionException(400, 'unknown $runId'),
+    );
+    shell.script = (_, args) => args.contains('status') ? _result(0, '') : _result(0, 'Fast-forward');
+    final a = await injected.propose(kind: 'merge', params: const {'runId': _runId});
+    await injected.approve(_id(a));
+    expect(shell.calls.last.$3, repo);
+    expect(shell.calls.last.$2, ['merge', '--ff-only', 'gantry/$_runId']);
   });
 }

@@ -3,7 +3,10 @@ import 'dart:io';
 
 import 'package:ohlhof_software_ai_core/workspace.dart' show ShellResult, ShellRunner;
 
+import '../config/validation.dart';
+import '../config/yaml_loader.dart';
 import '../engine/escalation.dart';
+import '../events/run_folder.dart';
 import '../sandbox/workspace_sandbox.dart';
 import '../server/run_queue.dart';
 import '../server/supervisor.dart' show kDefaultGantryBin;
@@ -16,6 +19,9 @@ const List<String> kRoomActionKinds = ['answer', 'validate', 'run', 'cancel', 'm
 
 /// Max chars of command output kept with an executed action.
 const int kActionOutputTailChars = 4000;
+
+/// Resolves the developer repo path of [project] ('' = the only project) of run [runId]; throws `RoomActionException` (400) when it cannot.
+typedef MergeRepoResolver = String Function(String runId, String project);
 
 /// A refused action request; [statusCode] is HTTP-like (400 invalid, 404 unknown, 409 wrong state).
 class RoomActionException implements Exception {
@@ -34,7 +40,7 @@ class RoomActionException implements Exception {
 
 /// Approval-gated Gantry actions: voices propose, only [approve] executes (argv, no shell).
 class RoomActions {
-  /// Creates the action service; [environment] is passed explicitly to every process.
+  /// Creates the action service; [environment] is passed explicitly to every process, `repoResolver` replaces the workspace.yaml lookup of merge (tests).
   RoomActions({
     required this.store,
     required String home,
@@ -45,6 +51,7 @@ class RoomActions {
     Map<String, String>? environment,
     this.timeout = const Duration(minutes: 20),
     DateTime Function()? now,
+    this._repoResolver,
   }) : home = _trim(home),
        configRoot = _trim(configRoot),
        environment = Map.unmodifiable(environment ?? Platform.environment),
@@ -76,6 +83,8 @@ class RoomActions {
   final Duration timeout;
 
   final DateTime Function() _now;
+
+  final MergeRepoResolver? _repoResolver;
 
   static DateTime _utcNow() => DateTime.now().toUtc();
 
@@ -136,6 +145,74 @@ class RoomActions {
     return id;
   }
 
+  static bool _safeName(String name) => name.isNotEmpty && !name.contains('/') && !name.contains('..');
+
+  /// The developer repo path of [project] ('' = the only project) of run [runId], read from the run's workspace.yaml (config root first, then the frozen copy in the run folder); throws [RoomActionException] (400) naming the runId.
+  String resolveMergeRepo(String runId, String project) {
+    final runDir = '${RunFolder.runsDirOf(home)}/$runId';
+    final runYaml = '$runDir/run.yaml';
+    if (!File(runYaml).existsSync()) {
+      throw RoomActionException(400, 'merge: run $runId is unknown (no run.yaml below $runDir)');
+    }
+    final run = loadConfigMap(runYaml, <ValidationIssue>[]);
+    final workspace = '${run?['workspace'] ?? ''}'.trim();
+    if (!_safeName(workspace)) {
+      throw RoomActionException(400, 'merge: run $runId names no usable workspace (got "$workspace")');
+    }
+    Map<String, dynamic>? ws;
+    String wsFile = '';
+    for (final candidate in ['$configRoot/workspaces/$workspace/workspace.yaml', '$runDir/workspace.yaml']) {
+      if (!File(candidate).existsSync()) continue;
+      ws = loadConfigMap(candidate, <ValidationIssue>[]);
+      if (ws != null) {
+        wsFile = candidate;
+        break;
+      }
+    }
+    if (ws == null) {
+      throw RoomActionException(400, 'merge: workspace.yaml of workspace $workspace (run $runId) not found or unreadable');
+    }
+    final repos = <String, String>{};
+    final raw = ws['projects'];
+    if (raw is List) {
+      for (final p in raw) {
+        if (p is! Map) continue;
+        final name = '${p['name'] ?? ''}'.trim();
+        if (name.isNotEmpty) repos[name] = '${p['repo'] ?? ''}'.trim();
+      }
+    }
+    if (repos.isEmpty) throw RoomActionException(400, 'merge: $wsFile lists no projects (run $runId)');
+    final wanted = project.trim();
+    final String name;
+    if (wanted.isEmpty) {
+      if (repos.length != 1) {
+        throw RoomActionException(
+          400,
+          'merge of run $runId needs the parameter project (workspace $workspace has: ${repos.keys.join(', ')})',
+        );
+      }
+      name = repos.keys.single;
+    } else {
+      if (!repos.containsKey(wanted)) {
+        throw RoomActionException(
+          400,
+          'merge: unknown project "$wanted" for run $runId (workspace $workspace has: ${repos.keys.join(', ')})',
+        );
+      }
+      name = wanted;
+    }
+    var repo = repos[name]!;
+    final userHome = (environment['HOME'] ?? '').trim();
+    if (repo.startsWith('~/') && userHome.isNotEmpty) repo = '$userHome${repo.substring(1)}';
+    if (!repo.startsWith('/')) {
+      throw RoomActionException(
+        400,
+        'merge: project $name of run $runId has no local developer repo path in $wsFile (repo "$repo")',
+      );
+    }
+    return _trim(repo);
+  }
+
   /// The validated, normalized params of [kind]; throws [RoomActionException] (400) when invalid.
   Map<String, String> validate(String kind, Map<String, String> params) {
     if (!kRoomActionKinds.contains(kind)) {
@@ -163,7 +240,14 @@ class RoomActions {
       case 'cancel':
         return {'runId': _runId(params, kind)};
       default:
-        return {'runId': _runId(params, kind), 'repoPath': _req(params, 'repoPath', kind)};
+        final runId = _runId(params, kind);
+        final project = (params['project'] ?? '').trim();
+        if (project.isNotEmpty && !kSimpleNamePattern.hasMatch(project)) {
+          throw RoomActionException(400, 'invalid project "$project" for merge of run $runId');
+        }
+        final repoPath = (_repoResolver ?? resolveMergeRepo)(runId, project).trim();
+        if (repoPath.isEmpty) throw RoomActionException(400, 'merge: no repo path resolved for run $runId');
+        return {'runId': runId, if (project.isNotEmpty) 'project': project, 'repoPath': repoPath};
     }
   }
 

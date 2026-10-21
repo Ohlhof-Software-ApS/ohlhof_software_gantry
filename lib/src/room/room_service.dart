@@ -40,7 +40,7 @@ You may request read-only tools via toolRequests (each {tool, arg}); results com
 - grep: arg = "pattern [path]" (regular expression, no spaces in the pattern)
 - git_log: arg = "repoPath [file]"; git_show: arg = "repoPath [rev]"; git_diff: arg = "repoPath [from] [to]"
 - run_list: arg empty; run_status, run_escalations, run_review, run_report: arg = run id
-You may only PROPOSE actions via proposedActions (kind answer|validate|run|cancel|merge, runId, text, option; for answer put the escalation id into runId). Frank approves or rejects them; nothing runs without his approval.''';
+You may only PROPOSE actions via proposedActions (kind answer|validate|run|cancel|merge, runId, project, text, option; for answer put the escalation id into runId; for merge give the runId and, when the workspace has several projects, the project - the repo path comes from workspace.yaml). Frank approves or rejects them; nothing runs without his approval.''';
 
 /// The line shown when tools are closed and the answer is forced.
 const String kRoomForcedFinalLine =
@@ -377,6 +377,7 @@ class RoomService {
         objectProperties: {
           'kind': StringProperty('kind'),
           'runId': StringProperty('runId'),
+          'project': StringProperty('project'),
           'text': StringProperty('text'),
           'option': StringProperty('option'),
         },
@@ -446,6 +447,7 @@ class RoomService {
       final kind = '${r['kind'] ?? ''}'.trim();
       if (kind.isEmpty) continue;
       final runId = '${r['runId'] ?? ''}'.trim();
+      final project = '${r['project'] ?? ''}'.trim();
       final text = '${r['text'] ?? ''}'.trim();
       final option = '${r['option'] ?? ''}'.trim();
       out.add((
@@ -453,6 +455,7 @@ class RoomService {
         params: {
           if (kind == ActionKind.answer && runId.isNotEmpty) 'escalationId': runId,
           if (kind != ActionKind.answer && runId.isNotEmpty) 'runId': runId,
+          if (kind == ActionKind.merge && project.isNotEmpty) 'project': project,
           if (text.isNotEmpty) 'text': text,
           if (option.isNotEmpty) 'option': option,
         },
