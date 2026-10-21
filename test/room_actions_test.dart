@@ -1,0 +1,191 @@
+@TestOn('mac-os || linux')
+library;
+
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:ohlhof_software_ai_core/workspace.dart';
+import 'package:ohlhof_software_gantry/src/room/memory_room_store.dart';
+import 'package:ohlhof_software_gantry/src/room/room_actions.dart';
+import 'package:ohlhof_software_gantry/src/room/room_models.dart';
+import 'package:test/test.dart';
+
+class _FakeShell extends ShellRunner {
+  _FakeShell() : super();
+
+  final List<(String, List<String>, String)> calls = [];
+
+  ShellResult Function(String executable, List<String> args)? script;
+
+  @override
+  Future<ShellResult> runProcess(
+    String executable,
+    List<String> args, {
+    required String workingDirectory,
+    Map<String, String> environment = const {},
+    bool includeParentEnvironment = false,
+    Duration timeout = ShellRunner.defaultTimeout,
+    CancelSignal? cancel,
+    void Function(String chunk)? onOutput,
+  }) async {
+    calls.add((executable, List<String>.of(args), workingDirectory));
+    final s = script;
+    if (s != null) return s(executable, args);
+    return const ShellResult(exitCode: 0, output: 'ok', timedOut: false, cancelled: false, durationMs: 1);
+  }
+}
+
+ShellResult _result(int code, String output) =>
+    ShellResult(exitCode: code, output: output, timedOut: false, cancelled: false, durationMs: 1);
+
+Map<String, Object?> _j(RoomAction a) => Map<String, Object?>.from(a.toJson());
+
+String _id(RoomAction a) => '${_j(a)['id']}';
+
+String _status(RoomAction a) => '${_j(a)['status']}';
+
+List<String> _argv(RoomAction a) {
+  Object? raw = _j(a)['argv'];
+  if (raw is String) raw = jsonDecode(raw);
+  return [for (final x in raw as List) '$x'];
+}
+
+bool _set(Object? v) => v != null && '$v'.isNotEmpty && '$v' != 'null';
+
+Matcher _code(int code) => throwsA(isA<RoomActionException>().having((e) => e.statusCode, 'statusCode', code));
+
+const _runId = '2025-01-01_1200_ws_r1';
+
+void main() {
+  late Directory tmp;
+  late String root;
+  late String home;
+  late String cfg;
+  late String repo;
+  late _FakeShell shell;
+  late RoomActions actions;
+
+  setUp(() {
+    tmp = Directory.systemTemp.createTempSync('gantry_room_actions_');
+    root = tmp.resolveSymbolicLinksSync();
+    home = '$root/home';
+    cfg = '$root/config';
+    repo = '$root/repo';
+    Directory(home).createSync(recursive: true);
+    Directory(cfg).createSync(recursive: true);
+    Directory(repo).createSync(recursive: true);
+    shell = _FakeShell();
+    actions = RoomActions(
+      store: MemoryRoomStore(),
+      home: home,
+      configRoot: cfg,
+      gantryBin: '/opt/gantry/bin/gantry',
+      shell: shell,
+      environment: const {'PATH': '/usr/bin:/bin'},
+    );
+  });
+
+  tearDown(() => tmp.deleteSync(recursive: true));
+
+  test('propose stores the argv and never executes', () async {
+    final a = await actions.propose(
+      kind: 'answer',
+      params: {'escalationId': '$_runId.e1', 'option': 'fix', 'text': 'go'},
+    );
+    expect(_status(a), ActionStatus.proposed);
+    expect(_argv(a), [
+      '/opt/gantry/bin/gantry', '--config-root', cfg, '--home', home,
+      'answer', '$_runId.e1', '--option', 'fix', '--text', 'go',
+    ]);
+    expect(shell.calls, isEmpty);
+  });
+
+  test('a rejected action cannot be approved later', () async {
+    final a = await actions.propose(kind: 'cancel', params: {'runId': _runId});
+    final rejected = await actions.reject(_id(a));
+    expect(_status(rejected), ActionStatus.rejected);
+    await expectLater(actions.approve(_id(a)), _code(409));
+    expect(shell.calls, isEmpty);
+    final listed = await actions.list();
+    expect(_status(listed.single), ActionStatus.rejected);
+  });
+
+  test('approve executes exactly the stored argv once and logs it', () async {
+    shell.script = (_, _) => _result(3, 'boom');
+    final a = await actions.propose(kind: 'validate', params: {'runFile': 'workspaces/ws/runs/r.run.yaml'});
+    final done = await actions.approve(_id(a));
+    expect(shell.calls, hasLength(1));
+    final call = shell.calls.single;
+    expect([call.$1, ...call.$2], _argv(a));
+    expect(call.$3, cfg);
+    final j = _j(done);
+    expect(j['status'], ActionStatus.executed);
+    expect(_set(j['created']) || _set(j['proposedAt']), isTrue);
+    expect(_set(j['approvedAt']), isTrue);
+    expect(_set(j['executedAt']), isTrue);
+    expect(j['exitCode'], 3);
+    expect('${j['outputTail']}', contains('boom'));
+    await expectLater(actions.approve(_id(a)), _code(409));
+    expect(shell.calls, hasLength(1));
+  });
+
+  test('a long output is cut to a bounded tail', () async {
+    shell.script = (_, _) => _result(0, 'x' * 10000);
+    final a = await actions.propose(kind: 'run', params: {'runFile': 'r.run.yaml'});
+    final done = await actions.approve(_id(a));
+    final tail = '${_j(done)['outputTail']}';
+    expect(tail, isNotEmpty);
+    expect(tail.length, lessThanOrEqualTo(kActionOutputTailChars));
+  });
+
+  test('invalid kinds and params are rejected at propose; unknown ids are 404', () async {
+    await expectLater(actions.propose(kind: 'deploy', params: const {}), _code(400));
+    await expectLater(actions.propose(kind: 'answer', params: const {'text': 'x'}), _code(400));
+    await expectLater(actions.propose(kind: 'answer', params: {'escalationId': '$_runId.e1'}), _code(400));
+    await expectLater(actions.propose(kind: 'validate', params: const {'runFile': '../x.run.yaml'}), _code(400));
+    await expectLater(actions.propose(kind: 'run', params: const {'runFile': '/abs/x.run.yaml'}), _code(400));
+    await expectLater(actions.propose(kind: 'cancel', params: const {'runId': 'a..b'}), _code(400));
+    await expectLater(actions.propose(kind: 'merge', params: const {'runId': _runId}), _code(400));
+    await expectLater(actions.approve('999'), _code(404));
+    await expectLater(actions.reject('nope'), _code(404));
+    expect(await actions.list(), isEmpty);
+    expect(shell.calls, isEmpty);
+  });
+
+  test('merge refuses on a dirty working tree', () async {
+    shell.script = (_, args) => args.contains('status') ? _result(0, ' M a.dart') : _result(0, 'merged');
+    final a = await actions.propose(kind: 'merge', params: {'runId': _runId, 'repoPath': repo});
+    final done = await actions.approve(_id(a));
+    final j = _j(done);
+    expect(j['status'], ActionStatus.executed);
+    expect(j['exitCode'], 1);
+    expect('${j['outputTail']}', startsWith('refused: working tree of $repo is not clean'));
+    expect(shell.calls.any((c) => c.$2.contains('merge')), isFalse);
+  });
+
+  test('merge on a clean tree runs status, then merge --ff-only of the run branch', () async {
+    shell.script = (_, args) => args.contains('status') ? _result(0, '') : _result(0, 'Fast-forward');
+    final a = await actions.propose(kind: 'merge', params: {'runId': _runId, 'repoPath': repo});
+    expect(_argv(a), ['git', 'merge', '--ff-only', 'gantry/$_runId']);
+    final done = await actions.approve(_id(a));
+    expect(shell.calls, hasLength(2));
+    expect(shell.calls[0].$1, 'git');
+    expect(shell.calls[0].$2, ['status', '--porcelain']);
+    expect(shell.calls[0].$3, repo);
+    expect(shell.calls[1].$1, 'git');
+    expect(shell.calls[1].$2, ['merge', '--ff-only', 'gantry/$_runId']);
+    expect(shell.calls[1].$3, repo);
+    expect(_j(done)['exitCode'], 0);
+  });
+
+  test('merge refuses the cache clone below home/repos', () async {
+    final cacheClone = '$home/repos/pkg';
+    Directory(cacheClone).createSync(recursive: true);
+    final a = await actions.propose(kind: 'merge', params: {'runId': _runId, 'repoPath': cacheClone});
+    final done = await actions.approve(_id(a));
+    final j = _j(done);
+    expect(j['exitCode'], 1);
+    expect('${j['outputTail']}', startsWith('refused:'));
+    expect(shell.calls.any((c) => c.$2.contains('merge')), isFalse);
+  });
+}
