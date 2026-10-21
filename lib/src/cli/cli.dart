@@ -36,6 +36,7 @@ import '../steps/review/citation_validator.dart' show kRejectedCitationsKey;
 import '../steps/review/review_step.dart' show ReviewStep;
 import '../steps/step_registry.dart';
 import 'doctor.dart';
+import 'serve_command.dart';
 
 /// The Gantry CLI version.
 const String kGantryVersion = '0.1.0';
@@ -619,6 +620,7 @@ class GantryCommandRunner extends CommandRunner<int> {
     addCommand(AnswerCommand(this));
     addCommand(SubmitCommand(this));
     addCommand(ReviewCommand(this));
+    addCommand(ServeCommand(this));
   }
 
   /// Standard output.
