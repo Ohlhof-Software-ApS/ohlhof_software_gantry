@@ -1,0 +1,13 @@
+services:
+  room-db:
+    image: postgres:17
+    environment:
+      POSTGRES_USER: gantry
+      POSTGRES_PASSWORD: gantry_local
+      POSTGRES_DB: gantry_room
+    ports:
+      - "5434:5432"
+    volumes:
+      - room-db-data:/var/lib/postgresql/data
+volumes:
+  room-db-data:
