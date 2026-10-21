@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:shelf/shelf.dart';
 import 'package:shelf_router/shelf_router.dart';
@@ -123,11 +124,22 @@ class RoomRouter {
     }
   }
 
+  Future<void> _refreshOutcomes() async {
+    final s = service;
+    if (s == null) return;
+    try {
+      await s.inbox.refreshOutcomes();
+    } catch (e) {
+      stderr.writeln('room: refreshing escalation outcomes failed: $e');
+    }
+  }
+
   Response _health(Request req) => _json(200, {'store': service == null ? 'unavailable' : 'available'});
 
-  Response _status(Request req) {
+  Future<Response> _status(Request req) async {
     final denied = _deny(req);
     if (denied != null) return denied;
+    await _refreshOutcomes();
     return _json(200, {
       'runs': [
         for (final s in queue.list()) {...s.toJson(), 'waitingEscalationId': s.state.waitingEscalationId},
@@ -238,6 +250,7 @@ class RoomRouter {
     final g = _gate(req);
     if (g != null) return g;
     return _guard(() async {
+      await _refreshOutcomes();
       final items = await service!.inboxItems();
       return _json(200, {
         'escalations': [for (final i in items) i.toJson()],
