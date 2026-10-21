@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:ohlhof_software_ai_core/schema.dart';
 import 'package:ohlhof_software_ai_core/workspace.dart' show ShellResult, ShellRunner;
 
 import '../config/validation.dart';
@@ -14,11 +15,220 @@ import 'path_roots.dart';
 import 'room_models.dart';
 import 'room_store.dart';
 
-/// The action kinds a voice may propose.
-const List<String> kRoomActionKinds = ['answer', 'validate', 'run', 'cancel', 'merge'];
+/// One parameter of an action kind: its name, what it means and whether the kind requires it.
+class RoomActionParam {
+  /// Creates a parameter definition.
+  const RoomActionParam({required this.name, required this.description, this.required = false});
+
+  /// The parameter name as voices and the API send it.
+  final String name;
+
+  /// What the parameter means (shown to voices in the tool schema).
+  final String description;
+
+  /// True when the kind cannot be proposed without it.
+  final bool required;
+}
+
+/// The single definition of one action kind: what it does and exactly which parameters it accepts.
+class RoomActionSpec {
+  /// Creates an action kind definition.
+  const RoomActionSpec({required this.kind, required this.summary, required this.params});
+
+  /// The action kind (an `ActionKind` value).
+  final String kind;
+
+  /// One line on what the action does.
+  final String summary;
+
+  /// Every parameter the kind accepts, in display order.
+  final List<RoomActionParam> params;
+
+  /// Names of the required parameters.
+  List<String> get requiredParams => [for (final p in params) if (p.required) p.name];
+
+  /// Names of the optional parameters.
+  List<String> get optionalParams => [for (final p in params) if (!p.required) p.name];
+
+  /// Names of every accepted parameter.
+  List<String> get paramNames => [for (final p in params) p.name];
+}
+
+/// Every action kind with its exact parameters; `validate` and the voice proposal schema are both generated from it.
+const Map<String, RoomActionSpec> kRoomActionSpecs = {
+  ActionKind.answer: RoomActionSpec(
+    kind: ActionKind.answer,
+    summary: 'answers a waiting Gantry escalation (gantry answer); needs an option or a text (at least one)',
+    params: [
+      RoomActionParam(
+        name: 'escalationId',
+        description: 'Escalation id (runId.eN) of the waiting escalation.',
+        required: true,
+      ),
+      RoomActionParam(
+        name: 'option',
+        description: 'Option id of the answer; answer needs an option or a text (at least one).',
+      ),
+      RoomActionParam(
+        name: 'text',
+        description: 'Free text of the answer; answer needs an option or a text (at least one).',
+      ),
+    ],
+  ),
+  ActionKind.validate: RoomActionSpec(
+    kind: ActionKind.validate,
+    summary: 'validates a run file (gantry validate)',
+    params: [
+      RoomActionParam(
+        name: 'runFile',
+        description: 'Run file relative to the config root, e.g. workspaces/ws/runs/x.run.yaml.',
+        required: true,
+      ),
+    ],
+  ),
+  ActionKind.run: RoomActionSpec(
+    kind: ActionKind.run,
+    summary: 'starts a run from a run file (gantry run)',
+    params: [
+      RoomActionParam(
+        name: 'runFile',
+        description: 'Run file relative to the config root, e.g. workspaces/ws/runs/x.run.yaml.',
+        required: true,
+      ),
+    ],
+  ),
+  ActionKind.cancel: RoomActionSpec(
+    kind: ActionKind.cancel,
+    summary: 'requests cancellation of a run (gantry cancel)',
+    params: [
+      RoomActionParam(
+        name: 'runId',
+        description: 'Run id (the folder name below home/runs).',
+        required: true,
+      ),
+    ],
+  ),
+  ActionKind.merge: RoomActionSpec(
+    kind: ActionKind.merge,
+    summary:
+        'fast-forward merges the run branch gantry/runId into the developer repo (git merge --ff-only); '
+        'the repo path comes from workspace.yaml',
+    params: [
+      RoomActionParam(
+        name: 'runId',
+        description: 'Run id (the folder name below home/runs).',
+        required: true,
+      ),
+      RoomActionParam(
+        name: 'project',
+        description:
+            'Workspace project to merge; needed when the workspace has several projects. '
+            'The developer repo path comes from workspace.yaml.',
+      ),
+    ],
+  ),
+};
+
+/// The action kinds a voice may propose (the keys of `kRoomActionSpecs`).
+const List<String> kRoomActionKinds = [
+  ActionKind.answer,
+  ActionKind.validate,
+  ActionKind.run,
+  ActionKind.cancel,
+  ActionKind.merge,
+];
 
 /// Max chars of command output kept with an executed action.
 const int kActionOutputTailChars = 4000;
+
+/// A string schema property with a description and an optional enum; renders the same in every dialect.
+class DescribedStringProperty extends JsonProperty {
+  /// Creates the property named [name].
+  DescribedStringProperty(String name, {required this.description, this.enumValues = const []})
+    : super(name, JsonPropertyType.string);
+
+  /// The description shown to the model.
+  final String description;
+
+  /// The allowed values (empty = any string).
+  final List<String> enumValues;
+
+  @override
+  Map<String, dynamic> toSchema(SchemaDialect d) => {
+    'type': 'string',
+    'description': description,
+    if (enumValues.isNotEmpty) 'enum': List<String>.of(enumValues),
+  };
+}
+
+/// The voice proposal tool schema: a flat object array with a `kind` enum plus the union of all parameters, generated from `kRoomActionSpecs`.
+JsonProperty roomProposalProperty({String name = 'proposedActions'}) {
+  final descriptions = <String, String>{};
+  final requiredFor = <String, List<String>>{};
+  final optionalFor = <String, List<String>>{};
+  for (final spec in kRoomActionSpecs.values) {
+    for (final p in spec.params) {
+      descriptions.putIfAbsent(p.name, () => p.description);
+      (p.required ? requiredFor : optionalFor).putIfAbsent(p.name, () => <String>[]).add(spec.kind);
+    }
+  }
+  final kindLines = [
+    for (final spec in kRoomActionSpecs.values)
+      '${spec.kind} (required: ${spec.requiredParams.isEmpty ? 'none' : spec.requiredParams.join(', ')}'
+          '${spec.optionalParams.isEmpty ? '' : '; optional: ${spec.optionalParams.join(', ')}'})',
+  ];
+  final props = <String, JsonProperty>{
+    'kind': DescribedStringProperty(
+      'kind',
+      description:
+          'The action kind. Pick exactly one kind and fill only the parameters that kind needs; every other field '
+          'is an empty string. Kinds: ${kindLines.join('; ')}.',
+      enumValues: kRoomActionSpecs.keys.toList(),
+    ),
+  };
+  for (final entry in descriptions.entries) {
+    final req = requiredFor[entry.key] ?? const <String>[];
+    final opt = optionalFor[entry.key] ?? const <String>[];
+    final sb = StringBuffer(entry.value);
+    if (req.isNotEmpty) sb.write(' Required for: ${req.join(', ')}.');
+    if (opt.isNotEmpty) sb.write(' Optional for: ${opt.join(', ')}.');
+    sb.write(' Empty string for every other kind.');
+    props[entry.key] = DescribedStringProperty(entry.key, description: sb.toString());
+  }
+  return ArrayProperty(name, itemsType: JsonPropertyType.object, objectProperties: props);
+}
+
+/// The action help text for voices: a header line plus one line per kind, generated from `kRoomActionSpecs`.
+String roomActionHelpText() {
+  final sb = StringBuffer()
+    ..writeln(
+      'You may only PROPOSE actions via proposedActions; Frank approves or rejects each one and nothing runs without '
+      'his approval. Pick one kind per item, fill only its parameters and leave every unused field an empty string.',
+    );
+  for (final spec in kRoomActionSpecs.values) {
+    final req = spec.requiredParams;
+    final opt = spec.optionalParams;
+    sb.writeln(
+      '- ${spec.kind}: ${spec.summary}; required: ${req.isEmpty ? 'none' : req.join(', ')}; '
+      'optional: ${opt.isEmpty ? 'none' : opt.join(', ')}',
+    );
+  }
+  return sb.toString().trimRight();
+}
+
+/// Kind and non-empty parameters of one proposal item of the flat schema; never throws (`validate` refuses bad ones).
+({String kind, Map<String, String> params}) proposalFromJson(Map<String, dynamic> item) {
+  final kind = '${item['kind'] ?? ''}'.trim();
+  final params = <String, String>{};
+  for (final e in item.entries) {
+    if (e.key == 'kind') continue;
+    final v = e.value;
+    if (v is! String && v is! num) continue;
+    final s = '$v'.trim();
+    if (s.isNotEmpty) params[e.key] = s;
+  }
+  return (kind: kind, params: params);
+}
 
 /// Resolves the developer repo path of [project] ('' = the only project) of run [runId]; throws `RoomActionException` (400) when it cannot.
 typedef MergeRepoResolver = String Function(String runId, String project);
@@ -209,35 +419,54 @@ class RoomActions {
     return _trim(repo);
   }
 
-  /// The validated, normalized params of [kind]; throws [RoomActionException] (400) when invalid.
+  /// The validated, normalized params of [kind] checked against `kRoomActionSpecs` (blank values count as absent); throws [RoomActionException] (400) when invalid.
   Map<String, String> validate(String kind, Map<String, String> params) {
-    if (!kRoomActionKinds.contains(kind)) {
-      throw RoomActionException(400, 'unknown action kind "$kind" (kinds: ${kRoomActionKinds.join(', ')})');
+    final spec = kRoomActionSpecs[kind];
+    if (spec == null) {
+      throw RoomActionException(400, 'unknown action kind "$kind" (kinds: ${kRoomActionSpecs.keys.join(', ')})');
+    }
+    final present = <String, String>{
+      for (final e in params.entries)
+        if (e.value.trim().isNotEmpty) e.key: e.value,
+    };
+    final allowed = spec.paramNames;
+    for (final key in present.keys) {
+      if (!allowed.contains(key)) {
+        throw RoomActionException(
+          400,
+          '$kind does not accept parameter $key (allowed: ${allowed.isEmpty ? 'none' : allowed.join(', ')})',
+        );
+      }
+    }
+    for (final name in spec.requiredParams) {
+      if (!present.containsKey(name)) {
+        throw RoomActionException(400, '$kind requires parameter $name (required: ${spec.requiredParams.join(', ')})');
+      }
     }
     switch (kind) {
-      case 'answer':
-        final id = _req(params, 'escalationId', kind);
+      case ActionKind.answer:
+        final id = _req(present, 'escalationId', kind);
         final runId = EscalationStore.runIdOf(id);
         if (runId == null || !RunQueue.isValidRunId(runId)) {
           throw RoomActionException(400, 'invalid escalationId "$id"');
         }
-        final text = (params['text'] ?? '').trim();
-        final option = (params['option'] ?? '').trim();
+        final text = (present['text'] ?? '').trim();
+        final option = (present['option'] ?? '').trim();
         if (text.isEmpty && option.isEmpty) throw const RoomActionException(400, 'answer needs a text or an option');
         return {'escalationId': id, if (option.isNotEmpty) 'option': option, if (text.isNotEmpty) 'text': text};
-      case 'validate':
-      case 'run':
-        final raw = _req(params, 'runFile', kind);
+      case ActionKind.validate:
+      case ActionKind.run:
+        final raw = _req(present, 'runFile', kind);
         try {
           return {'runFile': RunQueue.normalizeRunFileRel(raw)};
         } on QueueException catch (e) {
           throw RoomActionException(400, e.message);
         }
-      case 'cancel':
-        return {'runId': _runId(params, kind)};
+      case ActionKind.cancel:
+        return {'runId': _runId(present, kind)};
       default:
-        final runId = _runId(params, kind);
-        final project = (params['project'] ?? '').trim();
+        final runId = _runId(present, kind);
+        final project = (present['project'] ?? '').trim();
         if (project.isNotEmpty && !kSimpleNamePattern.hasMatch(project)) {
           throw RoomActionException(400, 'invalid project "$project" for merge of run $runId');
         }

@@ -4,6 +4,7 @@ library;
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:ohlhof_software_ai_core/schema.dart';
 import 'package:ohlhof_software_ai_core/workspace.dart';
 import 'package:ohlhof_software_gantry/src/room/memory_room_store.dart';
 import 'package:ohlhof_software_gantry/src/room/room_actions.dart';
@@ -56,7 +57,15 @@ bool _set(Object? v) => v != null && '$v'.isNotEmpty && '$v' != 'null';
 
 Matcher _code(int code) => throwsA(isA<RoomActionException>().having((e) => e.statusCode, 'statusCode', code));
 
+Matcher _refused(String needle) => throwsA(
+  isA<RoomActionException>()
+      .having((e) => e.statusCode, 'statusCode', 400)
+      .having((e) => e.message, 'message', contains(needle)),
+);
+
 const _runId = '2025-01-01_1200_ws_r1';
+
+const _runFile = 'workspaces/ws/runs/r.run.yaml';
 
 void main() {
   late Directory tmp;
@@ -133,7 +142,7 @@ void main() {
 
   test('approve executes exactly the stored argv once and logs it', () async {
     shell.script = (_, _) => _result(3, 'boom');
-    final a = await actions.propose(kind: 'validate', params: {'runFile': 'workspaces/ws/runs/r.run.yaml'});
+    final a = await actions.propose(kind: 'validate', params: {'runFile': _runFile});
     final done = await actions.approve(_id(a));
     expect(shell.calls, hasLength(1));
     final call = shell.calls.single;
@@ -171,6 +180,83 @@ void main() {
     await expectLater(actions.reject('nope'), _code(404));
     expect(await actions.list(), isEmpty);
     expect(shell.calls, isEmpty);
+  });
+
+  group('proposal definition', () {
+    test('a validate proposal with runFile is accepted and nothing runs', () async {
+      final a = await actions.propose(kind: 'validate', params: const {'runFile': _runFile});
+      expect(_status(a), ActionStatus.proposed);
+      expect((_j(a)['params'] as Map)['runFile'], _runFile);
+      expect(shell.calls, isEmpty);
+    });
+
+    test('a validate proposal without runFile is refused with 400 naming runFile', () async {
+      await expectLater(actions.propose(kind: 'validate', params: const {}), _refused('runFile'));
+      await expectLater(actions.propose(kind: 'validate', params: const {'runFile': '  '}), _refused('runFile'));
+      expect(await actions.list(), isEmpty);
+      expect(shell.calls, isEmpty);
+    });
+
+    test('an undeclared parameter is refused naming it; empty unused fields are tolerated', () async {
+      await expectLater(
+        actions.propose(kind: 'validate', params: const {'runFile': _runFile, 'bogus': 'x'}),
+        _refused('bogus'),
+      );
+      await expectLater(
+        actions.propose(kind: 'cancel', params: const {'runId': _runId, 'runFile': _runFile}),
+        _refused('runFile'),
+      );
+      final a = await actions.propose(
+        kind: 'validate',
+        params: const {'runFile': _runFile, 'runId': '', 'project': '', 'text': ' ', 'option': '', 'escalationId': ''},
+      );
+      expect(_status(a), ActionStatus.proposed);
+    });
+
+    test('kRoomActionKinds equals ActionKind.all and the definition keys', () {
+      expect(kRoomActionKinds.toSet(), ActionKind.all.toSet());
+      expect(kRoomActionKinds, kRoomActionSpecs.keys.toList());
+      for (final e in kRoomActionSpecs.entries) {
+        expect(e.value.kind, e.key);
+      }
+    });
+
+    test('the generated schema lists every kind and every declared parameter', () {
+      final schema = roomProposalProperty().toSchema(SchemaDialect.claude);
+      final items = schema['items'] as Map;
+      final props = items['properties'] as Map;
+      final kind = props['kind'] as Map;
+      expect((kind['enum'] as List).toSet(), {'answer', 'validate', 'run', 'cancel', 'merge'});
+      for (final spec in kRoomActionSpecs.values) {
+        for (final p in spec.params) {
+          expect(props.containsKey(p.name), isTrue, reason: '${spec.kind}.${p.name}');
+        }
+      }
+      expect(props.keys, containsAll(['runFile', 'escalationId', 'runId']));
+      expect('${(props['runFile'] as Map)['description']}', allOf(contains('validate'), contains('run')));
+      expect(() => roomProposalProperty().toSchema(SchemaDialect.gemini), returnsNormally);
+      expect(() => roomProposalProperty().toSchema(SchemaDialect.openaiStrict), returnsNormally);
+    });
+
+    test('the help text names every kind and the runFile requirement of validate', () {
+      final help = roomActionHelpText();
+      for (final k in kRoomActionKinds) {
+        expect(help, contains('- $k:'));
+      }
+      final validateLine = help.split('\n').firstWhere((l) => l.startsWith('- validate:'));
+      expect(validateLine, contains('required: runFile'));
+      expect(help, isNot(contains('<')));
+    });
+
+    test('proposalFromJson keeps the kind and only non-empty parameters', () {
+      final p = proposalFromJson({'kind': 'validate', 'runFile': 'x.yaml', 'runId': ''});
+      expect(p.kind, 'validate');
+      expect(p.params, {'runFile': 'x.yaml'});
+      final q = proposalFromJson({'kind': ' cancel ', 'runId': ' r1 ', 'n': 3, 'x': null});
+      expect(q.kind, 'cancel');
+      expect(q.params, {'runId': 'r1', 'n': '3'});
+      expect(proposalFromJson(const {}).kind, '');
+    });
   });
 
   test('a merge proposed with only runId resolves the developer repo from workspace.yaml', () async {
