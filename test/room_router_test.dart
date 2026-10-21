@@ -34,6 +34,8 @@ class _FakeShell extends ShellRunner {
 
   final List<List<String>> calls = [];
 
+  int exitCode = 0;
+
   @override
   Future<ShellResult> runProcess(
     String executable,
@@ -46,7 +48,7 @@ class _FakeShell extends ShellRunner {
     void Function(String chunk)? onOutput,
   }) async {
     calls.add([executable, ...args]);
-    return const ShellResult(exitCode: 0, output: 'ok', timedOut: false, cancelled: false, durationMs: 1);
+    return ShellResult(exitCode: exitCode, output: 'ok', timedOut: false, cancelled: false, durationMs: 1);
   }
 }
 
@@ -140,6 +142,11 @@ Future<String> _waitingEscalation(String home, String runId) async {
     ..waitingEscalationId = escId;
   folder.writeState(state);
   return escId;
+}
+
+Future<void> _expectNotHandled(MemoryRoomStore store, String escId) async {
+  final d = await store.escalationDecision(escId);
+  expect(d == null || d.finalText.isEmpty, isTrue, reason: 'unexpected handled row: ${d?.toJson()}');
 }
 
 void main() {
@@ -434,10 +441,72 @@ void main() {
     expect(stored.single.status, ActionStatus.proposed);
     final folder = await RunFolder.open(fx.home, runId);
     expect(EscalationStore(folder).readAnswer(escId), isNull);
+    await _expectNotHandled(fx.store, escId);
 
     expect((await _call(h, 'POST', '/room/inbox/$escId/answer', body: <String, Object?>{})).statusCode, 400);
     expect((await _call(h, 'POST', '/room/inbox/$runId.e9/answer', body: {'text': 'x'})).statusCode, 404);
     expect(fx.shell.calls, isEmpty);
+  });
+
+  group('handled-on-exec', () {
+    Future<({String escId, int actionId})> propose() async {
+      final escId = await _waitingEscalation(fx.home, runId);
+      final res = await _call(
+        fx.router.handler,
+        'POST',
+        '/room/inbox/$escId/answer',
+        body: {'option': 'continue', 'text': 'go on'},
+      );
+      expect(res.statusCode, 200);
+      final action = (await _json(res))['action'] as Map;
+      return (escId: escId, actionId: (action['id'] as num).toInt());
+    }
+
+    test('propose leaves no handled row and runs nothing', () async {
+      fx.build(const []);
+      final p = await propose();
+      await _expectNotHandled(fx.store, p.escId);
+      expect(fx.shell.calls, isEmpty);
+      expect((await fx.store.action(p.actionId))!.status, ActionStatus.proposed);
+    });
+
+    test('reject leaves no handled row', () async {
+      fx.build(const []);
+      final p = await propose();
+      final res = await _call(fx.router.handler, 'POST', '/room/actions/${p.actionId}/reject');
+      expect(res.statusCode, 200);
+      expect((await fx.store.action(p.actionId))!.status, ActionStatus.rejected);
+      await _expectNotHandled(fx.store, p.escId);
+      expect(fx.shell.calls, isEmpty);
+    });
+
+    test('approve with exit 0 records finalText and finalOption', () async {
+      fx.build(const []);
+      fx.shell.exitCode = 0;
+      final p = await propose();
+      final res = await _call(fx.router.handler, 'POST', '/room/actions/${p.actionId}/approve');
+      expect(res.statusCode, 200);
+      final action = (await fx.store.action(p.actionId))!;
+      expect(action.status, ActionStatus.executed);
+      expect(action.exitCode, 0);
+      expect(fx.shell.calls, hasLength(1));
+      final record = await fx.store.escalationDecision(p.escId);
+      expect(record, isNotNull);
+      expect(record!.finalText, 'go on');
+      expect(record.finalOption, 'continue');
+    });
+
+    test('approve with a non-zero exit leaves no handled row', () async {
+      fx.build(const []);
+      fx.shell.exitCode = 1;
+      final p = await propose();
+      final res = await _call(fx.router.handler, 'POST', '/room/actions/${p.actionId}/approve');
+      expect(res.statusCode, 200);
+      final action = (await fx.store.action(p.actionId))!;
+      expect(action.status, ActionStatus.executed);
+      expect(action.exitCode, 1);
+      await _expectNotHandled(fx.store, p.escId);
+    });
   });
 
   test('POST /room/rooms creates a workspace room idempotently', () async {

@@ -324,7 +324,7 @@ class RoomService {
     });
   }
 
-  /// Records Frank's final text and option and creates a PROPOSED answer action; null for an unknown escalation.
+  /// Only creates a PROPOSED answer action for Frank's text and option (nothing runs, no handled row); null for an unknown escalation.
   Future<RoomAction?> answerEscalation(
     String escId, {
     String text = '',
@@ -332,7 +332,7 @@ class RoomService {
     String roomId = kGeneralRoomId,
   }) async {
     if (await inbox.find(escId) == null) return null;
-    final action = await actions.propose(
+    return actions.propose(
       kind: ActionKind.answer,
       params: {
         'escalationId': escId,
@@ -342,19 +342,37 @@ class RoomService {
       proposedBy: 'frank',
       roomId: roomId,
     );
-    await inbox.recordHandled(escId, finalText: text, option: option);
-    return action;
   }
 
   /// Actions newest first, optionally filtered by room and status.
   Future<List<RoomAction>> listActions({String? roomId, String? status}) =>
       store.listActions(roomId: roomId, status: status);
 
-  /// Approves and executes the proposed action [id] (the only path that executes anything).
-  Future<RoomAction> approveAction(String id) => actions.approve(id);
+  /// Approves and executes the proposed action [id] (the only path that executes anything); an answer action executed with exit code 0 records its escalation as handled.
+  Future<RoomAction> approveAction(String id) async {
+    final action = await actions.approve(id);
+    if (_isExecutedAnswer(action)) await _recordHandled(action);
+    return action;
+  }
 
-  /// Rejects the proposed action [id] for good.
+  /// Rejects the proposed action [id] for good; a rejected answer never records a handled row.
   Future<RoomAction> rejectAction(String id) => actions.reject(id);
+
+  static bool _isExecutedAnswer(RoomAction a) =>
+      a.kind == ActionKind.answer && a.status == ActionStatus.executed && a.exitCode == 0;
+
+  Future<void> _recordHandled(RoomAction action) async {
+    final params = action.params;
+    final escId = '${params['escalationId'] ?? ''}'.trim();
+    if (escId.isEmpty) return;
+    final text = '${params['text'] ?? ''}';
+    final option = '${params['option'] ?? ''}'.trim();
+    try {
+      await inbox.recordHandled(escId, finalText: text, option: option.isEmpty ? null : option);
+    } catch (e) {
+      stderr.writeln('room: recording escalation $escId as handled failed: $e');
+    }
+  }
 
   String _systemFor(VoiceSpec spec) {
     final base = voices.systemPromptFor(spec.id);
