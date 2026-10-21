@@ -1,0 +1,341 @@
+import 'room_models.dart';
+import 'room_store.dart';
+
+/// In-memory `RoomStore` for unit tests and as a fallback when PostgreSQL is unavailable.
+class MemoryRoomStore implements RoomStore {
+  /// Creates an empty store; [clock] defaults to the current UTC time.
+  MemoryRoomStore({DateTime Function()? clock}) : _clock = clock ?? _utcNow;
+
+  static DateTime _utcNow() => DateTime.now().toUtc();
+
+  static final RegExp _splitter = RegExp(r'[^\p{L}\p{N}]+', unicode: true);
+
+  final DateTime Function() _clock;
+  final Map<String, Room> _rooms = {};
+  final List<Turn> _turns = [];
+  final List<TurnSummary> _summaries = [];
+  final List<JournalEntry> _journal = [];
+  final List<ArtefactRef> _artefacts = [];
+  final Map<int, RoomAction> _actions = {};
+  final Map<String, EscalationDecision> _decisions = {};
+  int _nextTurn = 1;
+  int _nextSummary = 1;
+  int _nextJournal = 1;
+  int _nextArtefact = 1;
+  int _nextAction = 1;
+  int _nextDecision = 1;
+
+  /// Lowercased distinct tokens of [text] in order, split on every run of non-letter, non-digit characters.
+  static List<String> tokenize(String text) {
+    final seen = <String>{};
+    final out = <String>[];
+    for (final t in text.toLowerCase().split(_splitter)) {
+      if (t.isEmpty) continue;
+      if (seen.add(t)) out.add(t);
+    }
+    return out;
+  }
+
+  DateTime _now() => _clock().toUtc();
+
+  static bool _isEpoch(DateTime d) => d.millisecondsSinceEpoch == 0;
+
+  void _requireRoom(String roomId) {
+    if (!_rooms.containsKey(roomId)) throw RoomStoreException('unknown room "$roomId"');
+  }
+
+  @override
+  Future<Room> ensureRoom({String? workspace}) async {
+    final id = Room.idFor(workspace);
+    final existing = _rooms[id];
+    if (existing != null) return existing;
+    final general = id == kGeneralRoomId;
+    final room = Room(
+      id: id,
+      kind: general ? RoomKind.general : RoomKind.workspace,
+      workspace: general ? '' : workspace!.trim(),
+      created: _now(),
+    );
+    _rooms[id] = room;
+    return room;
+  }
+
+  @override
+  Future<Room?> room(String id) async => _rooms[id];
+
+  @override
+  Future<List<Room>> listRooms() async {
+    final out = _rooms.values.toList();
+    out.sort((a, b) {
+      final c = a.created.compareTo(b.created);
+      return c != 0 ? c : a.id.compareTo(b.id);
+    });
+    return out;
+  }
+
+  @override
+  Future<Turn> appendTurn({
+    required String roomId,
+    required String role,
+    String voice = '',
+    String model = '',
+    required String content,
+    DateTime? created,
+  }) async {
+    _requireRoom(roomId);
+    final turn = Turn(
+      id: _nextTurn++,
+      roomId: roomId,
+      role: role,
+      voice: voice,
+      model: model,
+      content: content,
+      created: created?.toUtc() ?? _now(),
+    );
+    _turns.add(turn);
+    return turn;
+  }
+
+  @override
+  Future<Turn?> turn(int id) async {
+    for (final t in _turns) {
+      if (t.id == id) return t;
+    }
+    return null;
+  }
+
+  @override
+  Future<List<Turn>> listTurns(String roomId, {int? last, int? afterId, int? beforeId}) async {
+    final out = [
+      for (final t in _turns)
+        if (t.roomId == roomId && (afterId == null || t.id > afterId) && (beforeId == null || t.id < beforeId)) t,
+    ]..sort((a, b) => a.id.compareTo(b.id));
+    if (last != null) {
+      if (last <= 0) return <Turn>[];
+      if (out.length > last) return out.sublist(out.length - last);
+    }
+    return out;
+  }
+
+  @override
+  Future<int> countTurns(String roomId) async => _turns.where((t) => t.roomId == roomId).length;
+
+  @override
+  Future<TurnSummary> addSummary(TurnSummary summary) async {
+    _requireRoom(summary.roomId);
+    final stored = TurnSummary(
+      id: summary.id == 0 ? _nextSummary++ : summary.id,
+      roomId: summary.roomId,
+      turnId: summary.turnId,
+      consensus: summary.consensus,
+      decisions: List<String>.unmodifiable(summary.decisions),
+      status: summary.status,
+      openPoints: List<String>.unmodifiable(summary.openPoints),
+      tags: List<String>.unmodifiable(summary.tags),
+      created: _isEpoch(summary.created) ? _now() : summary.created.toUtc(),
+    );
+    _summaries
+      ..removeWhere((s) => s.id == stored.id)
+      ..add(stored);
+    return stored;
+  }
+
+  @override
+  Future<TurnSummary?> summaryForTurn(int turnId) async {
+    TurnSummary? found;
+    for (final s in _summaries) {
+      if (s.turnId == turnId) found = s;
+    }
+    return found;
+  }
+
+  @override
+  Future<List<TurnSummary>> listSummaries(String roomId, {DateTime? from, DateTime? to}) async {
+    final out = [
+      for (final s in _summaries)
+        if (s.roomId == roomId && (from == null || !s.created.isBefore(from)) && (to == null || s.created.isBefore(to)))
+          s,
+    ];
+    out.sort((a, b) {
+      final c = a.turnId.compareTo(b.turnId);
+      return c != 0 ? c : a.id.compareTo(b.id);
+    });
+    return out;
+  }
+
+  @override
+  Future<JournalEntry> upsertJournal({required String roomId, required String day, required String content}) async {
+    _requireRoom(roomId);
+    final idx = _journal.indexWhere((j) => j.roomId == roomId && j.day == day);
+    if (idx >= 0) {
+      final old = _journal[idx];
+      final updated = JournalEntry(id: old.id, roomId: roomId, day: day, content: content, created: old.created);
+      _journal[idx] = updated;
+      return updated;
+    }
+    final entry = JournalEntry(id: _nextJournal++, roomId: roomId, day: day, content: content, created: _now());
+    _journal.add(entry);
+    return entry;
+  }
+
+  @override
+  Future<JournalEntry?> journalFor(String roomId, String day) async {
+    for (final j in _journal) {
+      if (j.roomId == roomId && j.day == day) return j;
+    }
+    return null;
+  }
+
+  @override
+  Future<List<JournalEntry>> listJournal(String roomId) async =>
+      [for (final j in _journal) if (j.roomId == roomId) j]..sort((a, b) => a.day.compareTo(b.day));
+
+  @override
+  Future<ArtefactRef> addArtefactRef(ArtefactRef ref) async {
+    final stored = ArtefactRef(
+      id: _nextArtefact++,
+      roomId: ref.roomId,
+      turnId: ref.turnId,
+      tool: ref.tool,
+      ref: ref.ref,
+      content: ref.content,
+      created: _isEpoch(ref.created) ? _now() : ref.created.toUtc(),
+    );
+    _artefacts.add(stored);
+    return stored;
+  }
+
+  @override
+  Future<ArtefactRef?> artefactRef(int id) async {
+    for (final a in _artefacts) {
+      if (a.id == id) return a;
+    }
+    return null;
+  }
+
+  @override
+  Future<List<ArtefactRef>> artefactRefsForTurn(int turnId) async =>
+      [for (final a in _artefacts) if (a.turnId == turnId) a]..sort((a, b) => a.id.compareTo(b.id));
+
+  @override
+  Future<RoomAction> saveAction(RoomAction action) async {
+    if (action.id == 0) {
+      final stored = action.copyWith(id: _nextAction++);
+      _actions[stored.id] = stored;
+      return stored;
+    }
+    if (!_actions.containsKey(action.id)) throw RoomStoreException('unknown action ${action.id}');
+    _actions[action.id] = action;
+    return action;
+  }
+
+  @override
+  Future<RoomAction?> action(int id) async => _actions[id];
+
+  @override
+  Future<List<RoomAction>> listActions({String? roomId, String? status}) async => [
+    for (final a in _actions.values)
+      if ((roomId == null || a.roomId == roomId) && (status == null || a.status == status)) a,
+  ]..sort((a, b) => b.id.compareTo(a.id));
+
+  @override
+  Future<EscalationDecision> saveEscalationDecision(EscalationDecision d) async {
+    final now = _now();
+    final existing = _decisions[d.escalationId];
+    final stored = existing == null
+        ? d.copyWith(id: _nextDecision++, created: now, updated: now)
+        : d.copyWith(id: existing.id, created: existing.created, updated: now);
+    _decisions[d.escalationId] = stored;
+    return stored;
+  }
+
+  @override
+  Future<EscalationDecision?> escalationDecision(String escalationId) async => _decisions[escalationId];
+
+  @override
+  Future<List<EscalationDecision>> listEscalationDecisions() async {
+    final out = _decisions.values.toList();
+    out.sort((a, b) {
+      final c = b.updated.compareTo(a.updated);
+      return c != 0 ? c : b.id.compareTo(a.id);
+    });
+    return out;
+  }
+
+  @override
+  Future<List<SearchHit>> search(
+    String query, {
+    String? roomId,
+    Set<String> kinds = const {SearchKind.turn, SearchKind.summary, SearchKind.journal},
+    int limit = 20,
+  }) async {
+    final tokens = tokenize(query);
+    if (tokens.isEmpty || limit <= 0) return <SearchHit>[];
+    int scoreOf(String text) {
+      final set = tokenize(text).toSet();
+      return tokens.where(set.contains).length;
+    }
+
+    bool inRoom(String r) => roomId == null || r == roomId;
+    final hits = <SearchHit>[];
+    if (kinds.contains(SearchKind.turn)) {
+      for (final t in _turns) {
+        if (!inRoom(t.roomId)) continue;
+        final s = scoreOf(t.content);
+        if (s == 0) continue;
+        hits.add(SearchHit(
+          kind: SearchKind.turn,
+          id: t.id,
+          roomId: t.roomId,
+          text: t.content,
+          score: s.toDouble(),
+          turnId: t.id,
+          created: t.created,
+        ));
+      }
+    }
+    if (kinds.contains(SearchKind.summary)) {
+      for (final m in _summaries) {
+        if (!inRoom(m.roomId)) continue;
+        final text = m.searchText;
+        final s = scoreOf(text);
+        if (s == 0) continue;
+        hits.add(SearchHit(
+          kind: SearchKind.summary,
+          id: m.id,
+          roomId: m.roomId,
+          text: text,
+          score: s.toDouble(),
+          turnId: m.turnId,
+          created: m.created,
+        ));
+      }
+    }
+    if (kinds.contains(SearchKind.journal)) {
+      for (final j in _journal) {
+        if (!inRoom(j.roomId)) continue;
+        final s = scoreOf(j.content);
+        if (s == 0) continue;
+        hits.add(SearchHit(
+          kind: SearchKind.journal,
+          id: j.id,
+          roomId: j.roomId,
+          text: j.content,
+          score: s.toDouble(),
+          day: j.day,
+          created: j.created,
+        ));
+      }
+    }
+    hits.sort((a, b) {
+      var c = b.score.compareTo(a.score);
+      if (c != 0) return c;
+      c = b.created.compareTo(a.created);
+      return c != 0 ? c : b.id.compareTo(a.id);
+    });
+    return hits.length > limit ? hits.sublist(0, limit) : hits;
+  }
+
+  @override
+  Future<void> close() async {}
+}
