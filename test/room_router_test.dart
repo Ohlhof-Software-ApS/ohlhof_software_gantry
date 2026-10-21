@@ -13,6 +13,7 @@ import 'package:ohlhof_software_gantry/src/room/memory_room_store.dart';
 import 'package:ohlhof_software_gantry/src/room/path_roots.dart';
 import 'package:ohlhof_software_gantry/src/room/recall_tools.dart';
 import 'package:ohlhof_software_gantry/src/room/room_actions.dart';
+import 'package:ohlhof_software_gantry/src/room/room_debug_log.dart';
 import 'package:ohlhof_software_gantry/src/room/room_models.dart';
 import 'package:ohlhof_software_gantry/src/room/room_router.dart';
 import 'package:ohlhof_software_gantry/src/room/room_service.dart';
@@ -58,6 +59,7 @@ class _Fx {
   final String root;
   final MemoryRoomStore store = MemoryRoomStore();
   final _FakeShell shell = _FakeShell();
+  final RoomDebugLog log = RoomDebugLog(sink: (_) {});
   late FakeProvider provider;
   late RoomActions actions;
   late RoomService service;
@@ -93,8 +95,9 @@ class _Fx {
       tools: RoomTools(roots: roots, runs: RunReaders(home: home)),
       inbox: EscalationInbox(home: home, store: store),
       actions: actions,
+      debugLog: log,
     );
-    router = RoomRouter(auth: ServerAuth(_token), queue: RunQueue(home: home), service: service);
+    router = RoomRouter(auth: ServerAuth(_token), queue: RunQueue(home: home), service: service, debugLog: log);
   }
 }
 
@@ -111,14 +114,24 @@ Future<Response> _call(Handler handler, String method, String path, {String? tok
 List<String> _events(String sse) =>
     [for (final m in RegExp(r'^event: (\w+)$', multiLine: true).allMatches(sse)) m.group(1)!];
 
-Map<String, dynamic> _answer(String text, {List<Map<String, String>> tools = const []}) => {
+Map<String, dynamic> _answer(
+  String text, {
+  List<Map<String, String>> tools = const [],
+  List<Map<String, String>> proposals = const [],
+}) => {
   'answer': text,
   'toolRequests': tools,
-  'proposedActions': <Object>[],
+  'proposedActions': [...proposals],
 };
 
 Future<Map<String, dynamic>> _json(Response res) async =>
     jsonDecode(await res.readAsString()) as Map<String, dynamic>;
+
+Future<List<Map<String, dynamic>>> _turns(Handler h) async {
+  final res = await _call(h, 'GET', '/room/rooms/general/turns');
+  expect(res.statusCode, 200);
+  return [for (final t in (await _json(res))['turns'] as List) Map<String, dynamic>.from(t as Map)];
+}
 
 Future<String> _waitingEscalation(String home, String runId) async {
   final folder = await RunFolder.open(home, runId);
@@ -265,6 +278,196 @@ void main() {
     expect(names2, isNot(contains('error')));
     expect(fx.provider.requests, hasLength(5));
     expect(fx.provider.remaining, 0);
+  });
+
+  test('[action-schema] a validate proposal without runFile is refused and the refusal reaches the voice', () async {
+    fx.build([
+      _answer('', proposals: [
+        {'kind': 'validate', 'runFile': ''},
+      ]),
+      _answer('The validate proposal was refused: it needs a runFile.'),
+    ]);
+    final res = await _call(fx.router.handler, 'POST', '/room/rooms/general/turns', body: {'prompt': 'validate my run'});
+    expect(res.statusCode, 200);
+    final names = _events(await res.readAsString());
+    expect(names, contains('answer'));
+    expect(names.last, 'done');
+    expect(fx.provider.requests, hasLength(2));
+    expect(fx.provider.requests[0].input, isNot(contains('refused (validate)')));
+    final second = fx.provider.requests[1].input;
+    expect(second, contains('refused (validate)'));
+    expect(second, contains('requires parameter runFile'));
+    expect(await fx.store.listActions(), isEmpty);
+    final answer = (await fx.store.listTurns(kGeneralRoomId)).last;
+    expect(answer.role, TurnRole.assistant);
+    expect(answer.content, contains('refused'));
+    expect(answer.content, isNot(contains('proposed #')));
+    expect(fx.shell.calls, isEmpty);
+  });
+
+  test('[action-schema] a validate proposal with runFile is accepted as proposed and never executes', () async {
+    fx.build([
+      _answer('', proposals: [
+        {'kind': 'validate', 'runFile': 'workspaces/ws/runs/x.run.yaml'},
+      ]),
+      _answer('I proposed validating the run file.'),
+    ]);
+    final res = await _call(fx.router.handler, 'POST', '/room/rooms/general/turns', body: {'prompt': 'validate my run'});
+    final sse = await res.readAsString();
+    expect(_events(sse).last, 'done');
+    final stored = await fx.store.listActions();
+    expect(stored, hasLength(1));
+    expect(stored.single.kind, ActionKind.validate);
+    expect(stored.single.status, ActionStatus.proposed);
+    expect(stored.single.params['runFile'], 'workspaces/ws/runs/x.run.yaml');
+    expect(fx.provider.requests[1].input, contains('proposed action #${stored.single.id}'));
+    final answer = (await fx.store.listTurns(kGeneralRoomId)).last;
+    expect(answer.content, contains('proposed #${stored.single.id}'));
+    expect(fx.shell.calls, isEmpty);
+  });
+
+  test('[failed-turns] [tool-trace] a failed turn is stored failed, retry reuses it and the trace is returned', () async {
+    final notes = '${fx.root}/notes.txt';
+    File(notes).writeAsStringSync('hello notes\n');
+    fx.build([
+      StateError('provider down'),
+      _answer('', tools: [
+        {'tool': 'read', 'arg': notes},
+      ]),
+      _answer('final answer'),
+    ]);
+    final h = fx.router.handler;
+    final first = await _call(h, 'POST', '/room/rooms/general/turns', body: {'prompt': 'read my notes'});
+    final names = _events(await first.readAsString());
+    expect(names, contains('error'));
+    expect(names.last, 'done');
+
+    var turns = await _turns(h);
+    expect(turns, hasLength(1));
+    final user = turns.single;
+    expect(user['role'], TurnRole.user);
+    expect(user['state'], TurnState.failed);
+    expect('${user['error']}', isNotEmpty);
+    expect(user['toolTrace'], isEmpty);
+    final userId = (user['id'] as num).toInt();
+
+    final retry = await _call(h, 'POST', '/room/turns/$userId/retry');
+    expect(retry.statusCode, 200);
+    expect(retry.headers['content-type'], contains('text/event-stream'));
+    final retryNames = _events(await retry.readAsString());
+    expect(retryNames, contains('answer'));
+    expect(retryNames, isNot(contains('error')));
+    expect(retryNames.last, 'done');
+
+    turns = await _turns(h);
+    final users = turns.where((t) => t['role'] == TurnRole.user).toList();
+    expect(users, hasLength(1));
+    expect(users.single['id'], userId);
+    expect(users.single['state'], TurnState.ok);
+    final assistant = turns.lastWhere((t) => t['role'] == TurnRole.assistant);
+    expect(assistant['content'], 'final answer');
+    final trace = assistant['toolTrace'] as List;
+    expect(trace, isNotEmpty);
+    final entry = Map<String, dynamic>.from(trace.first as Map);
+    expect(entry['tool'], 'read');
+    expect(entry['arguments'], notes);
+    expect('${entry['result']}', contains('hello notes'));
+    expect('${entry['ref']}', isNotEmpty);
+
+    final single = await _call(h, 'GET', '/room/turns/${assistant['id']}');
+    expect(((await _json(single))['turn'] as Map)['toolTrace'], isNotEmpty);
+
+    final again = await _call(h, 'POST', '/room/turns/$userId/retry');
+    expect(again.statusCode, 409);
+    expect(await again.readAsString(), contains('not a failed user turn'));
+    expect((await _call(h, 'POST', '/room/turns/9999/retry')).statusCode, 404);
+    expect((await _call(h, 'POST', '/room/turns/abc/retry')).statusCode, 400);
+    expect((await _call(h, 'POST', '/room/turns/$userId/retry', token: null)).statusCode, 401);
+    expect(fx.provider.requests, hasLength(3));
+  });
+
+  test('[debug-log] GET /room/debug/log returns voice-call lines behind auth', () async {
+    fx.build([_answer('hi')]);
+    final h = fx.router.handler;
+    final turn = await _call(h, 'POST', '/room/rooms/general/turns', body: {'prompt': 'hello'});
+    expect(_events(await turn.readAsString()).last, 'done');
+
+    final res = await _call(h, 'GET', '/room/debug/log');
+    expect(res.statusCode, 200);
+    final lines = (await _json(res))['lines'] as List;
+    expect(lines.any((l) => '$l'.contains('lead')), isTrue, reason: '$lines');
+
+    final one = await _call(h, 'GET', '/room/debug/log?limit=1');
+    expect((await _json(one))['lines'] as List, hasLength(1));
+    expect((await _call(h, 'GET', '/room/debug/log?limit=abc')).statusCode, 400);
+    expect((await _call(h, 'GET', '/room/debug/log', token: null)).statusCode, 401);
+
+    final log = RoomDebugLog(sink: (_) {})..add('standalone line');
+    final bare = RoomRouter(auth: ServerAuth(_token), queue: RunQueue(home: fx.home), debugLog: log);
+    final bareRes = await _call(bare.handler, 'GET', '/room/debug/log');
+    expect(bareRes.statusCode, 200);
+    expect(((await _json(bareRes))['lines'] as List).single, contains('standalone line'));
+    final none = RoomRouter(auth: ServerAuth(_token), queue: RunQueue(home: fx.home));
+    expect((await _json(await _call(none.handler, 'GET', '/room/debug/log')))['lines'], isEmpty);
+  });
+
+  test('[artefact-api] GET /room/artefact reads inside the roots and refuses outside', () async {
+    fx.build(const []);
+    final h = fx.router.handler;
+    final inside = '${fx.root}/notes.txt';
+    File(inside).writeAsStringSync('artefact content line\n');
+    final outsideDir = Directory(Directory.systemTemp.createTempSync('gantry_room_outside_').resolveSymbolicLinksSync());
+    addTearDown(() => outsideDir.deleteSync(recursive: true));
+    final outside = '${outsideDir.path}/secret.txt';
+    File(outside).writeAsStringSync('top secret\n');
+
+    final ok = await _call(h, 'GET', '/room/artefact?ref=${Uri.encodeQueryComponent(inside)}');
+    expect(ok.statusCode, 200);
+    final body = await _json(ok);
+    expect(body['ref'], inside);
+    expect(body['content'], contains('artefact content line'));
+    expect('${body['label']}', isNotEmpty);
+
+    final denied = await _call(h, 'GET', '/room/artefact?ref=${Uri.encodeQueryComponent(outside)}');
+    expect(denied.statusCode, 403);
+    expect(await denied.readAsString(), isNot(contains('top secret')));
+
+    final missing = await _call(h, 'GET', '/room/artefact?ref=${Uri.encodeQueryComponent('${fx.root}/missing.txt')}');
+    expect(missing.statusCode, 404);
+    expect((await _call(h, 'GET', '/room/artefact')).statusCode, 400);
+    expect((await _call(h, 'GET', '/room/artefact?ref=%20')).statusCode, 400);
+    expect((await _call(h, 'GET', '/room/artefact?ref=${Uri.encodeQueryComponent(inside)}', token: null)).statusCode, 401);
+  });
+
+  test('[artefact-api] GET /room/journal returns the day journal with clear errors', () async {
+    fx.build(const []);
+    final h = fx.router.handler;
+    await fx.store.upsertJournal(roomId: kGeneralRoomId, day: '2026-01-02', content: 'the journal of the day');
+
+    final ok = await _call(h, 'GET', '/room/journal?room=general&day=2026-01-02');
+    expect(ok.statusCode, 200);
+    final body = await _json(ok);
+    expect(body['roomId'], kGeneralRoomId);
+    expect(body['day'], '2026-01-02');
+    expect(body['content'], 'the journal of the day');
+
+    final bad = await _call(h, 'GET', '/room/journal?room=general&day=yesterday');
+    expect(bad.statusCode, 400);
+    expect(await bad.readAsString(), contains('day must be yyyy-mm-dd'));
+    expect((await _call(h, 'GET', '/room/journal?room=general')).statusCode, 400);
+    expect((await _call(h, 'GET', '/room/journal?day=2026-01-02')).statusCode, 400);
+    final none = await _call(h, 'GET', '/room/journal?room=general&day=2026-01-03');
+    expect(none.statusCode, 404);
+    expect(await none.readAsString(), contains('no journal for general on 2026-01-03'));
+    expect((await _call(h, 'GET', '/room/journal?room=ws-nope&day=2026-01-02')).statusCode, 404);
+    expect((await _call(h, 'GET', '/room/journal?room=general&day=2026-01-02', token: null)).statusCode, 401);
+  });
+
+  test('new store routes answer 503 without a store', () async {
+    final router = RoomRouter(auth: ServerAuth(_token), queue: RunQueue(home: fx.home));
+    expect((await _call(router.handler, 'GET', '/room/artefact?ref=x')).statusCode, 503);
+    expect((await _call(router.handler, 'GET', '/room/journal?room=general&day=2026-01-02')).statusCode, 503);
+    expect((await _call(router.handler, 'POST', '/room/turns/1/retry')).statusCode, 503);
   });
 
   test('unknown voice, empty prompt and unknown room are rejected before streaming', () async {
@@ -546,6 +749,9 @@ void main() {
     final turns = (await _json(res))['turns'] as List;
     expect([for (final t in turns) (t as Map)['content']], ['two', 'three']);
     expect((turns.first as Map)['role'], TurnRole.user);
+    expect((turns.first as Map)['state'], TurnState.ok);
+    expect((turns.first as Map)['error'], '');
+    expect((turns.first as Map)['toolTrace'], isEmpty);
 
     final all = await _call(h, 'GET', '/room/rooms/general/turns');
     expect((await _json(all))['turns'] as List, hasLength(3));
@@ -568,6 +774,7 @@ void main() {
     expect(turn['id'], t.id);
     expect(turn['content'], 'exact words');
     expect(turn['voice'], 'lead');
+    expect(turn['toolTrace'], isEmpty);
     expect((await _call(h, 'GET', '/room/turns/9999')).statusCode, 404);
     expect((await _call(h, 'GET', '/room/turns/abc')).statusCode, 404);
   });
