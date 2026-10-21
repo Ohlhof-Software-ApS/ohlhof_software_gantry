@@ -16,6 +16,8 @@ import '../room/path_roots.dart';
 import '../room/postgres_room_store.dart';
 import '../room/recall_tools.dart';
 import '../room/room_actions.dart';
+import '../room/room_debug_log.dart';
+import '../room/room_models.dart' show Room, kGeneralRoomId;
 import '../room/room_router.dart';
 import '../room/room_service.dart';
 import '../room/room_store.dart';
@@ -84,13 +86,14 @@ class ServerConfig {
 
 /// A running in-process server with its supervisor and room store state.
 class StartedServer {
-  /// Creates the record.
+  /// Creates the record; [debugLog] is the shared request and voice-call ring buffer (optional).
   StartedServer({
     required this.server,
     this.supervisor,
     required this.roomStoreAvailable,
     this.roomStoreReason,
     this.store,
+    this.debugLog,
   });
 
   /// The bound HTTP server.
@@ -107,6 +110,9 @@ class StartedServer {
 
   /// The room store, if connected.
   final RoomStore? store;
+
+  /// The shared debug ring buffer of request and voice-call lines (null when not set).
+  final RoomDebugLog? debugLog;
 
   /// The base URI of the bound server.
   Uri get baseUri => Uri(scheme: 'http', host: server.address.address, port: server.port);
@@ -154,11 +160,95 @@ String _parentOf(String path) {
   return p.substring(0, idx);
 }
 
+void _stderrLog(String message) => stderr.writeln(message);
+
+/// Creates the general room and one `ws-` room per non-dot directory below `configRoot/workspaces` when missing and
+/// returns only the newly created rooms in creation order; existing rooms are never modified, a missing or unreadable
+/// workspaces dir and a failing room are logged through [log] (default stderr) and never thrown.
+Future<List<Room>> seedRooms(RoomStore store, String configRoot, {void Function(String message)? log}) async {
+  final write = log ?? _stderrLog;
+  final existing = <String>{for (final r in await store.listRooms()) r.id};
+  final created = <Room>[];
+
+  Future<void> ensure(String? workspace) async {
+    final label = workspace ?? kGeneralRoomId;
+    try {
+      final room = workspace == null ? await store.ensureRoom() : await store.ensureRoom(workspace: workspace);
+      if (!existing.contains(room.id) && !created.any((r) => r.id == room.id)) created.add(room);
+    } catch (e) {
+      write('room seed: creating room $label failed: $e');
+    }
+  }
+
+  await ensure(null);
+
+  var root = configRoot.trim();
+  while (root.length > 1 && root.endsWith('/')) {
+    root = root.substring(0, root.length - 1);
+  }
+  final path = root == '/' ? '/workspaces' : '$root/workspaces';
+  final dir = Directory(path);
+  if (!dir.existsSync()) {
+    write('room seed: no workspaces dir at $path; only the general room');
+    return created;
+  }
+  final names = <String>[];
+  try {
+    for (final e in dir.listSync()) {
+      if (e is! Directory) continue;
+      final segments = e.path.split('/').where((s) => s.isNotEmpty).toList();
+      if (segments.isEmpty) continue;
+      final name = segments.last;
+      if (name.startsWith('.')) continue;
+      names.add(name);
+    }
+  } on FileSystemException catch (e) {
+    write('room seed: cannot list workspaces dir $path: ${e.osError?.message ?? e.message}; only the general room');
+    return created;
+  }
+  names.sort();
+  for (final name in names) {
+    await ensure(name);
+  }
+  return created;
+}
+
+/// Logs one line per HTTP request (`http METHOD path status ms`, path without the query string) to [out] and to
+/// [debugLog]; a throwing handler is logged with status 500 and the error is rethrown. For streamed (SSE) responses the
+/// ms is the time until the response object was returned. Without [out] the line reaches stdout once through the
+/// sink of [debugLog].
+shelf.Middleware requestLogMiddleware(RoomDebugLog debugLog, {void Function(String line)? out}) {
+  void emit(String line) {
+    try {
+      out?.call(line);
+      debugLog.add(line);
+    } catch (_) {
+      // Logging never breaks a request.
+    }
+  }
+
+  return (shelf.Handler inner) {
+    return (shelf.Request request) async {
+      final watch = Stopwatch()..start();
+      final path = request.requestedUri.path;
+      try {
+        final response = await inner(request);
+        emit(requestLogLine(request.method, path, response.statusCode, watch.elapsedMilliseconds));
+        return response;
+      } catch (_) {
+        emit(requestLogLine(request.method, path, 500, watch.elapsedMilliseconds));
+        rethrow;
+      }
+    };
+  };
+}
+
 /// Starts the Gantry API in this process and returns the running server; the /room/* routes (room store, RoomRouter)
 /// are built and mounted only when [roomEnabled] is true - the default false opens no `ROOM_DB_URL` connection and gives
-/// exactly the pre-room route set. Never calls exit, never sets exitCode and never watches signals; a short token throws
-/// ArgumentError, a bad machine file StateError. [logRequestLines] adds shelf request logging and [log] receives startup
-/// notes such as boot recovery (both off by default).
+/// exactly the pre-room route set. With a connected store the general room and one room per workspace are seeded.
+/// Never calls exit, never sets exitCode and never watches signals; a short token throws ArgumentError, a bad machine
+/// file StateError. One line per HTTP request is always written to stdout and the debug ring buffer; [logRequestLines]
+/// is kept for compatibility only. [log] receives startup notes such as boot recovery.
 Future<StartedServer> startGantryServer(
   ServerConfig config, {
   Spawner? spawner,
@@ -170,6 +260,7 @@ Future<StartedServer> startGantryServer(
 }) async {
   final env = config.environment;
   final auth = ServerAuth(config.token, secureCookie: config.secureCookie);
+  final debugLog = RoomDebugLog();
 
   final configRoot = _absolute(config.configRoot, env);
   final machinePath = _absolute(
@@ -217,19 +308,34 @@ Future<StartedServer> startGantryServer(
       }
     }
 
+    final connected = store;
+    if (connected != null) {
+      try {
+        final created = await seedRooms(connected, configRoot, log: debugLog.add);
+        debugLog.add(
+          created.isEmpty
+              ? 'room seed: all rooms present'
+              : 'room seed: created ${created.length} room(s): ${created.map((r) => r.id).join(', ')}',
+        );
+      } catch (e) {
+        debugLog.add('room seed: failed, the server continues without seeding: $e');
+      }
+    }
+
     RoomService? service;
-    if (store != null) {
+    if (connected != null) {
       service = _buildRoomService(
-        store: store,
+        store: connected,
         configRoot: configRoot,
         home: home,
         machine: machine,
         machinePath: machinePath,
         environment: env,
         providers: providers,
+        debugLog: debugLog,
       );
     }
-    final room = RoomRouter(auth: auth, queue: queue, service: service);
+    final room = RoomRouter(auth: auth, queue: queue, service: service, debugLog: debugLog);
     roomHandler = room.handler;
   } else {
     reason = kRoomDisabledReason;
@@ -242,9 +348,7 @@ Future<StartedServer> startGantryServer(
     machineFile: machinePath,
     roomHandler: roomHandler,
   );
-  final handler = logRequestLines
-      ? shelf.Pipeline().addMiddleware(shelf.logRequests()).addHandler(api.handler)
-      : api.handler;
+  final handler = const shelf.Pipeline().addMiddleware(requestLogMiddleware(debugLog)).addHandler(api.handler);
 
   final HttpServer server;
   try {
@@ -260,6 +364,7 @@ Future<StartedServer> startGantryServer(
     roomStoreAvailable: store != null,
     roomStoreReason: store == null ? reason : null,
     store: store,
+    debugLog: debugLog,
   );
 }
 
@@ -271,6 +376,7 @@ RoomService _buildRoomService({
   required String machinePath,
   required Map<String, String> environment,
   Map<String, StructuredProvider>? providers,
+  required RoomDebugLog debugLog,
 }) {
   final voices = VoiceConfig.load(configRoot);
   final built = providers ?? buildProviders(machine, environment).providers;
@@ -282,7 +388,7 @@ RoomService _buildRoomService({
     voices: voices,
     caller: caller,
     assembler: ContextAssembler(store),
-    condenser: Condenser(store, roomVoiceInvoke(caller)),
+    condenser: Condenser(store, roomVoiceInvoke(caller, debugLog: debugLog)),
     recallTools: RecallTools(store, roots),
     tools: RoomTools(roots: roots, runs: RunReaders(home: home), environment: environment),
     inbox: EscalationInbox(home: home, store: store),
@@ -293,5 +399,6 @@ RoomService _buildRoomService({
       machineFile: machinePath,
       environment: environment,
     ),
+    debugLog: debugLog,
   );
 }
