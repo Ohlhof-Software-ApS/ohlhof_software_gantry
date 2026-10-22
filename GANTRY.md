@@ -1,4 +1,4 @@
-# GANTRY.md — Gantry: what it is, how to drive it, what we learned
+# GANTRY.md — Gantry: Read gantry_workspaces/docs/AI-FAQ.md and gantry_workspaces/docs/CONTEXT.md first
 
 > **Purpose.** Everything an AI sparring partner (or Frank after a break) needs to
 > operate Gantry WITHOUT seeing its code. Read `gantry_workspaces/AI-FAQ.md` and
@@ -85,8 +85,7 @@ cd /Users/frankohlhof/Development/ai_projects/ohlhof_software_gantry && fvm dart
 ```
 
 The alias `gantry` = `build/gantry --config-root <config root>` (in `~/.zshrc`). **The
-binary is a snapshot: recompile after every merge into Gantry or core.** API keys come
-from the Keychain via `~/.zshrc` (`source ~/.zshrc` in run terminals).
+binary is a snapshot: recompile after every merge into Gantry or core.** API keys come from the shell (~/.zshrc). gantry serve loads ohlhof_software_gantry/.env via "set -a && source .env && set +a"; Gantry does not read .env itself.
 
 ---
 
@@ -137,11 +136,10 @@ limits: {maxConcurrentRuns: 5, commandTimeout: 20m}
 |---|---|---|
 | dart | `static: "{dart} pub get && {dart} analyze --fatal-infos"`, `unit: "{dart} pub get && {dart} test"` | `[.dart, .json]` |
 | flutter | `static: "{flutter} pub get && {flutter} analyze"`, `unit: "{flutter} pub get && {flutter} test"` | `[.dart]` |
-| vite-react | `static: "{npm} ci && {npx} tsc -p tsconfig.app.json --noEmit"`, `build: "{npm} ci && {npm} run build"` | built-in |
-| node-lab | none | built-in |
+| vite-react | `static: "{npm} ci && {npx} tsc -p tsconfig.app.json --noEmit"`, `build: "{npm} ci && {npm} run build"`, `unit: "{npm} ci && {npx} vitest run --passWithNoTests"` | built-in |
+| node-lab | `static: node --check over src/**/*.mjs`, `unit: node --test` | built-in |
 
-Flutter gates never run `test/live` (needs `LIVE=1`), `integration_test/` or lab E2E. The
-web has no unit gate (no test framework yet).
+Flutter gates never run `test/live` (needs `LIVE=1`), `integration_test/` or lab E2E.
 
 ### 4.3 workspace.yaml
 
@@ -316,6 +314,17 @@ Never put `<` before an escalation id in zsh.
 - **Failed calls stream the full cap** (~5–8 min each on Lyceum).
 - **Run branches accumulate** in local repos (`merge: manual` pushes them); delete with
   `git branch --list 'gantry/*' | xargs git branch -D`.
+- Fix WPs see only the files their follow-up lists; requirements added to a fix answer
+  outside those files are silently dropped. Put them into the next run as decisions.
+- Investigate previews every file in its scope; keep undecided or personal files outside.
+- Vitest output is unparsed: red-first can't evaluate web tests and real test failures
+  are classified as env_failure.
+- A run can end with status "failed" although the review was accepted and final gates
+  are green (stale red WP outcomes).
+- Decision ids: lowercase start, at most 16 characters.
+- Blast radius = pubspec path deps + workspace edges, transitive.
+- An unparsed vitest failure is classified env_failure, which skips the per-WP fix
+  attempts; one red WP then fails the whole run (room-web-3, 10-22).
 
 ---
 
@@ -365,17 +374,20 @@ cd ~/gantry-home/runs/<runId> && jq -r '.workPackages[] | "\(.index) \(.title)\n
 
 ---
 
-## 11. Proven vs. unproven (2026-10-18)
+## 11. Proven vs. unproven (2026-10-22)
 
 | Proven live | Not yet live |
 |---|---|
 | investigate (8 models), investigate-only audits | capture step in a real run |
 | two-phase derive, open questions + `conflictsWith`, ownership rule | auto-merge, server mode, mail, Codemagic |
-| fallback chains (sticky per WP, per call outside), diagnosis + handover | **fix-round revert path** (guard never triggered; all fix rounds green) |
+| fallback chains (sticky per WP, per call outside), diagnosis + handover | |
 | routable `derive`/`fix`, senior fix on Kimi | sliced review, panel review |
 | fix rounds with full attempts; convergent re-review | non-Claude sole judge |
-| review-only (`gantry review`), run untouched | real EFH feature runs (phase 2 starts) |
+| review-only (`gantry review`), run untouched | |
 | baseline gates, triage self-heal, scoped commits, committed diffstat | |
+| real EFH feature runs (phase 2 starts) | |
+| **fix-round revert path** (guard never triggered; all fix rounds green) | |
+| gantry serve + rooms | |
 
 ---
 
