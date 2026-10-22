@@ -226,7 +226,10 @@ void main() {
       final items = schema['items'] as Map;
       final props = items['properties'] as Map;
       final kind = props['kind'] as Map;
-      expect((kind['enum'] as List).toSet(), {'answer', 'validate', 'run', 'cancel', 'merge'});
+      expect(
+        (kind['enum'] as List).toSet(),
+        {'answer', 'validate', 'run', 'cancel', 'merge', 'write_file', 'command'},
+      );
       for (final spec in kRoomActionSpecs.values) {
         for (final p in spec.params) {
           expect(props.containsKey(p.name), isTrue, reason: '${spec.kind}.${p.name}');
@@ -346,6 +349,206 @@ void main() {
     await injected.approve(_id(a));
     expect(shell.calls.last.$3, repo);
     expect(shell.calls.last.$2, ['merge', '--ff-only', 'gantry/$_runId']);
+  });
+
+  group('write_file', () {
+    late RoomActions wa;
+
+    setUp(() {
+      Directory('$cfg/tmp').createSync(recursive: true);
+      wa = RoomActions(
+        store: MemoryRoomStore(),
+        home: home,
+        configRoot: cfg,
+        gantryBin: '/opt/gantry/bin/gantry',
+        shell: shell,
+        environment: {'PATH': '/usr/bin:/bin', 'HOME': home, 'DEMO_TOKEN': 'supersecretvalue123'},
+      );
+    });
+
+    test('a path outside the write roots is refused with 400', () async {
+      await expectLater(
+        wa.propose(kind: ActionKind.writeFile, params: {'path': '$root/elsewhere.txt', 'content': 'x'}),
+        _code(400),
+      );
+      await expectLater(
+        wa.propose(kind: ActionKind.writeFile, params: {'path': '$cfg/machine/machine.yaml', 'content': 'x'}),
+        _code(400),
+      );
+      expect(await wa.list(), isEmpty);
+      expect(File('$root/elsewhere.txt').existsSync(), isFalse);
+    });
+
+    test('a path containing .. is refused with 400', () async {
+      await expectLater(
+        wa.propose(kind: ActionKind.writeFile, params: {'path': '$cfg/tmp/../machine/x.yaml', 'content': 'x'}),
+        _code(400),
+      );
+      await expectLater(
+        wa.propose(kind: ActionKind.writeFile, params: const {'path': 'tmp/../tmp/a.txt', 'content': 'x'}),
+        _code(400),
+      );
+      expect(await wa.list(), isEmpty);
+    });
+
+    test('a new file inside tmp stores newFile and a diff and writes nothing before approve', () async {
+      final a = await wa.propose(
+        kind: ActionKind.writeFile,
+        params: {'path': '$cfg/tmp/new.txt', 'content': 'hello\n'},
+      );
+      expect(a.status, ActionStatus.proposed);
+      expect(a.params['path'], '$cfg/tmp/new.txt');
+      expect(a.params['newFile'], isTrue);
+      expect('${a.params['diff']}', isNotEmpty);
+      expect(a.params['bytes'], 6);
+      expect(a.params['content'], 'hello\n');
+      expect(_argv(a), ['write_file', '$cfg/tmp/new.txt']);
+      expect(File('$cfg/tmp/new.txt').existsSync(), isFalse);
+      expect(shell.calls, isEmpty);
+    });
+
+    test('an existing file stores a unified diff with the old and new lines', () async {
+      File('$cfg/tmp/x.txt').writeAsStringSync('old\n');
+      final a = await wa.propose(kind: ActionKind.writeFile, params: const {'path': 'tmp/x.txt', 'content': 'new\n'});
+      expect(a.params['path'], '$cfg/tmp/x.txt');
+      expect(a.params['newFile'], isFalse);
+      final diff = '${a.params['diff']}';
+      expect(diff, contains('-old'));
+      expect(diff, contains('+new'));
+      expect(File('$cfg/tmp/x.txt').readAsStringSync(), 'old\n');
+    });
+
+    test('approve writes the exact content and logs path, bytes and diff', () async {
+      File('$cfg/tmp/x.txt').writeAsStringSync('old\n');
+      final a = await wa.propose(
+        kind: ActionKind.writeFile,
+        params: {'path': '$cfg/tmp/x.txt', 'content': 'new\n'},
+      );
+      final done = await wa.approve(_id(a));
+      expect(File('$cfg/tmp/x.txt').readAsStringSync(), 'new\n');
+      expect(done.status, ActionStatus.executed);
+      expect(done.exitCode, 0);
+      expect(done.outputTail, contains('$cfg/tmp/x.txt'));
+      expect(done.outputTail, contains('4 bytes'));
+      expect(done.outputTail, contains('+new'));
+      expect(shell.calls, isEmpty);
+      await expectLater(wa.approve(_id(a)), _code(409));
+    });
+
+    test('a secret in the content is stored redacted', () async {
+      final a = await wa.propose(
+        kind: ActionKind.writeFile,
+        params: {'path': '$cfg/tmp/s.txt', 'content': 'key=supersecretvalue123\n'},
+      );
+      expect('${a.params['content']}', isNot(contains('supersecretvalue123')));
+      expect('${a.params['diff']}', isNot(contains('supersecretvalue123')));
+      expect('${a.params['content']}', contains('[redacted]'));
+    });
+  });
+
+  group('command', () {
+    late RoomActions ca;
+
+    setUp(() {
+      ca = RoomActions(
+        store: MemoryRoomStore(),
+        home: home,
+        configRoot: cfg,
+        gantryBin: '/opt/gantry/bin/gantry',
+        shell: shell,
+        environment: {
+          'PATH': '/usr/bin:/bin',
+          'HOME': home,
+          'DEMO_TOKEN': 'supersecretvalue123',
+          'SHORT_KEY': 'abc',
+        },
+      );
+    });
+
+    test('a deny-pattern command is dangerous; plain approve is refused, confirm executes', () async {
+      final a = await ca.propose(kind: ActionKind.command, params: const {'command': 'git push origin main'});
+      expect(a.status, ActionStatus.proposed);
+      expect(a.params['dangerous'], isTrue);
+      expect('${a.params['matchedPattern']}', isNotEmpty);
+      expect(a.params['cwd'], root);
+      expect(_argv(a), ['git push origin main']);
+      expect(shell.calls, isEmpty);
+
+      await expectLater(ca.approve(_id(a)), _refused('confirm'));
+      expect((await ca.list()).single.status, ActionStatus.proposed);
+      expect(shell.calls, isEmpty);
+
+      final done = await ca.approve(_id(a), confirm: true);
+      expect(done.status, ActionStatus.executed);
+      expect(shell.calls, hasLength(1));
+      final call = shell.calls.single;
+      expect(call.$2, contains('-c'));
+      expect(call.$2.last, 'git push origin main');
+      expect(call.$3, root);
+    });
+
+    test('a harmless command executes with a plain approve; nothing runs on propose', () async {
+      final a = await ca.propose(kind: ActionKind.command, params: const {'command': '  echo hi  '});
+      expect(a.params['command'], 'echo hi');
+      expect(a.params['dangerous'], isFalse);
+      expect(a.params['matchedPattern'], '');
+      expect(shell.calls, isEmpty);
+      final done = await ca.approve(_id(a));
+      expect(done.status, ActionStatus.executed);
+      expect(done.exitCode, 0);
+      expect(shell.calls, hasLength(1));
+      expect(shell.calls.single.$2.last, 'echo hi');
+    });
+
+    test('a working directory outside the read roots is refused with 400', () async {
+      await expectLater(ca.propose(kind: ActionKind.command, params: const {'command': 'ls', 'cwd': '/'}), _code(400));
+      expect(await ca.list(), isEmpty);
+      expect(shell.calls, isEmpty);
+    });
+
+    test('the output tail is redacted; short values stay visible', () async {
+      shell.script = (_, _) => _result(0, 'token=supersecretvalue123 short=abc');
+      final a = await ca.propose(kind: ActionKind.command, params: const {'command': r'echo $DEMO_TOKEN'});
+      final done = await ca.approve(_id(a));
+      expect(done.outputTail, contains('[redacted]'));
+      expect(done.outputTail, isNot(contains('supersecretvalue123')));
+      expect(done.outputTail, contains('abc'));
+      final text = actionResultText(done);
+      expect(text, startsWith('action #${done.id} command executed exit 0'));
+      expect(text, contains('[redacted]'));
+      expect(text, isNot(contains('supersecretvalue123')));
+    });
+
+    test('a non-zero exit is stored as failed', () async {
+      shell.script = (_, _) => _result(2, 'boom');
+      final a = await ca.propose(kind: ActionKind.command, params: const {'command': 'false'});
+      final done = await ca.approve(_id(a));
+      expect(done.status, ActionStatus.failed);
+      expect(done.exitCode, 2);
+      expect(done.error, 'exit 2');
+      expect(done.outputTail, contains('boom'));
+    });
+  });
+
+  group('new action specs', () {
+    test('kRoomActionSpecs contains write_file and command', () {
+      expect(kRoomActionSpecs.keys, containsAll([ActionKind.writeFile, ActionKind.command]));
+      expect(kRoomActionSpecs[ActionKind.writeFile]!.requiredParams, ['path', 'content']);
+      expect(kRoomActionSpecs[ActionKind.command]!.requiredParams, ['command']);
+      expect(kRoomActionSpecs[ActionKind.command]!.optionalParams, ['cwd']);
+    });
+
+    test('roomProposalProperty lists the new kinds and parameters', () {
+      final schema = roomProposalProperty().toSchema(SchemaDialect.claude);
+      final props = (schema['items'] as Map)['properties'] as Map;
+      expect((props['kind'] as Map)['enum'] as List, containsAll(['write_file', 'command']));
+      expect(props.keys, containsAll(['content', 'cwd', 'command', 'path']));
+    });
+
+    test('proposalFromJson keeps content verbatim', () {
+      final p = proposalFromJson({'kind': 'write_file', 'path': ' tmp/a.txt ', 'content': 'a\n'});
+      expect(p.params, {'path': 'tmp/a.txt', 'content': 'a\n'});
+    });
   });
 
   group('GANTRY_BIN default', () {

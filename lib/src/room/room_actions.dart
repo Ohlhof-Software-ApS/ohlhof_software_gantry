@@ -12,7 +12,10 @@ import '../sandbox/workspace_sandbox.dart';
 import '../server/run_queue.dart';
 import '../server/supervisor.dart' show resolveGantryBin;
 import 'path_roots.dart';
+import 'room_command_runner.dart';
+import 'room_file_writer.dart';
 import 'room_models.dart';
+import 'room_redactor.dart';
 import 'room_store.dart';
 
 /// One parameter of an action kind: its name, what it means and whether the kind requires it.
@@ -127,6 +130,39 @@ const Map<String, RoomActionSpec> kRoomActionSpecs = {
       ),
     ],
   ),
+  ActionKind.writeFile: RoomActionSpec(
+    kind: ActionKind.writeFile,
+    summary: 'write one whole text file inside the write roots (diff shown before approval)',
+    params: [
+      RoomActionParam(
+        name: 'path',
+        description:
+            'File path, absolute or relative to the config root; must lie inside the write roots '
+            '(workspaces, room, stacks or tmp below the config root) and must not contain "..".',
+        required: true,
+      ),
+      RoomActionParam(
+        name: 'content',
+        description: 'The full new file content (the whole file, not a diff).',
+        required: true,
+      ),
+    ],
+  ),
+  ActionKind.command: RoomActionSpec(
+    kind: ActionKind.command,
+    summary: 'run one exact shell command line after approval (timeout, output tail returned)',
+    params: [
+      RoomActionParam(
+        name: 'command',
+        description: 'The exact shell command line to run after approval.',
+        required: true,
+      ),
+      RoomActionParam(
+        name: 'cwd',
+        description: 'Working directory inside the read roots (default: the first read root).',
+      ),
+    ],
+  ),
 };
 
 /// The action kinds a voice may propose (the keys of `kRoomActionSpecs`).
@@ -136,6 +172,8 @@ const List<String> kRoomActionKinds = [
   ActionKind.run,
   ActionKind.cancel,
   ActionKind.merge,
+  ActionKind.writeFile,
+  ActionKind.command,
 ];
 
 /// Max chars of command output kept with an executed action.
@@ -216,7 +254,7 @@ String roomActionHelpText() {
   return sb.toString().trimRight();
 }
 
-/// Kind and non-empty parameters of one proposal item of the flat schema; never throws (`validate` refuses bad ones).
+/// Kind and non-empty parameters of one proposal item of the flat schema (`content` kept verbatim); never throws (`validate` refuses bad ones).
 ({String kind, Map<String, String> params}) proposalFromJson(Map<String, dynamic> item) {
   final kind = '${item['kind'] ?? ''}'.trim();
   final params = <String, String>{};
@@ -225,9 +263,16 @@ String roomActionHelpText() {
     final v = e.value;
     if (v is! String && v is! num) continue;
     final s = '$v'.trim();
-    if (s.isNotEmpty) params[e.key] = s;
+    if (s.isNotEmpty) params[e.key] = e.key == 'content' ? '$v' : s;
   }
   return (kind: kind, params: params);
+}
+
+/// The tool-result text of an executed action for the proposing voice: a header line plus the stored (already redacted) output tail or error.
+String actionResultText(RoomAction a) {
+  final head = 'action #${a.id} ${a.kind} ${a.status}${a.exitCode == null ? '' : ' exit ${a.exitCode}'}';
+  final body = a.outputTail.trim().isNotEmpty ? a.outputTail : a.error;
+  return body.trim().isEmpty ? head : '$head\n$body';
 }
 
 /// Resolves the developer repo path of [project] ('' = the only project) of run [runId]; throws `RoomActionException` (400) when it cannot.
@@ -248,9 +293,9 @@ class RoomActionException implements Exception {
   String toString() => 'RoomActionException($statusCode): $message';
 }
 
-/// Approval-gated Gantry actions: voices propose, only [approve] executes (argv, no shell).
+/// Approval-gated Gantry actions: voices propose, only [approve] executes.
 class RoomActions {
-  /// Creates the action service; [environment] is passed explicitly to every process, `repoResolver` replaces the workspace.yaml lookup of merge (tests).
+  /// Creates the action service; [environment] is passed explicitly to every process, `repoResolver` replaces the workspace.yaml lookup of merge (tests); write roots, read roots, deny patterns and the redactor default to the decision defaults.
   RoomActions({
     required this.store,
     required String home,
@@ -260,12 +305,21 @@ class RoomActions {
     this.shell = const ShellRunner(),
     Map<String, String>? environment,
     this.timeout = const Duration(minutes: 20),
+    this.commandTimeout = const Duration(seconds: 300),
+    List<String>? writeRoots,
+    PathRoots? readRoots,
+    List<String>? denyPatterns,
+    RoomRedactor? redactor,
     DateTime Function()? now,
     this._repoResolver,
   }) : home = _trim(home),
        configRoot = _trim(configRoot),
        environment = Map.unmodifiable(environment ?? Platform.environment),
        gantryBin = _bin(gantryBin, environment ?? Platform.environment),
+       writeRoots = List.unmodifiable(writeRoots ?? defaultRoomWriteRoots(_trim(configRoot))),
+       readRoots = readRoots ?? PathRoots([_parentOf(_trim(configRoot)), _trim(home)]),
+       denyPatterns = List.unmodifiable(denyPatterns ?? kDefaultCommandDenyPatterns),
+       redactor = redactor ?? RoomRedactor.fromEnvironment(environment ?? Platform.environment),
        _now = now ?? _utcNow;
 
   /// The room store persisting the actions.
@@ -283,14 +337,29 @@ class RoomActions {
   /// The gantry executable (see `resolveGantryBin`).
   final String gantryBin;
 
-  /// Runs the processes (argv, no shell).
+  /// Runs the processes.
   final ShellRunner shell;
 
   /// The explicit child environment.
   final Map<String, String> environment;
 
-  /// Timeout of one executed command.
+  /// Timeout of one executed gantry or git command.
   final Duration timeout;
+
+  /// Timeout of one command action.
+  final Duration commandTimeout;
+
+  /// The roots a write_file action may write inside.
+  final List<String> writeRoots;
+
+  /// The read roots a command working directory must lie inside.
+  final PathRoots readRoots;
+
+  /// The hard-deny patterns that mark a command as dangerous.
+  final List<String> denyPatterns;
+
+  /// Redacts secret values before output, content or errors are stored.
+  final RoomRedactor redactor;
 
   final DateTime Function() _now;
 
@@ -306,6 +375,12 @@ class RoomActions {
     return p;
   }
 
+  static String _parentOf(String path) {
+    final idx = path.lastIndexOf('/');
+    if (idx <= 0) return '/';
+    return path.substring(0, idx);
+  }
+
   static String _bin(String? explicit, Map<String, String> env) =>
       resolveGantryBin(explicit: explicit, environment: env);
 
@@ -314,6 +389,10 @@ class RoomActions {
   static Map<String, Object?> _json(RoomAction a) => Map<String, Object?>.from(a.toJson());
 
   static String _statusOf(Map<String, Object?> j) => '${j['status'] ?? ''}';
+
+  static bool _truthy(Object? v) => v == true || '${v ?? ''}'.trim().toLowerCase() == 'true';
+
+  static bool _hasDotDot(String p) => p.replaceAll('\\', '/').split('/').any((s) => s.trim() == '..');
 
   static Map<String, String> _paramsOf(Object? raw) {
     Object? v = raw;
@@ -352,6 +431,17 @@ class RoomActions {
   }
 
   static bool _safeName(String name) => name.isNotEmpty && !name.contains('/') && !name.contains('..');
+
+  RoomFileWriter _writer() => RoomFileWriter(configRoot: configRoot, writeRoots: writeRoots, redact: redactor.redact);
+
+  RoomCommandRunner _runner() => RoomCommandRunner(
+    readRoots: readRoots,
+    denyPatterns: denyPatterns,
+    environment: environment,
+    redact: redactor.redact,
+    shell: shell,
+    timeout: commandTimeout,
+  );
 
   /// The developer repo path of [project] ('' = the only project) of run [runId], read from the run's workspace.yaml (config root first, then the frozen copy in the run folder); throws [RoomActionException] (400) naming the runId.
   String resolveMergeRepo(String runId, String project) {
@@ -464,6 +554,20 @@ class RoomActions {
         }
       case ActionKind.cancel:
         return {'runId': _runId(present, kind)};
+      case ActionKind.writeFile:
+        final path = _req(present, 'path', kind);
+        if (_hasDotDot(path)) {
+          throw RoomActionException(
+            400,
+            'write_file: path "$path" contains ".." - give a path inside the write roots (${writeRoots.join(', ')})',
+          );
+        }
+        return {'path': path, 'content': present['content']!};
+      case ActionKind.command:
+        final line = _req(present, 'command', kind);
+        if (line.contains('\u0000')) throw const RoomActionException(400, 'command contains a NUL character');
+        final cwd = (present['cwd'] ?? '').trim();
+        return {'command': line, if (cwd.isNotEmpty) 'cwd': cwd};
       default:
         final runId = _runId(present, kind);
         final project = (present['project'] ?? '').trim();
@@ -476,7 +580,7 @@ class RoomActions {
     }
   }
 
-  /// The exact argv of [kind] with [params] (global gantry options before the command).
+  /// The exact argv of [kind] with [params] (global gantry options before the command; display argv for write_file and command).
   List<String> argvFor(String kind, Map<String, String> params) {
     final m = machineFile;
     final g = [gantryBin, '--config-root', configRoot, '--home', home, if (m != null) ...['--machine', m]];
@@ -499,26 +603,97 @@ class RoomActions {
         return [...g, 'cancel', params['runId'] ?? ''];
       case 'merge':
         return ['git', 'merge', '--ff-only', WorkspaceSandbox.branchFor(params['runId'] ?? '')];
+      case ActionKind.writeFile:
+        return ['write_file', params['path'] ?? ''];
+      case ActionKind.command:
+        return [params['command'] ?? ''];
       default:
         throw RoomActionException(400, 'unknown action kind "$kind"');
     }
   }
 
-  /// Stores a proposed action with its argv; never runs anything.
+  Map<String, Object?> _prepareWrite(Map<String, String> clean) {
+    final raw = clean['path'] ?? '';
+    final content = clean['content'] ?? '';
+    if (_hasDotDot(raw)) {
+      throw RoomActionException(400, 'write_file: path "$raw" contains ".."');
+    }
+    final RoomWritePlan plan;
+    try {
+      plan = _writer().prepare(raw, content);
+    } on RoomToolDenied catch (e) {
+      throw RoomActionException(
+        400,
+        'write_file refused for "$raw": ${e.reason} (write roots: ${writeRoots.join(', ')})',
+      );
+    } on FileSystemException catch (e) {
+      throw RoomActionException(400, 'write_file refused for "$raw": ${e.message}');
+    }
+    final stored = redactor.redact(content);
+    return {
+      'path': plan.path,
+      'content': stored,
+      'diff': redactor.redact(plan.diff),
+      'newFile': plan.isNewFile,
+      'bytes': utf8.encode(stored).length,
+    };
+  }
+
+  Map<String, Object?> _prepareCommand(Map<String, String> clean) {
+    final runner = _runner();
+    final String line;
+    try {
+      line = runner.normalizeCommandLine(clean['command'] ?? '');
+    } on RoomToolDenied catch (e) {
+      throw RoomActionException(400, 'command refused: ${e.reason}');
+    }
+    final cwdRaw = clean['cwd'] ?? (readRoots.roots.isEmpty ? '' : readRoots.roots.first);
+    final String cwd;
+    try {
+      cwd = runner.resolveWorkingDirectory(cwdRaw);
+    } on RoomToolDenied catch (e) {
+      throw RoomActionException(
+        400,
+        'command: working directory "$cwdRaw" refused: ${e.reason} (read roots: ${readRoots.roots.join(', ')})',
+      );
+    }
+    final matches = runner.dangerousMatches(line);
+    return {
+      'command': line,
+      'cwd': cwd,
+      'dangerous': matches.isNotEmpty,
+      'matchedPattern': matches.isEmpty ? '' : matches.first,
+    };
+  }
+
+  /// Stores a proposed action with its argv (write_file with its diff, command with its dangerous flag); never runs anything.
   Future<RoomAction> propose({
     required String kind,
     required Map<String, String> params,
     String proposedBy = 'lead',
     String roomId = kGeneralRoomId,
   }) async {
-    final clean = validate(kind.trim(), params);
+    final k = kind.trim();
+    final clean = validate(k, params);
+    final Map<String, Object?> stored;
+    final List<String> argv;
+    if (k == ActionKind.writeFile) {
+      stored = _prepareWrite(clean);
+      argv = argvFor(k, {'path': '${stored['path']}'});
+    } else if (k == ActionKind.command) {
+      stored = _prepareCommand(clean);
+      argv = argvFor(k, {'command': '${stored['command']}'});
+    } else {
+      stored = clean;
+      argv = argvFor(k, clean);
+    }
     final at = _iso();
     final action = RoomAction.fromJson({
       'id': 0,
       'roomId': roomId,
-      'kind': kind.trim(),
-      'params': clean,
-      'argv': argvFor(kind.trim(), clean),
+      'kind': k,
+      'params': stored,
+      'argv': argv,
       'status': ActionStatus.proposed,
       'proposedBy': proposedBy,
       'created': at,
@@ -534,17 +709,25 @@ class RoomActions {
     return found;
   }
 
-  /// Approves a proposed action and executes it; failures are recorded as data.
-  Future<RoomAction> approve(String actionId) async {
-    final current = _json(await _load(actionId));
+  /// Approves a proposed action and executes it; a dangerous command needs [confirm], failures are recorded as data.
+  Future<RoomAction> approve(String actionId, {bool confirm = false}) async {
+    final loaded = await _load(actionId);
+    final current = _json(loaded);
     final status = _statusOf(current);
     if (status != ActionStatus.proposed) {
       throw RoomActionException(409, 'action $actionId is $status - only proposed actions can be approved');
+    }
+    if (loaded.kind == ActionKind.command && _truthy(loaded.params['dangerous']) && !confirm) {
+      final pattern = '${loaded.params['matchedPattern'] ?? ''}';
+      throw RoomActionException(400, 'dangerous command (matches "$pattern") needs an approval with confirm');
     }
     current['status'] = ActionStatus.approved;
     current['approvedAt'] = _iso();
     final approved = _json(await store.saveAction(RoomAction.fromJson(current)));
     final kind = '${approved['kind'] ?? current['kind'] ?? ''}';
+    if (kind == ActionKind.writeFile) return _executeWrite(approved, loaded);
+    if (kind == ActionKind.command) return _executeCommand(approved, loaded);
+
     final params = _paramsOf(approved['params'] ?? current['params']);
     var argv = _argvOf(approved['argv'] ?? current['argv']);
     if (argv.isEmpty) argv = argvFor(kind, params);
@@ -567,12 +750,63 @@ class RoomActions {
       ..['status'] = ActionStatus.executed
       ..['executedAt'] = _iso()
       ..['exitCode'] = outcome.exitCode
-      ..['outputTail'] = _cap(outcome.tail);
+      ..['outputTail'] = _cap(redactor.redact(outcome.tail));
+    return store.saveAction(RoomAction.fromJson(approved));
+  }
+
+  Future<RoomAction> _executeWrite(Map<String, Object?> approved, RoomAction action) async {
+    final path = '${action.params['path'] ?? ''}';
+    final content = '${action.params['content'] ?? ''}';
+    final storedDiff = '${action.params['diff'] ?? ''}';
+    try {
+      final r = await _writer().write(path, content);
+      final diff = r.diff.isEmpty ? storedDiff : r.diff;
+      approved
+        ..['status'] = ActionStatus.executed
+        ..['executedAt'] = _iso()
+        ..['exitCode'] = 0
+        ..['outputTail'] = _capHead(redactor.redact('wrote ${r.path} (${r.byteCount} bytes)\n$diff'));
+    } catch (e) {
+      final message = e is RoomToolDenied ? e.reason : '$e';
+      approved
+        ..['status'] = ActionStatus.failed
+        ..['executedAt'] = _iso()
+        ..['error'] = redactor.redact('write_file $path failed: $message');
+    }
+    return store.saveAction(RoomAction.fromJson(approved));
+  }
+
+  Future<RoomAction> _executeCommand(Map<String, Object?> approved, RoomAction action) async {
+    final line = '${action.params['command'] ?? ''}';
+    final cwd = '${action.params['cwd'] ?? ''}';
+    try {
+      final r = await _runner().run(line, workingDirectory: cwd);
+      approved
+        ..['executedAt'] = _iso()
+        ..['exitCode'] = r.exitCode
+        ..['outputTail'] = _cap(redactor.redact(r.outputTail));
+      if (r.isSuccess) {
+        approved['status'] = ActionStatus.executed;
+      } else {
+        approved
+          ..['status'] = ActionStatus.failed
+          ..['error'] = r.timedOut ? 'timed out after ${commandTimeout.inSeconds}s' : 'exit ${r.exitCode}';
+      }
+    } catch (e) {
+      final message = e is RoomToolDenied ? e.reason : '$e';
+      approved
+        ..['status'] = ActionStatus.failed
+        ..['executedAt'] = _iso()
+        ..['error'] = redactor.redact('command failed: $message');
+    }
     return store.saveAction(RoomAction.fromJson(approved));
   }
 
   static String _cap(String text) =>
       text.length <= kActionOutputTailChars ? text : text.substring(text.length - kActionOutputTailChars);
+
+  static String _capHead(String text) =>
+      text.length <= kActionOutputTailChars ? text : text.substring(0, kActionOutputTailChars);
 
   static String _resolved(String path) {
     final n = PathRoots.normalize(path);

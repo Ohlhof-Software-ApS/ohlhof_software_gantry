@@ -119,8 +119,14 @@ abstract final class ActionKind {
   /// git merge --ff-only of a run branch.
   static const String merge = 'merge';
 
+  /// Write one file inside the write roots.
+  static const String writeFile = 'write_file';
+
+  /// One shell command line.
+  static const String command = 'command';
+
   /// Every action kind.
-  static const List<String> all = [answer, validate, run, cancel, merge];
+  static const List<String> all = [answer, validate, run, cancel, merge, writeFile, command];
 }
 
 /// The statuses of an action (transitions are enforced by the action service, not here).
@@ -194,6 +200,34 @@ class Room {
   Map<String, Object?> toJson() => {'id': id, 'kind': kind, 'workspace': workspace, 'created': _iso(created)};
 }
 
+/// An image attached to a turn; the bytes travel only while the turn is processed.
+class TurnAttachment {
+  /// Creates an attachment; [id] 0 means not stored yet.
+  const TurnAttachment({this.id = 0, required this.mimeType, required this.sizeBytes, this.base64Data});
+
+  /// Id assigned by the store (0 before it is stored).
+  final int id;
+
+  /// The mime type (image/png, image/jpeg or image/webp).
+  final String mimeType;
+
+  /// The size of the image in bytes.
+  final int sizeBytes;
+
+  /// The base64 image bytes while a turn is processed; never serialized.
+  final String? base64Data;
+
+  /// Parses an attachment tolerantly; missing values become 0 or ''.
+  factory TurnAttachment.fromJson(Map<String, dynamic> json) => TurnAttachment(
+    id: _int(json, 'id'),
+    mimeType: _str(json, 'mimeType'),
+    sizeBytes: _int(json, 'sizeBytes'),
+  );
+
+  /// JSON representation (id, mime type and size only, never the bytes).
+  Map<String, Object?> toJson() => {'id': id, 'mimeType': mimeType, 'sizeBytes': sizeBytes};
+}
+
 /// A verbatim conversation row (M0).
 class Turn {
   /// Creates a turn; [id] 0 means not stored yet, [state] defaults to ok.
@@ -207,6 +241,7 @@ class Turn {
     required this.created,
     this.state = TurnState.ok,
     this.error = '',
+    this.attachments = const [],
   });
 
   /// Global, increasing id assigned by the store.
@@ -236,11 +271,14 @@ class Turn {
   /// The error of a failed turn ('' when none).
   final String error;
 
+  /// Image attachments of the turn (empty when none).
+  final List<TurnAttachment> attachments;
+
   /// True when the turn's voice call failed.
   bool get isFailed => state == TurnState.failed;
 
-  /// A copy with [state] and [error] replaced (null keeps the current value).
-  Turn copyWith({String? state, String? error}) => Turn(
+  /// A copy with [state], [error] and [attachments] replaced (null keeps the current value).
+  Turn copyWith({String? state, String? error, List<TurnAttachment>? attachments}) => Turn(
     id: id,
     roomId: roomId,
     role: role,
@@ -250,11 +288,13 @@ class Turn {
     created: created,
     state: state ?? this.state,
     error: error ?? this.error,
+    attachments: attachments ?? this.attachments,
   );
 
   /// Parses a turn tolerantly; a missing or unknown state becomes ok.
   factory Turn.fromJson(Map<String, dynamic> json) {
     final state = _str(json, 'state').trim();
+    final rawAttachments = json['attachments'];
     return Turn(
       id: _int(json, 'id'),
       roomId: _str(json, 'roomId'),
@@ -265,10 +305,16 @@ class Turn {
       created: _date(json, 'created'),
       state: TurnState.all.contains(state) ? state : TurnState.ok,
       error: _str(json, 'error'),
+      attachments: rawAttachments is List
+          ? List<TurnAttachment>.unmodifiable([
+              for (final a in rawAttachments)
+                if (a is Map) TurnAttachment.fromJson(a.map((k, v) => MapEntry('$k', v))),
+            ])
+          : const <TurnAttachment>[],
     );
   }
 
-  /// JSON representation.
+  /// JSON representation; `attachments` only appears when the turn has some.
   Map<String, Object?> toJson() => {
     'id': id,
     'roomId': roomId,
@@ -279,6 +325,7 @@ class Turn {
     'created': _iso(created),
     'state': state,
     'error': error,
+    if (attachments.isNotEmpty) 'attachments': [for (final a in attachments) a.toJson()],
   };
 }
 
