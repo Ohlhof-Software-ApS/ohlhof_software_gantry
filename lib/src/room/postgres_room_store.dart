@@ -4,6 +4,7 @@ import 'dart:typed_data';
 import 'package:postgres/postgres.dart';
 
 import 'memory_room_store.dart';
+import 'room_call_record.dart';
 import 'room_migrations.dart';
 import 'room_models.dart';
 import 'room_store.dart';
@@ -14,6 +15,10 @@ const String kRoomDbUrlEnv = 'ROOM_DB_URL';
 final DateTime _epoch = DateTime.fromMillisecondsSinceEpoch(0, isUtc: true);
 
 int _int(Object? v) => v is num ? v.toInt() : int.tryParse('${v ?? ''}'.trim()) ?? 0;
+
+int? _intOrNull(Object? v) => v == null ? null : (v is num ? v.toInt() : int.tryParse('$v'.trim()));
+
+double? _doubleOrNull(Object? v) => v == null ? null : (v is num ? v.toDouble() : double.tryParse('$v'.trim()));
 
 String? _text(Object? v) {
   if (v == null) return null;
@@ -251,9 +256,28 @@ class PostgresRoomStore implements RoomStore {
     'updated': _iso(m['updated']),
   });
 
+  static RoomCallRecord _callFromRow(Map<String, dynamic> m) => RoomCallRecord(
+    id: _int(m['id']),
+    roomId: '${m['room_id'] ?? ''}',
+    turnId: _intOrNull(m['turn_id']),
+    voice: '${m['voice'] ?? ''}',
+    route: '${m['route'] ?? ''}',
+    model: '${m['model'] ?? ''}',
+    inputTokens: _int(m['input_tokens']),
+    outputTokens: _int(m['output_tokens']),
+    costUsd: _doubleOrNull(m['cost_usd']),
+    durationMs: _int(m['duration_ms']),
+    error: '${m['error'] ?? ''}',
+    request: '${m['request'] ?? ''}',
+    created: _time(m['created']) ?? _epoch,
+  );
+
   static const String _turnColumns = 'id, room_id, role, voice, model, content, created, state, error';
 
   static const String _journalColumns = "id, room_id, to_char(day, 'YYYY-MM-DD') as day, content, created";
+
+  static const String _callColumns =
+      'id, room_id, turn_id, voice, route, model, input_tokens, output_tokens, cost_usd, duration_ms, error, created';
 
   @override
   Future<Room> ensureRoom({String? workspace}) async {
@@ -736,6 +760,85 @@ class PostgresRoomStore implements RoomStore {
       return c != 0 ? c : b.id.compareTo(a.id);
     });
     return hits.take(limit).toList();
+  }
+
+  @override
+  Future<RoomCallRecord> saveCallRecord(RoomCallRecord record) async {
+    final created = _unset(record.created) ? _now() : record.created.toUtc();
+    final rows = await _query(
+      'insert into room_calls (room_id, turn_id, voice, route, model, input_tokens, output_tokens, cost_usd, '
+      'duration_ms, error, request, created) values (@room, @turn, @voice, @route, @model, @in, @out, @cost, '
+      '@ms, @error, @request, cast(@created as timestamptz)) returning id, created',
+      {
+        'room': record.roomId,
+        'turn': record.turnId,
+        'voice': record.voice,
+        'route': record.route,
+        'model': record.model,
+        'in': record.inputTokens,
+        'out': record.outputTokens,
+        'cost': record.costUsd,
+        'ms': record.durationMs,
+        'error': record.error,
+        'request': record.request,
+        'created': created.toIso8601String(),
+      },
+    );
+    final row = rows.single;
+    return record.copyWith(id: _int(row['id']), created: _time(row['created']) ?? created);
+  }
+
+  @override
+  Future<List<RoomCallRecord>> listCallRecords({String? roomId, int? turnId}) async {
+    final where = <String>[];
+    final params = <String, Object?>{};
+    if (roomId != null) {
+      where.add('room_id = @room');
+      params['room'] = roomId;
+    }
+    if (turnId != null) {
+      where.add('turn_id = @turn');
+      params['turn'] = turnId;
+    }
+    final clause = where.isEmpty ? '' : 'where ${where.join(' and ')}';
+    final rows = await _query('select $_callColumns from room_calls $clause order by id desc', params);
+    return [for (final r in rows) _callFromRow(r)];
+  }
+
+  @override
+  Future<RoomCallRecord?> callRecord(int id) async {
+    final rows = await _query('select $_callColumns, request from room_calls where id = @id', {'id': id});
+    return rows.isEmpty ? null : _callFromRow(rows.first);
+  }
+
+  @override
+  Future<RoomUsage> callUsage({String? roomId, String? day}) async {
+    final where = <String>[];
+    final params = <String, Object?>{};
+    if (roomId != null) {
+      where.add('room_id = @room');
+      params['room'] = roomId;
+    }
+    if (day != null) {
+      final parsed = DateTime.tryParse(day.trim());
+      if (parsed == null) throw ArgumentError('day must be yyyy-mm-dd, got "$day"');
+      final start = DateTime.utc(parsed.year, parsed.month, parsed.day);
+      where.add('created >= cast(@from as timestamptz) and created < cast(@to as timestamptz)');
+      params['from'] = start.toIso8601String();
+      params['to'] = start.add(const Duration(days: 1)).toIso8601String();
+    }
+    final clause = where.isEmpty ? '' : 'where ${where.join(' and ')}';
+    final rows = await _query('select $_callColumns from room_calls $clause order by id asc', params);
+    return RoomUsage.fromRecords([for (final r in rows) _callFromRow(r)]);
+  }
+
+  @override
+  Future<int> pruneCallRecords({required DateTime olderThan}) async {
+    final rows = await _query(
+      'delete from room_calls where created < cast(@t as timestamptz) returning id',
+      {'t': olderThan.toUtc().toIso8601String()},
+    );
+    return rows.length;
   }
 
   @override

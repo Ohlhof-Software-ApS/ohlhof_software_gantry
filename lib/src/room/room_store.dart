@@ -1,3 +1,4 @@
+import 'room_call_record.dart';
 import 'room_models.dart';
 
 /// Persistence contract of the commando room. PostgreSQL is the production
@@ -93,6 +94,21 @@ abstract interface class RoomStore {
     Set<String> kinds = const {SearchKind.turn, SearchKind.summary, SearchKind.journal},
     int limit = 20,
   });
+
+  /// Stores a voice call record and assigns its id; an epoch created becomes now (UTC). The room need not exist.
+  Future<RoomCallRecord> saveCallRecord(RoomCallRecord record);
+
+  /// Call records newest first (id descending), filtered by [roomId] and [turnId] when given; every request is ''.
+  Future<List<RoomCallRecord>> listCallRecords({String? roomId, int? turnId});
+
+  /// The call record [id] with its request, or null.
+  Future<RoomCallRecord?> callRecord(int id);
+
+  /// Usage rows and totals of the call records, filtered by [roomId] and by [day] (`yyyy-mm-dd`, UTC; null = all days).
+  Future<RoomUsage> callUsage({String? roomId, String? day});
+
+  /// Deletes call records created strictly before [olderThan] and returns how many were deleted.
+  Future<int> pruneCallRecords({required DateTime olderThan});
 
   /// Releases resources.
   Future<void> close();

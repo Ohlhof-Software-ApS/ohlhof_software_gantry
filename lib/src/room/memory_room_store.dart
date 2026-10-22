@@ -1,5 +1,6 @@
 import 'dart:convert';
 
+import 'room_call_record.dart';
 import 'room_models.dart';
 import 'room_store.dart';
 
@@ -21,6 +22,7 @@ class MemoryRoomStore implements RoomStore {
   final Map<int, RoomAction> _actions = {};
   final Map<String, EscalationDecision> _decisions = {};
   final Map<int, TurnAttachmentData> _attachmentData = {};
+  final List<RoomCallRecord> _calls = [];
   int _nextTurn = 1;
   int _nextSummary = 1;
   int _nextJournal = 1;
@@ -28,6 +30,7 @@ class MemoryRoomStore implements RoomStore {
   int _nextAction = 1;
   int _nextDecision = 1;
   int _nextAttachment = 1;
+  int _nextCall = 1;
 
   /// The shared search tokenizer of both room stores: lowercased distinct tokens of [text] in order, split on every run of non-letter, non-digit characters.
   static List<String> tokenize(String text) {
@@ -387,6 +390,43 @@ class MemoryRoomStore implements RoomStore {
       return c != 0 ? c : b.id.compareTo(a.id);
     });
     return hits.length > limit ? hits.sublist(0, limit) : hits;
+  }
+
+  @override
+  Future<RoomCallRecord> saveCallRecord(RoomCallRecord record) async {
+    final stored = record.copyWith(
+      id: _nextCall++,
+      created: _isEpoch(record.created) ? _now() : record.created.toUtc(),
+    );
+    _calls.add(stored);
+    return stored;
+  }
+
+  @override
+  Future<List<RoomCallRecord>> listCallRecords({String? roomId, int? turnId}) async => [
+    for (final r in _calls)
+      if ((roomId == null || r.roomId == roomId) && (turnId == null || r.turnId == turnId)) r.withoutRequest(),
+  ]..sort((a, b) => b.id.compareTo(a.id));
+
+  @override
+  Future<RoomCallRecord?> callRecord(int id) async {
+    for (final r in _calls) {
+      if (r.id == id) return r;
+    }
+    return null;
+  }
+
+  @override
+  Future<RoomUsage> callUsage({String? roomId, String? day}) async => RoomUsage.fromRecords([
+    for (final r in _calls)
+      if ((roomId == null || r.roomId == roomId) && (day == null || callRecordDayKey(r.created) == day.trim())) r,
+  ]);
+
+  @override
+  Future<int> pruneCallRecords({required DateTime olderThan}) async {
+    final before = _calls.length;
+    _calls.removeWhere((r) => r.created.isBefore(olderThan));
+    return before - _calls.length;
   }
 
   @override

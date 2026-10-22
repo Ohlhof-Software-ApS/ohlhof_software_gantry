@@ -18,7 +18,7 @@ class RoomMigration {
   final List<String> statements;
 }
 
-/// Every room migration ordered by version; released migrations are never edited, changes are appended.
+/// The released room migrations 1 to 3 ordered by version; never edited, later versions live in `kAllRoomMigrations`.
 const List<RoomMigration> kRoomMigrations = [
   RoomMigration(
     version: 1,
@@ -147,8 +147,37 @@ create table if not exists turn_attachments (
   ),
 ];
 
-/// Creates the version table when missing and applies every pending migration in version order, each in its own
-/// transaction; returns the versions applied by this call (empty when the schema is current).
+/// Migration 4: the additive `room_calls` table of voice call records plus its indexes (no foreign keys).
+const RoomMigration kRoomCallRecordsMigration = RoomMigration(
+  version: 4,
+  name: 'voice call records',
+  statements: [
+    '''
+create table if not exists room_calls (
+  id bigserial primary key,
+  room_id text not null,
+  turn_id bigint,
+  voice text not null default '',
+  route text not null default '',
+  model text not null default '',
+  input_tokens integer not null default 0,
+  output_tokens integer not null default 0,
+  cost_usd double precision,
+  duration_ms integer not null default 0,
+  error text not null default '',
+  request text not null default '',
+  created timestamptz not null default now()
+)''',
+    'create index if not exists room_calls_room_turn_idx on room_calls (room_id, turn_id, id)',
+    'create index if not exists room_calls_created_idx on room_calls (created)',
+  ],
+);
+
+/// Every room migration in version order: the released `kRoomMigrations` followed by the appended later versions.
+const List<RoomMigration> kAllRoomMigrations = [...kRoomMigrations, kRoomCallRecordsMigration];
+
+/// Creates the version table when missing and applies every pending migration of `kAllRoomMigrations` in version
+/// order, each in its own transaction; returns the versions applied by this call (empty when the schema is current).
 Future<List<int>> applyRoomMigrations(Connection conn) async {
   await conn.execute(
     'create table if not exists $kSchemaVersionTable ('
@@ -161,7 +190,7 @@ Future<List<int>> applyRoomMigrations(Connection conn) async {
     for (final r in rows)
       if (r[0] is num) (r[0] as num).toInt(),
   };
-  final pending = [...kRoomMigrations]..sort((a, b) => a.version.compareTo(b.version));
+  final pending = [...kAllRoomMigrations]..sort((a, b) => a.version.compareTo(b.version));
   final now = <int>[];
   for (final m in pending) {
     if (applied.contains(m.version)) continue;
