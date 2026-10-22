@@ -1,6 +1,7 @@
 /// Normalized gate diagnostics: [Signature]s, the parsers for dart/flutter
-/// analyze, dart/flutter test, tsc and vite build output, the baseline diff
-/// and the environment classification ("gates inform, never mislead").
+/// analyze, dart/flutter test, vitest, tsc and vite build output, the
+/// baseline diff and the environment classification ("gates inform, never
+/// mislead").
 library;
 
 import '../context/surface_map.dart' show normalizeRelPath;
@@ -119,6 +120,12 @@ abstract final class GateOutputParser {
   static final RegExp _tscParen = RegExp(r'^\s*(\S+?)\(\d+,\d+\):\s+(?:error|warning)\s+(TS\d+):\s+(.*)$');
   static final RegExp _tscColon = RegExp(r'^\s*(\S+?):\d+:\d+\s+-\s+(?:error|warning)\s+(TS\d+):\s+(.*)$');
   static final RegExp _buildPath = RegExp(r'([A-Za-z0-9_@][A-Za-z0-9_@./-]*\.(?:tsx|ts|jsx|js|mjs|css|vue))\b');
+  static final RegExp _vitestSuite = RegExp(r'^FAIL\s+(\S+)\s+\[\s*(\S+)\s*\]');
+  static final RegExp _vitestTest = RegExp(r'^FAIL\s+(\S+)\s+>\s+(.+)$');
+  static final RegExp _vitestTestsFailed = RegExp(r'^\s*Tests\s+(\d+)\s+failed');
+  static final RegExp _vitestFilesFailed = RegExp(r'^\s*Test Files\s+(\d+)\s+failed');
+  static final RegExp _vitestTestsSummary = RegExp(r'^\s*Tests\s+.*\(\d+\)\s*$');
+  static final RegExp _vitestFilesSummary = RegExp(r'^\s*Test Files\s+.*\(\d+\)\s*$');
 
   /// The line vite/npm prints before the build error.
   static const String buildMarker = 'error during build:';
@@ -132,16 +139,22 @@ abstract final class GateOutputParser {
   static List<String> _lines(String output) =>
       output.replaceAll('\r\n', '\n').replaceAll('\r', '\n').split('\n');
 
-  static List<String> _testLines(String output) => [for (final l in _lines(output)) l.replaceAll(_ansi, '')];
+  static String _stripAnsi(String line) => line.replaceAll(_ansi, '');
 
-  /// True when [output] carries dart/flutter test runner markers: the
+  static List<String> _testLines(String output) => [for (final l in _lines(output)) _stripAnsi(l)];
+
+  /// True when [output] carries test runner markers: dart/flutter (the
   /// `Some tests failed` line, a `Failing tests:` block or an error progress
-  /// line ending in `[E]`.
+  /// line ending in `[E]`) or vitest (a `FAIL` test or suite line, a
+  /// `Tests  N failed` or `Test Files  N failed` summary line).
   static bool hasTestRunnerMarkers(String output) {
     if (output.contains(someTestsFailedMarker)) return true;
     for (final line in _testLines(output)) {
       if (line.trim() == failingTestsHeader) return true;
       if (_testError.hasMatch(line)) return true;
+      final t = line.trim();
+      if (_vitestSuite.hasMatch(t) || _vitestTest.hasMatch(t)) return true;
+      if (_vitestTestsFailed.hasMatch(line) || _vitestFilesFailed.hasMatch(line)) return true;
     }
     return false;
   }
@@ -255,6 +268,70 @@ abstract final class GateOutputParser {
     return max;
   }
 
+  /// vitest: `FAIL  file > suite > test` lines (code test_failure, the full
+  /// chain after the file as message, digits kept) and `FAIL  file [ file ]`
+  /// suite lines (code load_error); ANSI stripped, deduplicated, in order.
+  static List<Signature> parseVitest(String output, {required String project, Iterable<String> roots = const []}) {
+    final out = <Signature>[];
+    final seen = <String>{};
+    for (final raw in _testLines(output)) {
+      final line = raw.trim();
+      if (!line.startsWith('FAIL')) continue;
+      Signature? sig;
+      final suite = _vitestSuite.firstMatch(line);
+      if (suite != null) {
+        sig = Signature(
+          tool: 'test',
+          file: projectPathOf(project, suite.group(1)!, roots: roots),
+          code: 'load_error',
+          message: 'failed to load',
+        );
+      } else {
+        final test = _vitestTest.firstMatch(line);
+        if (test != null) {
+          sig = Signature(
+            tool: 'test',
+            file: projectPathOf(project, test.group(1)!, roots: roots),
+            code: 'test_failure',
+            message: normalizeTestName(test.group(2)!, roots: roots),
+          );
+        }
+      }
+      if (sig != null && seen.add(sig.key)) out.add(sig);
+    }
+    return out;
+  }
+
+  /// The failed test count N of the last vitest `Tests  N failed` summary
+  /// line; null when there is none.
+  static int? vitestFailedTests(String output) {
+    int? last;
+    for (final line in _testLines(output)) {
+      final m = _vitestTestsFailed.firstMatch(line);
+      if (m != null) last = int.tryParse(m.group(1)!) ?? last;
+    }
+    return last;
+  }
+
+  static int? _vitestFailedFiles(String output) {
+    int? last;
+    for (final line in _testLines(output)) {
+      final m = _vitestFilesFailed.firstMatch(line);
+      if (m != null) last = int.tryParse(m.group(1)!) ?? last;
+    }
+    return last;
+  }
+
+  /// True when [output] carries a vitest summary: a `Tests ... (N)` line
+  /// with passed or failed counts, or a `Test Files ... (N)` line.
+  static bool hasVitestSummary(String output) {
+    for (final line in _testLines(output)) {
+      if (_vitestTestsSummary.hasMatch(line) && (line.contains('passed') || line.contains('failed'))) return true;
+      if (_vitestFilesSummary.hasMatch(line)) return true;
+    }
+    return false;
+  }
+
   /// tsc: `src/x.ts(12,3): error TS2304: ...` and `src/x.ts:12:3 - error TS2304: ...`.
   static List<Signature> parseTsc(String output, {required String project, Iterable<String> roots = const []}) {
     final out = <Signature>[];
@@ -301,18 +378,22 @@ abstract final class GateOutputParser {
 
   /// All parsers over [output]; unique signatures, `unparsed` when
   /// [exitCode] is non-zero and nothing was recognized. A non-zero test run
-  /// whose failure counter exceeds the identified failures gets an
-  /// `unparsed_failures` signature; a failed test run with no identified
-  /// failure and no counter gets `tests_failed_unidentified`.
+  /// whose failure counter (dart progress or vitest `Tests  N failed`)
+  /// exceeds the identified failures gets an `unparsed_failures` signature;
+  /// so does a failed vitest run with only a `Test Files  N failed` line; a
+  /// failed dart test run with no identified failure and no counter gets
+  /// `tests_failed_unidentified`.
   static ParsedGateOutput parse(
     String output, {
     required int exitCode,
     required String project,
     Iterable<String> roots = const [],
   }) {
+    final vitest = parseVitest(output, project: project, roots: roots);
     final all = <Signature>[
       ...parseAnalyze(output, project: project, roots: roots),
       ...parseDartTest(output, project: project, roots: roots),
+      ...vitest,
       ...parseTsc(output, project: project, roots: roots),
       ...parseBuild(output, project: project, roots: roots),
     ];
@@ -343,6 +424,30 @@ abstract final class GateOutputParser {
           code: 'tests_failed_unidentified',
           message: 'tests failed (names not parsed)',
         ));
+      }
+      final vitestIdentified = vitest.where((s) => s.code == 'test_failure').length;
+      final vitestCount = vitestFailedTests(output);
+      if (!added && vitestCount != null && vitestCount > vitestIdentified) {
+        final sig = Signature(
+          tool: 'test',
+          file: '',
+          code: 'unparsed_failures',
+          message: '${vitestCount - vitestIdentified} failure(s) not identified',
+        );
+        if (seen.add(sig.key)) unique.add(sig);
+        added = true;
+      }
+      if (!added && vitest.isEmpty) {
+        final files = _vitestFailedFiles(output);
+        if (files != null && files > 0) {
+          final sig = Signature(
+            tool: 'test',
+            file: '',
+            code: 'unparsed_failures',
+            message: '$files test file(s) failed, failures not identified',
+          );
+          if (seen.add(sig.key)) unique.add(sig);
+        }
       }
     }
     return ParsedGateOutput(signatures: List.unmodifiable(unique), unparsed: exitCode != 0 && unique.isEmpty);

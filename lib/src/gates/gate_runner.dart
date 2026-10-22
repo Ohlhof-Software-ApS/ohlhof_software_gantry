@@ -68,7 +68,7 @@ class GateExecution {
   /// Why this is an environment failure (null otherwise).
   final String? envReason;
 
-  /// True when the output was capped, the exit was non-zero and no failing-tests summary block was parsed.
+  /// True when the output was capped, the exit was non-zero and no failing-tests summary (dart block or vitest summary) was parsed.
   final bool cappedWithoutSummary;
 
   /// The parsed signatures.
@@ -427,7 +427,8 @@ class GateRunner extends RunHook {
     var parsed = GateOutputParser.parse(output, exitCode: result.exitCode, project: project, roots: roots);
     final cappedWithoutSummary = result.outputCapped &&
         result.exitCode != 0 &&
-        GateOutputParser.parseTestSummary(output, project: project, roots: roots).isEmpty;
+        GateOutputParser.parseTestSummary(output, project: project, roots: roots).isEmpty &&
+        !GateOutputParser.hasVitestSummary(output);
     if (cappedWithoutSummary) {
       parsed = ParsedGateOutput(
         signatures: List.unmodifiable([...parsed.signatures, outputCappedSignature(project)]),
