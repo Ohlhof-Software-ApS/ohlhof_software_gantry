@@ -13,6 +13,7 @@ import 'context_assembler.dart';
 import 'escalation_inbox.dart';
 import 'recall_tools.dart';
 import 'room_actions.dart';
+import 'room_call_record.dart';
 import 'room_debug_log.dart';
 import 'room_docs.dart';
 import 'room_models.dart';
@@ -46,6 +47,12 @@ const Set<String> kRoomImageMimeTypes = {'image/png', 'image/jpeg', 'image/webp'
 /// The note a voice on a route without image input gets instead of the images.
 const String kRoomImagesUnreadableNote = 'images attached but cannot be read on this route';
 
+/// The prefix of the single action summary line the server appends to an answer.
+const String kRoomActionSummaryPrefix = '[server] actions: ';
+
+/// Max debug-log lines one read_log tool call returns.
+const int kRoomReadLogMaxLines = 100;
+
 /// The input line telling a voice that [count] images were attached but cannot be read on its route.
 String roomImagesUnreadableLine(int count) => '[$count image(s) from Frank: $kRoomImagesUnreadableNote]';
 
@@ -71,6 +78,8 @@ You may request read-only tools via toolRequests (each {tool, arg}); results com
 - grep: arg = "pattern [path]" (regular expression, no spaces in the pattern)
 - git_log: arg = "repoPath [file]"; git_show: arg = "repoPath [rev]"; git_diff: arg = "repoPath [from] [to]"
 - run_list: arg empty; run_status, run_escalations, run_review, run_report: arg = run id
+- read_call: arg = "turnId [filter]" - the stored call record(s) and the exact assembled request that produced that turn; with a filter only the request lines containing it (use it to check what you really saw)
+- read_log: arg = filter text - matching lines of the server debug log (newest $kRoomReadLogMaxLines)
 ${roomActionHelpText()}
 $_kProposalFeedback''';
 
@@ -123,34 +132,92 @@ StructuredProvider resolveVoiceProvider(VoiceCaller caller, VoiceSpec spec) {
   return provider;
 }
 
-void _logVoiceCall(
-  RoomDebugLog? log,
-  PriceTable? prices,
-  String voice,
-  String route,
-  int ms, {
-  CallUsage? usage,
-  String error = '',
+class _PendingCall {
+  const _PendingCall({
+    required this.voice,
+    required this.route,
+    required this.model,
+    required this.inputTokens,
+    required this.outputTokens,
+    required this.costUsd,
+    required this.durationMs,
+    required this.error,
+    required this.request,
+  });
+
+  final String voice;
+  final String route;
+  final String model;
+  final int inputTokens;
+  final int outputTokens;
+  final double? costUsd;
+  final int durationMs;
+  final String error;
+  final String request;
+
+  RoomCallRecord toRecord({required String roomId, int? turnId, required DateTime created}) => RoomCallRecord(
+    roomId: roomId,
+    turnId: turnId,
+    voice: voice,
+    route: route,
+    model: model,
+    inputTokens: inputTokens,
+    outputTokens: outputTokens,
+    costUsd: costUsd,
+    durationMs: durationMs,
+    error: error,
+    request: request,
+    created: created,
+  );
+}
+
+double? _costOf(PriceTable? prices, CallUsage? usage) {
+  if (usage == null) return null;
+  try {
+    return prices?.costUsd(usage) ?? PriceTable.defaults().costUsd(usage);
+  } catch (_) {
+    return null;
+  }
+}
+
+String _requestText(
+  RoomRedactor? redactor, {
+  required String model,
+  required int maxTokens,
+  required String system,
+  required List<String> sections,
+  required String input,
+  required int imageCount,
 }) {
+  final body = <String, Object?>{
+    'model': model,
+    'maxTokens': maxTokens,
+    'contextSections': List<String>.of(sections),
+    'input': input,
+    'systemInstructions': system,
+    'images': imageCount,
+  };
+  try {
+    return jsonEncode((redactor ?? RoomRedactor.none()).redactJson(body));
+  } catch (e) {
+    return 'request could not be encoded: $e';
+  }
+}
+
+void _logVoiceCall(RoomDebugLog? log, _PendingCall call, {String room = ''}) {
   if (log == null) return;
   try {
-    double? cost;
-    if (usage != null) {
-      try {
-        cost = prices?.costUsd(usage) ?? PriceTable.defaults().costUsd(usage);
-      } catch (_) {
-        cost = null;
-      }
-    }
     log.add(
       voiceCallLogLine(
-        voice: voice,
-        route: route,
-        inputTokens: usage?.inputTokens ?? 0,
-        outputTokens: usage?.billableOutputTokens ?? 0,
-        costUsd: cost,
-        ms: ms,
-        error: error,
+        voice: call.voice,
+        route: call.route,
+        inputTokens: call.inputTokens,
+        outputTokens: call.outputTokens,
+        costUsd: call.costUsd,
+        ms: call.durationMs,
+        error: call.error,
+        room: room,
+        model: call.model,
       ),
     );
   } catch (_) {
@@ -167,9 +234,43 @@ Future<Map<String, dynamic>> _callVoice({
   RoomDebugLog? debugLog,
   PriceTable? prices,
   List<ContextImage> images = const [],
+  RoomRedactor? redactor,
+  String room = '',
+  void Function(_PendingCall call)? onCall,
 }) async {
   final watch = Stopwatch()..start();
-  final route = spec.route?.label ?? '';
+  final route = spec.routeLabel;
+  final model = spec.route?.model ?? '';
+  final request = _requestText(
+    redactor,
+    model: model,
+    maxTokens: spec.maxTokens,
+    system: part.systemInstructions,
+    sections: sections,
+    input: input,
+    imageCount: images.length,
+  );
+  void report(CallUsage? usage, String error) {
+    final call = _PendingCall(
+      voice: spec.id,
+      route: route,
+      model: model.isNotEmpty ? model : (usage?.model ?? ''),
+      inputTokens: usage?.inputTokens ?? 0,
+      outputTokens: usage?.billableOutputTokens ?? 0,
+      costUsd: _costOf(prices, usage),
+      durationMs: watch.elapsedMilliseconds,
+      error: error.isEmpty ? '' : (redactor ?? RoomRedactor.none()).redact(error),
+      request: request,
+    );
+    _logVoiceCall(debugLog, call, room: room);
+    try {
+      onCall?.call(call);
+    } catch (_) {
+      // Collecting never breaks a voice call.
+    }
+  }
+
+  final Map<String, dynamic> json;
   try {
     final provider = resolveVoiceProvider(caller, spec);
     final result = await provider.execute(
@@ -182,34 +283,60 @@ Future<Map<String, dynamic>> _callVoice({
         contextSections: sections,
       ),
     );
-    _logVoiceCall(debugLog, prices, spec.id, route, watch.elapsedMilliseconds, usage: result.usage);
-    return result.json;
+    report(result.usage, '');
+    json = result.json;
   } catch (e) {
-    _logVoiceCall(debugLog, prices, spec.id, route, watch.elapsedMilliseconds, usage: usageOfError(e), error: '$e');
+    report(usageOfError(e), '$e');
     rethrow;
   }
+  return json;
 }
 
-/// A condenser invoke that calls the voice [voiceId] (default condenser) through [caller], with the server clock in its context and one [debugLog] line per call (machine [prices] first, built-in prices as fallback).
+/// A condenser invoke that calls the voice [voiceId] (default condenser) through [caller] with the server clock as the first context section and one [debugLog] line per call (machine [prices] first, built-in prices as fallback); with [store] every call (also a failing one) is saved as a call record of [roomId] with turn id null.
 VoiceInvoke roomVoiceInvoke(
   VoiceCaller caller, {
   String voiceId = 'condenser',
   DateTime Function()? now,
   RoomDebugLog? debugLog,
   PriceTable? prices,
+  RoomStore? store,
+  String roomId = '',
+  RoomRedactor? redactor,
 }) =>
     (StructuredCallPart part, String input, List<String> contextSections) async {
       final spec = caller.config.voice(voiceId);
       final clock = (now ?? DateTime.now)().toUtc();
-      return _callVoice(
-        caller: caller,
-        spec: spec,
-        part: part,
-        input: input,
-        sections: [...contextSections, serverClockSection(clock)],
-        debugLog: debugLog,
-        prices: prices,
-      );
+      final calls = <_PendingCall>[];
+      try {
+        return await _callVoice(
+          caller: caller,
+          spec: spec,
+          part: part,
+          input: input,
+          sections: [serverClockSection(clock), ...contextSections],
+          debugLog: debugLog,
+          prices: prices,
+          redactor: redactor,
+          room: roomId,
+          onCall: calls.add,
+        );
+      } finally {
+        final s = store;
+        if (s != null) {
+          for (final c in calls) {
+            try {
+              await s.saveCallRecord(c.toRecord(roomId: roomId, created: clock));
+            } catch (e) {
+              final msg = 'room: call record save failed: voice ${c.voice} (background call): $e';
+              if (debugLog != null) {
+                debugLog.add(msg);
+              } else {
+                stderr.writeln(msg);
+              }
+            }
+          }
+        }
+      }
     };
 
 class _ToolCall {
@@ -223,6 +350,10 @@ class _ToolCall {
 }
 
 typedef _Proposal = ({String kind, Map<String, String> params});
+
+typedef _Outcome = ({int? id, String kind, String reason});
+
+typedef _Assembly = ({AssembledContext ctx, List<Turn> included});
 
 /// Orchestrates the commando room: turns with layered memory and a bounded tool loop, search, voice state, inbox and approval-gated actions. Knows nothing about HTTP.
 class RoomService {
@@ -277,7 +408,7 @@ class RoomService {
   /// The debug log receiving one line per voice call (and turn failures).
   final RoomDebugLog debugLog;
 
-  /// Prices used for the cost of a voice call in the debug log (built-in prices are the fallback per model).
+  /// Prices used for the cost of a voice call in the debug log and the call records (built-in prices are the fallback per model).
   final PriceTable prices;
 
   /// Redacts secret values before text reaches a voice, the store or an event.
@@ -295,6 +426,8 @@ class RoomService {
   static DateTime _utcNow() => DateTime.now().toUtc();
 
   static final RegExp _dayPattern = RegExp(r'^\d{4}-\d{2}-\d{2}$');
+
+  static final RegExp _turnLabelPattern = RegExp(r'^\[(?:verbatim|condensed) t(\d+)\]$');
 
   /// True when the route of [spec] accepts images: the injected rule, else provider kind anthropic, else a provider with id claude.
   bool routeSupportsImages(VoiceSpec spec) {
@@ -360,7 +493,7 @@ class RoomService {
   /// True when [id] is a configured voice.
   bool isKnownVoice(String id) => voices.has(id);
 
-  /// Per voice: turns since it last spoke, whether the nudge threshold is exceeded and its availability.
+  /// Per voice: turns since it last spoke, whether the nudge threshold is exceeded, its availability and its missing or unreadable docs.
   Future<List<Map<String, Object?>>> voiceState(String roomId) async {
     final all = await store.listTurns(roomId);
     final out = <Map<String, Object?>>[];
@@ -373,10 +506,11 @@ class RoomService {
         }
       }
       final since = last < 0 ? all.length : all.length - 1 - last;
+      final spec = voices.voice(id);
       var available = true;
       var reason = '';
       try {
-        resolveVoiceProvider(caller, voices.voice(id));
+        resolveVoiceProvider(caller, spec);
       } on VoiceUnavailableException catch (e) {
         available = false;
         reason = e.reason;
@@ -389,6 +523,7 @@ class RoomService {
           nudge: since > voices.nudgeThreshold,
           available: available,
           reason: reason,
+          docErrors: checkRoomDocs(spec.docs, configRoot: voices.configRoot, roots: tools.roots),
         ).toJson(),
       );
     }
@@ -482,6 +617,8 @@ class RoomService {
 
   static String _cut(String s, int max) => s.length <= max ? s : s.substring(0, max);
 
+  static String _oneLine(String s) => s.replaceAll(RegExp(r'\s+'), ' ').trim();
+
   static String _proposalKey(_Proposal p) {
     final keys = p.params.keys.toList()..sort();
     return '${p.kind}|${[for (final k in keys) '$k=${p.params[k]}'].join('&')}';
@@ -529,12 +666,57 @@ class RoomService {
     }
   }
 
+  Future<List<String>> _saveCalls(String roomId, int? turnId, List<_PendingCall> calls) async {
+    final failures = <String>[];
+    for (final c in calls) {
+      try {
+        await store.saveCallRecord(c.toRecord(roomId: roomId, turnId: turnId, created: _now()));
+      } catch (e) {
+        final msg = redactor.redact('call record save failed: voice ${c.voice} turn ${turnId ?? '-'}: $e');
+        debugLog.add('room: $msg');
+        failures.add(msg);
+      }
+    }
+    calls.clear();
+    return failures;
+  }
+
+  Future<String> _actionSummaryLine(List<_Outcome> outcomes) async {
+    if (outcomes.isEmpty) return '';
+    final parts = <String>[];
+    for (final o in outcomes) {
+      final kind = o.kind.isEmpty ? '(no kind)' : o.kind;
+      final id = o.id;
+      if (id == null) {
+        parts.add('$kind: refused (${o.reason})');
+        continue;
+      }
+      RoomAction? a;
+      try {
+        a = await store.action(id);
+      } catch (e) {
+        parts.add('#$id $kind: state unreadable ($e)');
+        continue;
+      }
+      if (a == null) {
+        parts.add('#$id $kind: no action record');
+        continue;
+      }
+      final target = actionShortTarget(a);
+      final status = a.status.trim().isEmpty ? 'unknown' : a.status.trim();
+      final at = formatServerTime(actionLastChange(a), toServerTime: assembler.toServerTime);
+      parts.add('#${a.id} ${a.kind}${target.isEmpty ? '' : ' $target'}: $status ($at)');
+    }
+    return _oneLine('$kRoomActionSummaryPrefix${parts.join('; ')}');
+  }
+
   Stream<RoomTurnEvent> _runTurn(Turn user, String voice, {bool retry = false}) async* {
     final roomId = user.roomId;
     final prompt = user.content;
     var doneId = user.id;
     var answerStored = false;
     final proposedIds = <int>[];
+    final pendingCalls = <_PendingCall>[];
     var pending = const <String>[];
     yield RoomTurnEvent('started', {'turnId': user.id, 'voice': voice, if (retry) 'retry': true});
     try {
@@ -547,23 +729,24 @@ class RoomService {
         if (routeSupportsImages(spec)) images.addAll(_contextImages(attachments));
         if (images.isEmpty) imageNote = roomImagesUnreadableLine(attachments.length);
       }
-      final ctx = await _assemble(roomId, spec, prompt, beforeTurnId: user.id);
+      final assembly = await _assemble(roomId, spec, prompt, beforeTurnId: user.id);
+      final ctx = assembly.ctx;
       final items = [...ctx.verbatim, ...ctx.memory, ...ctx.docs];
       yield RoomTurnEvent('context', {
         'items': items.length,
         'labels': [for (final i in items) i.label],
         'memoryTokens': ctx.memoryTokens,
       });
-      final sections = ctx.toContextSections();
       final system = _systemFor(spec);
       final calls = <_ToolCall>[];
       final attemptsByKind = <String, int>{};
       final seen = <String>{};
-      final outcomes = <String>[];
+      final outcomes = <_Outcome>[];
       var round = 0;
       Map<String, dynamic> json;
       while (true) {
         final forced = round >= kRoomMaxToolRounds;
+        final sections = await _liveSections(roomId, spec, assembly);
         json = await _invoke(
           spec,
           system,
@@ -571,6 +754,8 @@ class RoomService {
           sections,
           tools: !forced,
           images: images,
+          roomId: roomId,
+          onCall: pendingCalls.add,
         );
         final requests = forced ? const <({String tool, String arg})>[] : _requestsOf(json);
         final proposals = <_Proposal>[
@@ -580,7 +765,7 @@ class RoomService {
         if (!forced && requests.isEmpty && proposals.isEmpty) break;
         if (!forced) round++;
         for (final r in requests.take(kRoomMaxToolRequestsPerRound)) {
-          final call = _redacted(await _runTool(r.tool, r.arg));
+          final call = _redacted(await _runTool(r.tool, r.arg, roomId));
           calls.add(call);
           yield RoomTurnEvent('tool', {
             'round': round,
@@ -593,12 +778,8 @@ class RoomService {
           final r = await _propose(p, voice, roomId, attemptsByKind);
           final call = _redacted(r.call);
           calls.add(call);
-          if (r.actionId != null) {
-            proposedIds.add(r.actionId!);
-            outcomes.add('proposed #${r.actionId} ${p.kind}');
-          } else {
-            outcomes.add(redactor.redact('refused ${p.kind}: ${r.reason}'));
-          }
+          if (r.actionId != null) proposedIds.add(r.actionId!);
+          outcomes.add((id: r.actionId, kind: p.kind, reason: r.reason));
           final warning = r.warning;
           if (warning != null) yield RoomTurnEvent('warning', {'message': redactor.redact(warning)});
           yield RoomTurnEvent('tool', {
@@ -614,7 +795,8 @@ class RoomService {
       }
       var answerText = '${json['answer'] ?? ''}'.trim();
       if (answerText.isEmpty) answerText = '(no answer)';
-      if (outcomes.isNotEmpty) answerText = '$answerText\n\nActions: ${outcomes.join('; ')}';
+      final summary = await _actionSummaryLine(outcomes);
+      if (summary.isNotEmpty) answerText = '$answerText\n\n$summary';
       answerText = redactor.redact(answerText);
       final model = spec.route?.model ?? '';
       final answer = await store.appendTurn(
@@ -627,6 +809,9 @@ class RoomService {
       );
       answerStored = true;
       doneId = answer.id;
+      for (final w in await _saveCalls(roomId, answer.id, pendingCalls)) {
+        yield RoomTurnEvent('warning', {'message': w});
+      }
       final warnings = <String>[];
       for (final c in calls) {
         final bounded = capOutput(c.text);
@@ -673,6 +858,11 @@ class RoomService {
       }
     } catch (e) {
       final msg = redactor.redact('$e');
+      if (pendingCalls.isNotEmpty) {
+        for (final w in await _saveCalls(roomId, answerStored ? doneId : user.id, pendingCalls)) {
+          yield RoomTurnEvent('warning', {'message': w});
+        }
+      }
       if (answerStored) {
         debugLog.add('room: turn ${user.id} failed after its answer $doneId was stored: $msg');
         yield RoomTurnEvent('error', {
@@ -748,19 +938,33 @@ class RoomService {
   /// The waiting escalations.
   Future<List<InboxItem>> inboxItems() => inbox.waiting();
 
-  /// A lead draft for [escId] (stored in the decision record), or null for an unknown escalation.
+  /// A lead draft for [escId] (stored in the decision record), or null for an unknown escalation; the voice call is stored as a call record with turn id null.
   Future<String?> draftEscalation(String escId, {String roomId = kGeneralRoomId}) async {
     if (await inbox.find(escId) == null) return null;
     final spec = voices.voice('lead');
     return inbox.draft(escId, (item) async {
-      final ctx = await _assemble(roomId, spec, item.escalation.question);
+      final assembly = await _assemble(roomId, spec, item.escalation.question);
       final input = StringBuffer()
         ..writeln('Draft Frank\'s answer to this Gantry escalation. Name the option you recommend and why; Frank decides.')
         ..writeln()
         ..writeln(const JsonEncoder.withIndent('  ').convert(item.toJson()))
         ..writeln()
         ..writeln(kRoomProvenanceRule);
-      final json = await _invoke(spec, _systemFor(spec), input.toString(), ctx.toContextSections(), tools: false);
+      final recorded = <_PendingCall>[];
+      final Map<String, dynamic> json;
+      try {
+        json = await _invoke(
+          spec,
+          _systemFor(spec),
+          input.toString(),
+          await _liveSections(roomId, spec, assembly),
+          tools: false,
+          roomId: roomId,
+          onCall: recorded.add,
+        );
+      } finally {
+        await _saveCalls(roomId, null, recorded);
+      }
       return redactor.redact('${json['answer'] ?? ''}'.trim());
     });
   }
@@ -879,15 +1083,20 @@ class RoomService {
     List<String> sections, {
     required bool tools,
     List<ContextImage> images = const [],
+    String roomId = '',
+    void Function(_PendingCall call)? onCall,
   }) => _callVoice(
     caller: caller,
     spec: spec,
     part: _part(system, tools: tools),
     input: input,
-    sections: [...sections, serverClockSection(_now())],
+    sections: [serverClockSection(_now()), ...sections],
     debugLog: debugLog,
     prices: prices,
     images: images,
+    redactor: redactor,
+    room: roomId,
+    onCall: onCall,
   );
 
   String _input(
@@ -961,7 +1170,69 @@ class RoomService {
   _ToolCall _fromResult(String tool, String arg, String label, RoomToolResult r) =>
       _ToolCall(tool: tool, arg: arg, label: label, text: r.text, truncated: r.truncated);
 
-  Future<_ToolCall> _runTool(String tool, String arg) async {
+  static String _prettyRequest(String raw) {
+    try {
+      return const JsonEncoder.withIndent('  ').convert(jsonDecode(raw));
+    } catch (_) {
+      return raw;
+    }
+  }
+
+  _ToolCall _capped(String tool, String arg, String label, String text) {
+    final capped = capOutput(text);
+    return _ToolCall(tool: tool, arg: arg, label: label, text: capped, truncated: capped.length != text.length);
+  }
+
+  Future<_ToolCall> _readCall(String roomId, String arg) async {
+    const tool = 'read_call';
+    final trimmed = arg.trim();
+    final w = _words(trimmed);
+    final id = w.isEmpty ? null : int.tryParse(w.first.replaceAll(RegExp(r'[^0-9]'), ''));
+    if (id == null) {
+      return _ToolCall(tool: tool, arg: arg, label: '[read_call $arg]', text: 'error: read_call needs a turn id');
+    }
+    final space = trimmed.indexOf(RegExp(r'\s'));
+    final filter = space < 0 ? '' : trimmed.substring(space).trim();
+    final label = '[read_call t$id${filter.isEmpty ? '' : ' "$filter"'}]';
+    final list = await store.listCallRecords(roomId: roomId, turnId: id);
+    if (list.isEmpty) return _ToolCall(tool: tool, arg: arg, label: label, text: 'no call record for t$id');
+    final sb = StringBuffer();
+    for (final r in list.reversed) {
+      final full = await store.callRecord(r.id) ?? r;
+      final cost = r.costUsd == null ? 'unknown' : '\$${r.costUsd!.toStringAsFixed(4)}';
+      sb.writeln(
+        'call #${r.id} voice ${r.voice} route ${r.route.isEmpty ? '-' : r.route} model ${r.model.isEmpty ? '-' : r.model} '
+        'in ${r.inputTokens} out ${r.outputTokens} cost $cost ms ${r.durationMs} '
+        'error ${r.error.isEmpty ? '-' : _oneLine(r.error)}',
+      );
+      final lines = _prettyRequest(full.request).split('\n');
+      if (filter.isEmpty) {
+        sb.writeln('request:');
+        for (final l in lines) {
+          sb.writeln(l);
+        }
+      } else {
+        final f = filter.toLowerCase();
+        final kept = [for (final l in lines) if (l.toLowerCase().contains(f)) l];
+        sb.writeln('request lines containing "$filter" (${kept.length}):');
+        for (final l in kept) {
+          sb.writeln(l);
+        }
+      }
+      sb.writeln();
+    }
+    return _capped(tool, arg, label, sb.toString());
+  }
+
+  _ToolCall _readLog(String arg) {
+    const tool = 'read_log';
+    final lines = debugLog.matching(arg, limit: kRoomReadLogMaxLines);
+    final label = '[read_log ${arg.trim()}]';
+    if (lines.isEmpty) return _ToolCall(tool: tool, arg: arg, label: label, text: 'no log lines matching "$arg"');
+    return _capped(tool, arg, label, lines.join('\n'));
+  }
+
+  Future<_ToolCall> _runTool(String tool, String arg, String roomId) async {
     try {
       switch (tool) {
         case 'recall':
@@ -986,6 +1257,10 @@ class RoomService {
             text: r.ok ? r.text : 'error: ${r.error}',
             truncated: r.text.contains(kRoomTruncationMarker),
           );
+        case 'read_call':
+          return await _readCall(roomId, arg);
+        case 'read_log':
+          return _readLog(arg);
         case 'list':
           return _fromResult(tool, arg, _refLabel(arg), tools.list(arg));
         case 'read':
@@ -1046,7 +1321,21 @@ class RoomService {
     }
   }
 
-  Future<AssembledContext> _assemble(String roomId, VoiceSpec spec, String prompt, {int? beforeTurnId}) async {
+  Future<List<String>> _liveSections(String roomId, VoiceSpec spec, _Assembly assembly) async {
+    ContextItem? action;
+    if (assembly.included.isNotEmpty || spec.memory == VoiceMemoryPolicy.full) {
+      action = await assembler.actionStateFor(roomId, includedTurns: assembly.included);
+    }
+    final ctx = assembly.ctx;
+    return [
+      for (final i in ctx.memory) i.render(),
+      for (final i in ctx.verbatim) i.render(),
+      if (action != null) redactor.redact(action.render()),
+      for (final i in ctx.docs) i.render(),
+    ];
+  }
+
+  Future<_Assembly> _assemble(String roomId, VoiceSpec spec, String prompt, {int? beforeTurnId}) async {
     String? lastLeadAnswer;
     int? lastLeadTurnId;
     if (spec.memory == VoiceMemoryPolicy.none) {
@@ -1062,17 +1351,21 @@ class RoomService {
     }
     final docs = <String>[];
     final docLabels = <String>[];
-    final loaded = loadRoomDocs(
+    final loaded = loadRoomDocsChecked(
       spec.docs,
       configRoot: voices.configRoot,
       roots: tools.roots,
       budgetTokens: voices.settings.docsBudgetTokens,
     );
-    for (final d in loaded) {
+    for (final d in loaded.docs) {
       docs.add(redactor.redact(d.text));
       docLabels.add(d.label);
     }
-    return assembler.assemble(
+    for (final e in loaded.errors) {
+      docs.add(redactor.redact(e.reason));
+      docLabels.add(docMissingLabel(e.path));
+    }
+    final ctx = await assembler.assemble(
       roomId: roomId,
       policy: spec.memory,
       prompt: prompt,
@@ -1081,6 +1374,21 @@ class RoomService {
       lastLeadAnswer: lastLeadAnswer,
       lastLeadTurnId: lastLeadTurnId,
       beforeTurnId: beforeTurnId,
+      fullContextBudget: voices.settings.fullContextBudget,
     );
+    final ids = <int>{};
+    for (final i in [...ctx.verbatim, ...ctx.memory]) {
+      final m = _turnLabelPattern.firstMatch(i.label);
+      if (m != null) ids.add(int.parse(m.group(1)!));
+    }
+    final leadId = lastLeadTurnId;
+    if (leadId != null && ctx.verbatim.any((i) => i.label == kLastLeadAnswerLabel)) ids.add(leadId);
+    final included = ids.isEmpty
+        ? <Turn>[]
+        : [
+            for (final t in await store.listTurns(roomId))
+              if (ids.contains(t.id)) t,
+          ];
+    return (ctx: ctx, included: included);
   }
 }

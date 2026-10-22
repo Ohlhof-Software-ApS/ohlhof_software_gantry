@@ -44,9 +44,21 @@ class RoomDebugLog {
     if (limit <= 0) return <String>[];
     return all.sublist(all.length - limit);
   }
+
+  /// The buffered lines containing [filter] (case-insensitive substring, an empty filter matches all), oldest first; only the newest [limit] when given.
+  List<String> matching(String filter, {int? limit}) {
+    final f = filter.trim().toLowerCase();
+    final all = [
+      for (final l in _lines)
+        if (f.isEmpty || l.toLowerCase().contains(f)) l,
+    ];
+    if (limit == null || limit >= all.length) return all;
+    if (limit <= 0) return <String>[];
+    return all.sublist(all.length - limit);
+  }
 }
 
-/// One voice-call log line: voice, route, input and output tokens, cost (or unknown), duration and error (or -).
+/// One voice-call log line: voice, route, input and output tokens, cost (or unknown), duration and error (or -), plus room, turn and model when given.
 String voiceCallLogLine({
   required String voice,
   required String route,
@@ -55,12 +67,19 @@ String voiceCallLogLine({
   double? costUsd,
   int ms = 0,
   String error = '',
+  String? room,
+  int? turnId,
+  String? model,
 }) {
   var err = error.replaceAll(RegExp(r'\s+'), ' ').trim();
   if (err.length > kVoiceCallLogErrorChars) err = err.substring(0, kVoiceCallLogErrorChars);
   final cost = costUsd == null ? 'unknown' : '\$${costUsd.toStringAsFixed(4)}';
+  final extra = StringBuffer();
+  if (room != null && room.isNotEmpty) extra.write(' room=$room');
+  if (turnId != null) extra.write(' turn=$turnId');
+  if (model != null && model.isNotEmpty) extra.write(' model=$model');
   return 'voice=$voice route=${route.isEmpty ? '-' : route} in=$inputTokens out=$outputTokens cost=$cost '
-      'ms=$ms error=${err.isEmpty ? '-' : err}';
+      'ms=$ms error=${err.isEmpty ? '-' : err}$extra';
 }
 
 /// One HTTP request log line, e.g. `http GET /room/rooms 200 12ms`.

@@ -442,8 +442,11 @@ void main() {
     expect(answer.data['proposedActionIds'], [actions.single.id]);
     final content = '${answer.data['content']}';
     expect(content, startsWith('validate is proposed'));
-    expect(content, contains('Actions: refused validate'));
-    expect(content, contains('proposed #${actions.single.id} validate'));
+    final summaryLine = content.split('\n').last;
+    expect(summaryLine, startsWith('[server] actions: '));
+    expect(summaryLine, contains('validate: refused ('));
+    expect(summaryLine, contains('#${actions.single.id} validate'));
+    expect(summaryLine, contains(': proposed ('));
 
     final trace = await svc.toolTrace(answer.data['turnId'] as int);
     expect(trace, hasLength(2));
