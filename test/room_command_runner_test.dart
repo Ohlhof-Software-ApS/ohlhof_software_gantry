@@ -126,4 +126,50 @@ void main() {
     expect(r.exitCode, -1);
     expect(r.outputTail, contains('[timed out after'));
   });
+
+  group('server token', () {
+    late Map<String, String> env;
+    late RoomCommandRunner runner;
+
+    setUp(() {
+      env = {
+        'PATH': '/usr/bin:/bin',
+        'GANTRY_SERVER_TOKEN': 'secret-token-value-123456',
+        'OTHER_VAR': 'keep-me',
+      };
+      runner = RoomCommandRunner(readRoots: roots, environment: env, shellPath: '/bin/sh');
+    });
+
+    test('a command printing GANTRY_SERVER_TOKEN gets an empty value', () async {
+      final r = await runner.run(r'echo "[$GANTRY_SERVER_TOKEN]"', workingDirectory: root);
+      expect(r.exitCode, 0);
+      expect(r.outputTail.trim(), '[]');
+    });
+
+    test('other variables still pass through', () async {
+      final r = await runner.run(r'echo "[$OTHER_VAR]"', workingDirectory: root);
+      expect(r.exitCode, 0);
+      expect(r.outputTail.trim(), '[keep-me]');
+    });
+
+    test('the environment field is clean and the input map is not mutated', () {
+      expect(runner.environment.containsKey(kServerTokenEnvName), isFalse);
+      expect(runner.environment['OTHER_VAR'], 'keep-me');
+      expect(env.containsKey('GANTRY_SERVER_TOKEN'), isTrue);
+    });
+
+    test('redaction still applies to secret-named variables', () async {
+      final secretEnv = {...env, 'MY_API_KEY': 'api-key-value-987654321'};
+      final redacting = RoomCommandRunner(
+        readRoots: roots,
+        environment: secretEnv,
+        redact: RoomRedactor.fromEnvironment(secretEnv).redact,
+        shellPath: '/bin/sh',
+      );
+      final r = await redacting.run(r'echo $MY_API_KEY', workingDirectory: root);
+      expect(r.exitCode, 0);
+      expect(r.outputTail, contains(kRoomRedactedMask));
+      expect(r.outputTail, isNot(contains('api-key-value-987654321')));
+    });
+  });
 }

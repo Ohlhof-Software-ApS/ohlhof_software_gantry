@@ -14,6 +14,9 @@ const int kRoomCommandTailChars = 12000;
 /// Marker line prepended to an output tail that was cut.
 const String kRoomCommandTruncatedMarker = '[... output truncated]';
 
+/// The environment variable holding the server API token; never passed to command actions.
+const String kServerTokenEnvName = 'GANTRY_SERVER_TOKEN';
+
 /// Default hard-deny patterns (regex sources, case-insensitive); matching commands need an explicit confirm.
 const List<String> kDefaultCommandDenyPatterns = [
   r'\brm\s+(-\S*r\S*f|-\S*f\S*r)',
@@ -65,7 +68,7 @@ class RoomCommandResult {
 
 /// Runs approved command actions through the user's shell with a timeout and a redacted, bounded output tail.
 class RoomCommandRunner {
-  /// Creates the runner; [environment] defaults to the full server environment, [redact] to identity.
+  /// Creates the runner; [environment] defaults to the full server environment (`GANTRY_SERVER_TOKEN` is always removed), [redact] to identity.
   RoomCommandRunner({
     required this.readRoots,
     List<String> denyPatterns = kDefaultCommandDenyPatterns,
@@ -76,7 +79,7 @@ class RoomCommandRunner {
     this.tailChars = kRoomCommandTailChars,
     this._shellPath,
   }) : denyPatterns = List.unmodifiable(denyPatterns),
-       environment = Map.unmodifiable(environment ?? Platform.environment),
+       environment = Map.unmodifiable(_childEnv(environment ?? Platform.environment)),
        _redact = redact ?? _identity,
        _compiled = [for (final p in denyPatterns) _compile(p)];
 
@@ -86,7 +89,7 @@ class RoomCommandRunner {
   /// The hard-deny pattern sources.
   final List<String> denyPatterns;
 
-  /// The environment every command gets.
+  /// The environment every command gets (the server environment minus `GANTRY_SERVER_TOKEN`).
   final Map<String, String> environment;
 
   /// Runs the shell process.
@@ -103,6 +106,9 @@ class RoomCommandRunner {
   final List<RegExp> _compiled;
 
   static String _identity(String text) => text;
+
+  static Map<String, String> _childEnv(Map<String, String> env) =>
+      Map<String, String>.of(env)..remove(kServerTokenEnvName);
 
   static RegExp _compile(String pattern) {
     try {
