@@ -1,4 +1,5 @@
 import 'package:ohlhof_software_gantry/src/room/memory_room_store.dart';
+import 'package:ohlhof_software_gantry/src/room/room_migrations.dart';
 import 'package:ohlhof_software_gantry/src/room/room_models.dart';
 import 'package:ohlhof_software_gantry/src/room/room_store.dart';
 import 'package:test/test.dart';
@@ -488,6 +489,76 @@ void main() {
       final json = ArtefactRef.fromJson(first.toJson());
       expect(json.arguments, 'lib/x.dart:10');
       expect(json.truncated, isTrue);
+    });
+  });
+
+  group('turn attachments', () {
+    const png = TurnAttachment(mimeType: 'image/png', sizeBytes: 4, base64Data: 'iVBORw==');
+    const jpeg = TurnAttachment(mimeType: 'image/jpeg', sizeBytes: 3, base64Data: '/9j/');
+
+    void expectSame(List<TurnAttachment> got) {
+      expect(got, hasLength(2));
+      expect(got[0].mimeType, 'image/png');
+      expect(got[0].sizeBytes, 4);
+      expect(got[0].base64Data, 'iVBORw==');
+      expect(got[1].mimeType, 'image/jpeg');
+      expect(got[1].sizeBytes, 3);
+      expect(got[1].base64Data, '/9j/');
+    }
+
+    test('a turn appended with attachments returns them from turn and listTurns', () async {
+      await store.ensureRoom();
+      final t = await store.appendTurn(
+        roomId: kGeneralRoomId,
+        role: TurnRole.user,
+        content: 'look at these',
+        attachments: const [png, jpeg],
+      );
+      expectSame(t.attachments);
+      expectSame((await store.turn(t.id))!.attachments);
+      final listed = await store.listTurns(kGeneralRoomId);
+      expectSame(listed.single.attachments);
+    });
+
+    test('a turn without attachments has an empty list and is otherwise unchanged', () async {
+      await store.ensureRoom();
+      final t = await store.appendTurn(
+        roomId: kGeneralRoomId,
+        role: TurnRole.assistant,
+        voice: 'lead',
+        model: 'claude:opus',
+        content: 'answer',
+      );
+      final back = (await store.turn(t.id))!;
+      expect(back.attachments, isEmpty);
+      expect(back.role, TurnRole.assistant);
+      expect(back.voice, 'lead');
+      expect(back.model, 'claude:opus');
+      expect(back.content, 'answer');
+      expect(back.state, TurnState.ok);
+      expect(back.error, '');
+    });
+
+    test('updateTurnState to failed keeps the attachments', () async {
+      await store.ensureRoom();
+      final t = await store.appendTurn(
+        roomId: kGeneralRoomId,
+        role: TurnRole.user,
+        content: 'images',
+        attachments: const [png, jpeg],
+      );
+      final failed = await store.updateTurnState(t.id, state: TurnState.failed, error: 'boom');
+      expect(failed.state, TurnState.failed);
+      expectSame(failed.attachments);
+      expectSame((await store.turn(t.id))!.attachments);
+    });
+
+    test('migrations: versions 1, 2, 3 and v3 only adds the attachments column', () {
+      expect(kRoomMigrations.map((m) => m.version).toList(), [1, 2, 3]);
+      final v3 = kRoomMigrations.firstWhere((m) => m.version == 3);
+      expect(v3.statements, hasLength(1));
+      expect(v3.statements.single, startsWith('alter table turns add column'));
+      expect(v3.statements.single, contains('attachments'));
     });
   });
 }

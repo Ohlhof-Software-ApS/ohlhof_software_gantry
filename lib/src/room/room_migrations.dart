@@ -129,6 +129,11 @@ create table if not exists escalation_decisions (
       "alter table turns add column if not exists error text not null default ''",
     ],
   ),
+  RoomMigration(
+    version: 3,
+    name: 'turn attachments',
+    statements: ["alter table turns add column if not exists attachments text not null default '[]'"],
+  ),
 ];
 
 /// Creates the version table when missing and applies every pending migration in version order, each in its own

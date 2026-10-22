@@ -83,6 +83,7 @@ class MemoryRoomStore implements RoomStore {
     DateTime? created,
     String state = TurnState.ok,
     String error = '',
+    List<TurnAttachment> attachments = const [],
   }) async {
     _requireRoom(roomId);
     final turn = Turn(
@@ -95,6 +96,7 @@ class MemoryRoomStore implements RoomStore {
       created: created?.toUtc() ?? _now(),
       state: state,
       error: error,
+      attachments: List<TurnAttachment>.unmodifiable(attachments),
     );
     _turns.add(turn);
     return turn;

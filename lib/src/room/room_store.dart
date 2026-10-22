@@ -13,7 +13,7 @@ abstract interface class RoomStore {
   /// All rooms, sorted by created, then id.
   Future<List<Room>> listRooms();
 
-  /// Appends a verbatim turn with [state] and [error]; throws `RoomStoreException` for an unknown room. Ids are global and increasing.
+  /// Appends a verbatim turn with [state] and [error]; throws `RoomStoreException` for an unknown room. Ids are global and increasing. The [attachments] are stored with the turn and returned by `turn` and `listTurns`.
   Future<Turn> appendTurn({
     required String roomId,
     required String role,
@@ -23,6 +23,7 @@ abstract interface class RoomStore {
     DateTime? created,
     String state = TurnState.ok,
     String error = '',
+    List<TurnAttachment> attachments = const [],
   });
 
   /// The turn with [id], or null.

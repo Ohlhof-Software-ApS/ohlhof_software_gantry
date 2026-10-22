@@ -52,6 +52,45 @@ Map<String, dynamic> _decode(Object? raw) {
   return <String, dynamic>{};
 }
 
+String _encodeAttachments(List<TurnAttachment> attachments) {
+  if (attachments.isEmpty) return '[]';
+  return jsonEncode([
+    for (final a in attachments)
+      {...a.toJson(), 'base64': a.base64Data ?? ''},
+  ]);
+}
+
+List<TurnAttachment> _decodeAttachments(Object? raw) {
+  try {
+    Object? v = raw;
+    if (v is String) {
+      if (v.trim().isEmpty) return const <TurnAttachment>[];
+      v = jsonDecode(v);
+    }
+    if (v is! List) return const <TurnAttachment>[];
+    final out = <TurnAttachment>[];
+    for (final e in v) {
+      if (e is! Map) continue;
+      try {
+        final m = e.map((k, val) => MapEntry('$k', val));
+        final base = TurnAttachment.fromJson(m);
+        final data = m['base64'];
+        out.add(TurnAttachment(
+          id: base.id,
+          mimeType: base.mimeType,
+          sizeBytes: base.sizeBytes,
+          base64Data: data is String && data.isNotEmpty ? data : null,
+        ));
+      } catch (_) {
+        // An invalid entry is skipped.
+      }
+    }
+    return List<TurnAttachment>.unmodifiable(out);
+  } catch (_) {
+    return const <TurnAttachment>[];
+  }
+}
+
 /// `RoomStore` on PostgreSQL (package postgres); the connection comes only from the URL passed to [connect].
 class PostgresRoomStore implements RoomStore {
   PostgresRoomStore._(this._conn);
@@ -172,6 +211,7 @@ class PostgresRoomStore implements RoomStore {
       created: _time(m['created']) ?? _epoch,
       state: TurnState.all.contains(state) ? state : TurnState.ok,
       error: '${m['error'] ?? ''}',
+      attachments: _decodeAttachments(m['attachments']),
     );
   }
 
@@ -214,7 +254,7 @@ class PostgresRoomStore implements RoomStore {
     'updated': _iso(m['updated']),
   });
 
-  static const String _turnColumns = 'id, room_id, role, voice, model, content, created, state, error';
+  static const String _turnColumns = 'id, room_id, role, voice, model, content, created, state, error, attachments';
 
   static const String _journalColumns = "id, room_id, to_char(day, 'YYYY-MM-DD') as day, content, created";
 
@@ -258,11 +298,12 @@ class PostgresRoomStore implements RoomStore {
     DateTime? created,
     String state = TurnState.ok,
     String error = '',
+    List<TurnAttachment> attachments = const [],
   }) async {
     await _requireRoom(roomId);
     final rows = await _query(
-      'insert into turns (room_id, role, voice, model, content, created, state, error) '
-      'values (@room, @role, @voice, @model, @content, cast(@created as timestamptz), @state, @error) '
+      'insert into turns (room_id, role, voice, model, content, created, state, error, attachments) '
+      'values (@room, @role, @voice, @model, @content, cast(@created as timestamptz), @state, @error, @attachments) '
       'returning $_turnColumns',
       {
         'room': roomId,
@@ -273,6 +314,7 @@ class PostgresRoomStore implements RoomStore {
         'created': (created ?? _now()).toUtc().toIso8601String(),
         'state': state,
         'error': error,
+        'attachments': _encodeAttachments(attachments),
       },
     );
     return _turnFromRow(rows.single);
