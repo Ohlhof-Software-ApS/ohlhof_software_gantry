@@ -81,4 +81,50 @@ void main() {
     expect(docs.single.label, '[doc room/x.md]');
     expect(docs.single.text, 'ROOM DOC');
   });
+
+  group('doc errors', () {
+    late List<String> entries;
+
+    setUp(() {
+      write('$p/proj/docs/a.md', 'DOC A');
+      final bad = File('$p/proj/bad.md');
+      bad.parent.createSync(recursive: true);
+      bad.writeAsBytesSync([0xff, 0xfe, 0xfd]);
+      entries = ['proj/missing.md', 'proj/bad.md', 'proj/docs/a.md'];
+    });
+
+    test('a missing entry yields an error rendered as [doc missing: path]', () {
+      final load = loadRoomDocsChecked(entries, configRoot: cfg, roots: roots);
+      expect(load.errors.map((e) => e.path), ['proj/missing.md', 'proj/bad.md']);
+      expect(load.errors.first.reason, kDocNotFoundReason);
+      final rendered = load.errors.first.toContextItem().render();
+      expect(rendered, startsWith('[doc missing: proj/missing.md]'));
+      expect(load.errors.first.toContextItem().kind, ContextKind.doc);
+      final labels = [for (final i in load.contextItems) i.label];
+      expect(labels, ['[doc proj/docs/a.md]', '[doc missing: proj/missing.md]', '[doc missing: proj/bad.md]']);
+      expect(load.errors.first.toJson(), {'path': 'proj/missing.md', 'reason': kDocNotFoundReason});
+    });
+
+    test('an unreadable entry yields an error starting with unreadable', () {
+      final load = loadRoomDocsChecked(entries, configRoot: cfg, roots: roots);
+      expect(load.errors[1].reason, startsWith('unreadable'));
+      expect(load.errors[1].reason.length, lessThanOrEqualTo(240));
+    });
+
+    test('a readable doc next to them loads unchanged', () {
+      final load = loadRoomDocsChecked(entries, configRoot: cfg, roots: roots);
+      final plain = loadRoomDocs(entries, configRoot: cfg, roots: roots);
+      expect(load.docs, hasLength(1));
+      expect(plain, hasLength(1));
+      expect(load.docs.single.text, 'DOC A');
+      expect(load.docs.single.text, plain.single.text);
+      expect(load.docs.single.label, plain.single.label);
+    });
+
+    test('checkRoomDocs returns the same errors', () {
+      final load = loadRoomDocsChecked(entries, configRoot: cfg, roots: roots);
+      final checked = checkRoomDocs(entries, configRoot: cfg, roots: roots);
+      expect([for (final e in checked) e.toJson()], [for (final e in load.errors) e.toJson()]);
+    });
+  });
 }

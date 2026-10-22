@@ -112,6 +112,7 @@ class VoiceState {
     required this.nudge,
     required this.available,
     this.reason = '',
+    this.docErrors = const [],
   });
 
   /// The voice id.
@@ -132,7 +133,10 @@ class VoiceState {
   /// Why the voice is unavailable (empty when available).
   final String reason;
 
-  /// JSON representation.
+  /// The configured docs of the voice that are missing or unreadable.
+  final List<RoomDocError> docErrors;
+
+  /// JSON representation; `docErrors` is always present (empty list when none).
   Map<String, Object?> toJson() => {
     'voiceId': voiceId,
     'turnsSinceLastSpoke': turnsSinceLastSpoke,
@@ -140,6 +144,7 @@ class VoiceState {
     'nudge': nudge,
     'available': available,
     'reason': reason,
+    'docErrors': [for (final e in docErrors) e.toJson()],
   };
 }
 
@@ -174,6 +179,10 @@ class VoiceCaller {
     return providers[key] ?? providers[route.providerId];
   }
 
+  /// The missing or unreadable configured docs of [spec].
+  List<RoomDocError> docErrorsFor(VoiceSpec spec) =>
+      checkRoomDocs(spec.docs, configRoot: config.configRoot, roots: roots);
+
   /// The availability of voice [id]; throws `UnknownVoiceException` for unknown ids, never for missing providers.
   VoiceAvailability availability(String id) {
     final spec = config.voice(id);
@@ -199,7 +208,7 @@ class VoiceCaller {
   /// The availability of every configured voice.
   List<VoiceAvailability> availabilityAll() => [for (final id in config.ids) availability(id)];
 
-  /// Calls voice [voiceId] once; memory sections are dropped for memory policy none, docs load within the docs budget.
+  /// Calls voice [voiceId] once; memory sections are dropped for memory policy none, docs load within the docs budget and missing docs appear as `[doc missing: path]` sections.
   Future<VoiceReply> call(
     String voiceId, {
     required String prompt,
@@ -221,14 +230,17 @@ class VoiceCaller {
       if (spec.memory != VoiceMemoryPolicy.none) ...memorySections,
       if (lastLeadAnswer.trim().isNotEmpty) '[last lead answer]\n$lastLeadAnswer',
     ];
-    final docs = loadRoomDocs(
+    final loaded = loadRoomDocsChecked(
       spec.docs,
       configRoot: config.configRoot,
       roots: roots,
       budgetTokens: config.settings.docsBudgetTokens,
     );
-    for (final doc in docs) {
+    for (final doc in loaded.docs) {
       sections.add(doc.toContextItem().render());
+    }
+    for (final error in loaded.errors) {
+      sections.add(error.toContextItem().render());
     }
     final part = VoiceAnswerPart(instructions: instructions, extraProperties: extraProperties);
     final result = await provider.execute(
@@ -251,7 +263,7 @@ class VoiceCaller {
     );
   }
 
-  /// One state per configured voice from the voice ids of a room's turns in order (null or empty = Frank).
+  /// One state per configured voice from the voice ids of a room's turns in order (null or empty = Frank), with its doc errors.
   List<VoiceState> voiceStates(List<String?> turnVoices) {
     final out = <VoiceState>[];
     for (final id in config.ids) {
@@ -266,9 +278,21 @@ class VoiceCaller {
           nudge: count > config.nudgeThreshold,
           available: avail.available,
           reason: avail.reason,
+          docErrors: docErrorsFor(config.voice(id)),
         ),
       );
     }
     return out;
   }
+}
+
+/// One start-up report line per missing or unreadable doc of every configured voice, in configuration order: `room: voice ID doc missing: PATH (REASON)`.
+List<String> voiceDocCheckLines(VoiceCaller caller) {
+  final lines = <String>[];
+  for (final spec in caller.config.voices.values) {
+    for (final e in caller.docErrorsFor(spec)) {
+      lines.add('room: voice ${spec.id} doc missing: ${e.path} (${e.reason})');
+    }
+  }
+  return lines;
 }

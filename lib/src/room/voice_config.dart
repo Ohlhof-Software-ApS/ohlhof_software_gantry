@@ -8,6 +8,9 @@ import 'path_roots.dart';
 /// Default total token budget of the docs attached to one voice call.
 const int kDefaultDocsBudgetTokens = 30000;
 
+/// Default token budget of the verbatim turns of one full-context voice call.
+const int kDefaultFullContextBudgetTokens = 300000;
+
 /// Default timeout of one command action in seconds.
 const int kDefaultCommandTimeoutSeconds = 300;
 
@@ -39,13 +42,14 @@ String _absPath(String raw) {
   return p;
 }
 
-/// The room settings of `<config-root>/room/room.yaml`: write roots, deny patterns, docs budget, command timeout and image capability overrides.
+/// The room settings of `<config-root>/room/room.yaml`: write roots, deny patterns, docs budget, full context budget, command timeout and image capability overrides.
 class RoomSettings {
   /// Creates settings; every value defaults to the decision defaults except [writeRoots].
   const RoomSettings({
     required this.writeRoots,
     this.denyPatterns = kDefaultDenyPatterns,
     this.docsBudgetTokens = kDefaultDocsBudgetTokens,
+    this.fullContextBudget = kDefaultFullContextBudgetTokens,
     this.commandTimeout = const Duration(seconds: kDefaultCommandTimeoutSeconds),
     this.imageInput = const {},
   });
@@ -66,6 +70,9 @@ class RoomSettings {
 
   /// Total token budget of the docs of one voice call.
   final int docsBudgetTokens;
+
+  /// Token budget of the verbatim turns of one full-context voice call; above it the oldest turns are summarised.
+  final int fullContextBudget;
 
   /// Timeout of one command action.
   final Duration commandTimeout;
@@ -144,6 +151,22 @@ class RoomSettings {
         }
       }
 
+      var fullBudget = defaults.fullContextBudget;
+      final rawFull = map['fullContextBudget'];
+      if (rawFull != null) {
+        if (rawFull is int && rawFull > 0) {
+          fullBudget = rawFull;
+        } else {
+          issues.add(
+            ValidationIssue.warning(
+              path,
+              'fullContextBudget',
+              'must be a positive integer - using $kDefaultFullContextBudgetTokens',
+            ),
+          );
+        }
+      }
+
       var timeout = defaults.commandTimeout;
       final rawTimeout = map['commandTimeoutSeconds'];
       if (rawTimeout != null) {
@@ -182,6 +205,7 @@ class RoomSettings {
         writeRoots: writeRoots,
         denyPatterns: denyPatterns,
         docsBudgetTokens: budget,
+        fullContextBudget: fullBudget,
         commandTimeout: timeout,
         imageInput: Map.unmodifiable(imageInput),
       );

@@ -250,7 +250,7 @@ shelf.Middleware requestLogMiddleware(RoomDebugLog debugLog, {void Function(Stri
 /// exactly the pre-room route set. With a connected store the general room and one room per workspace are seeded.
 /// Never calls exit, never sets exitCode and never watches signals; a short token throws ArgumentError, a bad machine
 /// file StateError. One line per HTTP request is always written to stdout and the debug ring buffer; [logRequestLines]
-/// is kept for compatibility only. [log] receives startup notes such as boot recovery.
+/// is kept for compatibility only. [log] receives startup notes such as boot recovery and missing voice docs.
 Future<StartedServer> startGantryServer(
   ServerConfig config, {
   Spawner? spawner,
@@ -335,6 +335,7 @@ Future<StartedServer> startGantryServer(
         environment: env,
         providers: providers,
         debugLog: debugLog,
+        log: log,
       );
     }
     final room = RoomRouter(
@@ -388,6 +389,7 @@ RoomService _buildRoomService({
   required Map<String, String> environment,
   Map<String, StructuredProvider>? providers,
   required RoomDebugLog debugLog,
+  void Function(String message)? log,
 }) {
   final voices = VoiceConfig.load(configRoot);
   final settings = voices.settings;
@@ -395,6 +397,14 @@ RoomService _buildRoomService({
   final roots = PathRoots([projectsRoot, home]);
   final built = providers ?? buildProviders(machine, environment).providers;
   final caller = VoiceCaller(config: voices, providers: built, machine: machine, roots: roots);
+  try {
+    for (final line in voiceDocCheckLines(caller)) {
+      log?.call(line);
+      debugLog.add(line);
+    }
+  } catch (e) {
+    debugLog.add('room: checking the voice docs failed: $e');
+  }
   final prices = PriceTable.defaults().merge(machine.prices);
   final redactor = RoomRedactor.fromEnvironment(environment);
   final denyPatterns = identical(settings.denyPatterns, kDefaultDenyPatterns)

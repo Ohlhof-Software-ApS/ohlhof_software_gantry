@@ -2,6 +2,7 @@ import 'dart:io';
 
 import 'package:ohlhof_software_gantry/src/config/run_config.dart';
 import 'package:ohlhof_software_gantry/src/room/path_roots.dart';
+import 'package:ohlhof_software_gantry/src/room/room_docs.dart';
 import 'package:ohlhof_software_gantry/src/room/voice_caller.dart';
 import 'package:ohlhof_software_gantry/src/room/voice_config.dart';
 import 'package:test/test.dart';
@@ -252,6 +253,77 @@ voices:
 ''');
       final c = VoiceConfig.load(root);
       expect(c.issues.where((i) => i.isError), hasLength(1));
+    });
+
+    test('fullContextBudget defaults to 300000 without room.yaml', () {
+      final c = VoiceConfig.load(root);
+      expect(c.settings.fullContextBudget, 300000);
+      expect(c.settings.fullContextBudget, kDefaultFullContextBudgetTokens);
+      expect(VoiceConfig.defaults(root).settings.fullContextBudget, 300000);
+    });
+
+    test('fullContextBudget is read from room.yaml', () {
+      write('room/room.yaml', 'fullContextBudget: 123456\n');
+      final c = VoiceConfig.load(root);
+      expect(c.settings.fullContextBudget, 123456);
+      expect(c.issues, isEmpty);
+    });
+
+    test('an invalid fullContextBudget falls back to the default with an issue', () {
+      write('room/room.yaml', 'fullContextBudget: -1\n');
+      final c = VoiceConfig.load(root);
+      expect(c.settings.fullContextBudget, 300000);
+      expect(c.issues.where((i) => i.keyPath == 'fullContextBudget'), hasLength(1));
+    });
+  });
+
+  group('voice doc errors', () {
+    test('VoiceState JSON carries the doc errors and defaults to an empty list', () {
+      const withErrors = VoiceState(
+        voiceId: 'critic',
+        turnsSinceLastSpoke: 0,
+        everSpoke: false,
+        nudge: false,
+        available: true,
+        docErrors: [RoomDocError(path: 'x.md', reason: 'r')],
+      );
+      expect(withErrors.toJson()['docErrors'], [
+        {'path': 'x.md', 'reason': 'r'},
+      ]);
+      const plain = VoiceState(voiceId: 'lead', turnsSinceLastSpoke: 0, everSpoke: false, nudge: false, available: true);
+      expect(plain.toJson()['docErrors'], isEmpty);
+      expect(plain.toJson().containsKey('docErrors'), isTrue);
+    });
+
+    test('the start-up check reports one line per missing doc', () async {
+      write('docs/real.md', 'REAL DOC');
+      write('room/voices.yaml', '''
+defaultRoute: "fake:m"
+voices:
+  - id: critic
+    docs: [docs/missing1.md, docs/real.md, docs/missing2.md]
+''');
+      final fake = FakeProvider('fake', [
+        {'answer': 'ok'},
+      ]);
+      final caller = VoiceCaller(config: VoiceConfig.load(root), providers: {'fake': fake});
+      final lines = voiceDocCheckLines(caller);
+      expect(lines, hasLength(2));
+      expect(lines[0], contains('critic'));
+      expect(lines[0], contains('docs/missing1.md'));
+      expect(lines[1], contains('critic'));
+      expect(lines[1], contains('docs/missing2.md'));
+      expect(lines.any((l) => l.contains('docs/real.md')), isFalse);
+
+      final states = caller.voiceStates(const []);
+      final critic = states.firstWhere((s) => s.voiceId == 'critic');
+      expect([for (final e in critic.docErrors) e.path], ['docs/missing1.md', 'docs/missing2.md']);
+
+      await caller.call('critic', prompt: 'P');
+      final sections = fake.requests.single.contextSections.join('\n');
+      expect(sections, contains('[doc docs/real.md]'));
+      expect(sections, contains('[doc missing: docs/missing1.md]'));
+      expect(sections, contains('[doc missing: docs/missing2.md]'));
     });
   });
 }
