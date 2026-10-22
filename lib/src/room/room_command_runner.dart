@@ -3,6 +3,7 @@ import 'dart:io';
 import 'package:ohlhof_software_ai_core/workspace.dart' show ShellResult, ShellRunner;
 
 import 'path_roots.dart';
+import 'room_file_writer.dart' show isAbsoluteRoomPath, kRoomAmbiguousLocation;
 
 /// Default timeout of one command action.
 const Duration kRoomCommandDefaultTimeout = Duration(seconds: 300);
@@ -136,9 +137,11 @@ class RoomCommandRunner {
   /// True when [commandLine] matches at least one deny pattern.
   bool isDangerous(String commandLine) => dangerousMatches(commandLine).isNotEmpty;
 
-  /// The resolved existing directory [raw] inside the read roots; throws `RoomToolDenied` otherwise.
+  /// The resolved existing directory of the absolute [raw] inside the read roots; an empty or relative [raw] is refused as ambiguous; throws `RoomToolDenied` otherwise.
   String resolveWorkingDirectory(String raw) {
-    if (raw.trim().isEmpty) throw const RoomToolDenied('empty working directory');
+    if (!isAbsoluteRoomPath(raw)) {
+      throw RoomToolDenied('$kRoomAmbiguousLocation (working directory: "$raw")');
+    }
     final resolved = readRoots.resolve(raw.trim());
     if (!FileSystemEntity.isDirectorySync(resolved)) throw RoomToolDenied('not a directory: $raw');
     return resolved;

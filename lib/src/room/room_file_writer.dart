@@ -6,6 +6,16 @@ import 'path_roots.dart';
 /// The default write root folder names below the config root.
 const List<String> kDefaultRoomWriteRootNames = ['workspaces', 'room', 'stacks', 'tmp'];
 
+/// The refusal text of every relative or missing action location: the voice must ask Frank instead of guessing.
+const String kRoomAmbiguousLocation =
+    'the location is ambiguous: an absolute path is required - ask Frank where it should go';
+
+/// True when [raw], trimmed, is non-empty and starts with `/` (so `~/x`, `./x`, `x/y` and an empty string are false).
+bool isAbsoluteRoomPath(String raw) {
+  final t = raw.trim();
+  return t.isNotEmpty && t.startsWith('/');
+}
+
 String _trimSlash(String raw) {
   var p = raw.trim();
   while (p.length > 1 && p.endsWith('/')) {
@@ -78,7 +88,7 @@ class RoomWriteResult {
   Map<String, Object?> toJson() => {'path': path, 'byteCount': byteCount, 'diff': diff, 'isNewFile': isNewFile};
 }
 
-/// Write-root containment, diff preparation and atomic writes for write_file actions.
+/// Write-root containment, diff preparation and atomic writes for write_file actions (absolute target paths only).
 class RoomFileWriter {
   /// Creates the writer; [writeRoots] default to `defaultRoomWriteRoots(configRoot)`, [redact] to identity.
   RoomFileWriter({required String configRoot, List<String>? writeRoots, String Function(String text)? redact})
@@ -89,7 +99,7 @@ class RoomFileWriter {
       ),
       _redact = redact ?? _identity;
 
-  /// The absolute normalized config root relative paths are joined to.
+  /// The absolute normalized config root (used for diff display paths and relative write roots).
   final String configRoot;
 
   /// The absolute normalized write roots (no trailing slash).
@@ -139,14 +149,13 @@ class RoomFileWriter {
     }
   }
 
-  /// The absolute lexical target of [rawPath] inside the write roots; throws `RoomToolDenied` with a readable reason.
+  /// The absolute lexical target of the absolute [rawPath] inside the write roots; a relative or empty path is refused as ambiguous; throws `RoomToolDenied` with a readable reason.
   String resolveTarget(String rawPath) {
-    final raw = rawPath.trim();
-    if (raw.isEmpty) throw const RoomToolDenied('empty path');
-    if (raw.contains('\u0000')) throw const RoomToolDenied('path contains a NUL character');
-    if (raw.startsWith('~')) {
-      throw const RoomToolDenied('paths starting with ~ are not allowed; use a path inside the write roots');
+    if (!isAbsoluteRoomPath(rawPath)) {
+      throw RoomToolDenied('$kRoomAmbiguousLocation (path: "$rawPath")');
     }
+    final raw = rawPath.trim();
+    if (raw.contains('\u0000')) throw const RoomToolDenied('path contains a NUL character');
     final segments = raw.split(RegExp(r'[/\\]'));
     if (segments.contains('..')) {
       throw RoomToolDenied("path must not contain '..' segments: $raw");
@@ -154,7 +163,7 @@ class RoomFileWriter {
     if (segments.any((s) => s.isNotEmpty && s.startsWith('.'))) {
       throw RoomToolDenied('dot-named files and folders are never written: $raw');
     }
-    final lexical = PathRoots.normalize(raw.startsWith('/') ? raw : '$configRoot/$raw');
+    final lexical = PathRoots.normalize(raw);
     if (writeRoots.contains(lexical)) {
       throw RoomToolDenied('$raw is a write root directory, not a file');
     }
@@ -197,7 +206,7 @@ class RoomFileWriter {
     );
   }
 
-  /// Writes [content] to [rawPath] atomically (temp file plus rename) after re-checking the path; returns the redacted diff.
+  /// Writes [content] byte-exact to [rawPath] atomically (temp file plus rename) after re-checking the path; returns the redacted diff.
   Future<RoomWriteResult> write(String rawPath, String content) async {
     final target = resolveTarget(rawPath);
     final old = _current(target);

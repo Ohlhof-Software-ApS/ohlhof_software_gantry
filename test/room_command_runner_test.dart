@@ -8,6 +8,10 @@ import 'package:ohlhof_software_gantry/src/room/room_command_runner.dart';
 import 'package:ohlhof_software_gantry/src/room/room_redactor.dart';
 import 'package:test/test.dart';
 
+Matcher _ambiguous() => throwsA(
+  isA<RoomToolDenied>().having((e) => e.reason, 'reason', contains('location is ambiguous')),
+);
+
 void main() {
   late Directory tmp;
   late Directory outside;
@@ -64,6 +68,15 @@ void main() {
     Directory('$root/sub').createSync();
     expect(runner.resolveWorkingDirectory('$root/sub'), '$root/sub');
     expect(() => runner.normalizeCommandLine('  '), throwsA(isA<RoomToolDenied>()));
+  });
+
+  test('resolveWorkingDirectory refuses empty and relative directories as ambiguous', () {
+    final runner = RoomCommandRunner(readRoots: roots);
+    Directory('$root/sub').createSync();
+    expect(() => runner.resolveWorkingDirectory(''), _ambiguous());
+    expect(() => runner.resolveWorkingDirectory('sub'), _ambiguous());
+    expect(() => runner.resolveWorkingDirectory('./sub'), _ambiguous());
+    expect(runner.resolveWorkingDirectory(root), root);
   });
 
   test('a command echoing a token value returns [redacted]; short values stay', () async {

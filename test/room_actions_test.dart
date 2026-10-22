@@ -9,6 +9,7 @@ import 'package:ohlhof_software_ai_core/workspace.dart';
 import 'package:ohlhof_software_gantry/src/room/memory_room_store.dart';
 import 'package:ohlhof_software_gantry/src/room/room_actions.dart';
 import 'package:ohlhof_software_gantry/src/room/room_models.dart';
+import 'package:ohlhof_software_gantry/src/room/room_redactor.dart';
 import 'package:ohlhof_software_gantry/src/server/supervisor.dart'
     show resolveGantryBin, isCompiledGantryBinary, kDefaultGantryBin;
 import 'package:test/test.dart';
@@ -391,6 +392,24 @@ void main() {
       expect(await wa.list(), isEmpty);
     });
 
+    test('a relative path is refused as ambiguous and nothing is stored', () async {
+      await expectLater(
+        wa.propose(kind: ActionKind.writeFile, params: const {'path': 'notes/x.md', 'content': 'x'}),
+        _refused('location is ambiguous'),
+      );
+      await expectLater(
+        wa.propose(kind: ActionKind.writeFile, params: const {'path': '~/x.md', 'content': 'x'}),
+        _refused('location is ambiguous'),
+      );
+      expect(await wa.list(), isEmpty);
+      expect(shell.calls, isEmpty);
+    });
+
+    test('an absolute path inside the roots is accepted', () async {
+      final a = await wa.propose(kind: ActionKind.writeFile, params: {'path': '$cfg/tmp/a.txt', 'content': 'a\n'});
+      expect(a.status, ActionStatus.proposed);
+    });
+
     test('a new file inside tmp stores newFile and a diff and writes nothing before approve', () async {
       final a = await wa.propose(
         kind: ActionKind.writeFile,
@@ -409,7 +428,7 @@ void main() {
 
     test('an existing file stores a unified diff with the old and new lines', () async {
       File('$cfg/tmp/x.txt').writeAsStringSync('old\n');
-      final a = await wa.propose(kind: ActionKind.writeFile, params: const {'path': 'tmp/x.txt', 'content': 'new\n'});
+      final a = await wa.propose(kind: ActionKind.writeFile, params: {'path': '$cfg/tmp/x.txt', 'content': 'new\n'});
       expect(a.params['path'], '$cfg/tmp/x.txt');
       expect(a.params['newFile'], isFalse);
       final diff = '${a.params['diff']}';
@@ -435,14 +454,35 @@ void main() {
       await expectLater(wa.approve(_id(a)), _code(409));
     });
 
-    test('a secret in the content is stored redacted', () async {
-      final a = await wa.propose(
-        kind: ActionKind.writeFile,
-        params: {'path': '$cfg/tmp/s.txt', 'content': 'key=supersecretvalue123\n'},
+    test('content with CRLF, unicode and no trailing newline is stored and written byte-exact', () async {
+      const content = 'first line\r\nünïcødé ✓ – €\r\nlast line without newline';
+      final a = await wa.propose(kind: ActionKind.writeFile, params: {'path': '$cfg/tmp/exact.txt', 'content': content});
+      expect(a.params['content'], content);
+      expect(a.params['bytes'], utf8.encode(content).length);
+      expect(File('$cfg/tmp/exact.txt').existsSync(), isFalse);
+      final done = await wa.approve(_id(a));
+      expect(done.status, ActionStatus.executed);
+      expect(File('$cfg/tmp/exact.txt').readAsBytesSync(), utf8.encode(content));
+    });
+
+    test('content containing a secret value is refused, never stored or written', () async {
+      final store = MemoryRoomStore();
+      final sa = RoomActions(
+        store: store,
+        home: home,
+        configRoot: cfg,
+        gantryBin: '/opt/gantry/bin/gantry',
+        shell: shell,
+        environment: const {'PATH': '/usr/bin:/bin'},
+        redactor: RoomRedactor(['supersecretvalue123']),
       );
-      expect('${a.params['content']}', isNot(contains('supersecretvalue123')));
-      expect('${a.params['diff']}', isNot(contains('supersecretvalue123')));
-      expect('${a.params['content']}', contains('[redacted]'));
+      await expectLater(
+        sa.propose(kind: ActionKind.writeFile, params: {'path': '$cfg/tmp/s.txt', 'content': 'key=supersecretvalue123\n'}),
+        _refused('redacted secret'),
+      );
+      expect(File('$cfg/tmp/s.txt').existsSync(), isFalse);
+      expect(await store.listActions(), isEmpty);
+      expect(shell.calls, isEmpty);
     });
   });
 
@@ -466,7 +506,7 @@ void main() {
     });
 
     test('a deny-pattern command is dangerous; plain approve is refused, confirm executes', () async {
-      final a = await ca.propose(kind: ActionKind.command, params: const {'command': 'git push origin main'});
+      final a = await ca.propose(kind: ActionKind.command, params: {'command': 'git push origin main', 'cwd': root});
       expect(a.status, ActionStatus.proposed);
       expect(a.params['dangerous'], isTrue);
       expect('${a.params['matchedPattern']}', isNotEmpty);
@@ -488,7 +528,7 @@ void main() {
     });
 
     test('a harmless command executes with a plain approve; nothing runs on propose', () async {
-      final a = await ca.propose(kind: ActionKind.command, params: const {'command': '  echo hi  '});
+      final a = await ca.propose(kind: ActionKind.command, params: {'command': '  echo hi  ', 'cwd': root});
       expect(a.params['command'], 'echo hi');
       expect(a.params['dangerous'], isFalse);
       expect(a.params['matchedPattern'], '');
@@ -500,6 +540,30 @@ void main() {
       expect(shell.calls.single.$2.last, 'echo hi');
     });
 
+    test('a relative or missing working directory is refused as ambiguous', () async {
+      await expectLater(
+        ca.propose(kind: ActionKind.command, params: const {'command': 'ls', 'cwd': 'repo'}),
+        _refused('location is ambiguous'),
+      );
+      await expectLater(
+        ca.propose(kind: ActionKind.command, params: const {'command': 'ls'}),
+        _refused('location is ambiguous'),
+      );
+      await expectLater(
+        ca.propose(kind: ActionKind.command, params: const {'command': 'ls', 'cwd': '  '}),
+        _refused('location is ambiguous'),
+      );
+      expect(await ca.list(), isEmpty);
+      expect(shell.calls, isEmpty);
+    });
+
+    test('an absolute working directory inside the roots is accepted', () async {
+      final a = await ca.propose(kind: ActionKind.command, params: {'command': 'ls', 'cwd': repo});
+      expect(a.status, ActionStatus.proposed);
+      expect(a.params['cwd'], repo);
+      expect(shell.calls, isEmpty);
+    });
+
     test('a working directory outside the read roots is refused with 400', () async {
       await expectLater(ca.propose(kind: ActionKind.command, params: const {'command': 'ls', 'cwd': '/'}), _code(400));
       expect(await ca.list(), isEmpty);
@@ -508,7 +572,7 @@ void main() {
 
     test('the output tail is redacted; short values stay visible', () async {
       shell.script = (_, _) => _result(0, 'token=supersecretvalue123 short=abc');
-      final a = await ca.propose(kind: ActionKind.command, params: const {'command': r'echo $DEMO_TOKEN'});
+      final a = await ca.propose(kind: ActionKind.command, params: {'command': r'echo $DEMO_TOKEN', 'cwd': root});
       final done = await ca.approve(_id(a));
       expect(done.outputTail, contains('[redacted]'));
       expect(done.outputTail, isNot(contains('supersecretvalue123')));
@@ -521,7 +585,7 @@ void main() {
 
     test('a non-zero exit is stored as failed', () async {
       shell.script = (_, _) => _result(2, 'boom');
-      final a = await ca.propose(kind: ActionKind.command, params: const {'command': 'false'});
+      final a = await ca.propose(kind: ActionKind.command, params: {'command': 'false', 'cwd': root});
       final done = await ca.approve(_id(a));
       expect(done.status, ActionStatus.failed);
       expect(done.exitCode, 2);
@@ -534,8 +598,8 @@ void main() {
     test('kRoomActionSpecs contains write_file and command', () {
       expect(kRoomActionSpecs.keys, containsAll([ActionKind.writeFile, ActionKind.command]));
       expect(kRoomActionSpecs[ActionKind.writeFile]!.requiredParams, ['path', 'content']);
-      expect(kRoomActionSpecs[ActionKind.command]!.requiredParams, ['command']);
-      expect(kRoomActionSpecs[ActionKind.command]!.optionalParams, ['cwd']);
+      expect(kRoomActionSpecs[ActionKind.command]!.requiredParams, ['command', 'cwd']);
+      expect(kRoomActionSpecs[ActionKind.command]!.optionalParams, isEmpty);
     });
 
     test('roomProposalProperty lists the new kinds and parameters', () {
@@ -543,6 +607,8 @@ void main() {
       final props = (schema['items'] as Map)['properties'] as Map;
       expect((props['kind'] as Map)['enum'] as List, containsAll(['write_file', 'command']));
       expect(props.keys, containsAll(['content', 'cwd', 'command', 'path']));
+      expect('${(props['path'] as Map)['description']}', contains('Absolute'));
+      expect('${(props['cwd'] as Map)['description']}', contains('ask Frank'));
     });
 
     test('proposalFromJson keeps content verbatim', () {

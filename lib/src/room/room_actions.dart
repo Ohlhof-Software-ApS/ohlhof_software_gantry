@@ -18,6 +18,10 @@ import 'room_models.dart';
 import 'room_redactor.dart';
 import 'room_store.dart';
 
+/// The refusal reason of a write_file proposal whose content holds the value of a redacted secret.
+const String kRoomWriteSecretRefusal =
+    'write_file refused: the content contains the value of a redacted secret; it is never written or masked - ask Frank';
+
 /// One parameter of an action kind: its name, what it means and whether the kind requires it.
 class RoomActionParam {
   /// Creates a parameter definition.
@@ -137,13 +141,14 @@ const Map<String, RoomActionSpec> kRoomActionSpecs = {
       RoomActionParam(
         name: 'path',
         description:
-            'File path, absolute or relative to the config root; must lie inside the write roots '
-            '(workspaces, room, stacks or tmp below the config root) and must not contain "..".',
+            'Absolute file path (starting with /) inside the write roots (workspaces, room, stacks or tmp below the '
+            'config root); must not contain "..". A relative path is refused as ambiguous - when the location is '
+            'unclear, ask Frank instead of guessing.',
         required: true,
       ),
       RoomActionParam(
         name: 'content',
-        description: 'The full new file content (the whole file, not a diff).',
+        description: 'The full new file content (the whole file, not a diff); it is written exactly as given.',
         required: true,
       ),
     ],
@@ -159,7 +164,10 @@ const Map<String, RoomActionSpec> kRoomActionSpecs = {
       ),
       RoomActionParam(
         name: 'cwd',
-        description: 'Working directory inside the read roots (default: the first read root).',
+        description:
+            'Absolute working directory (starting with /) inside the read roots. A relative or missing directory is '
+            'refused as ambiguous - when it is unclear, ask Frank instead of guessing.',
+        required: true,
       ),
     ],
   ),
@@ -358,7 +366,7 @@ class RoomActions {
   /// The hard-deny patterns that mark a command as dangerous.
   final List<String> denyPatterns;
 
-  /// Redacts secret values before output, content or errors are stored.
+  /// Redacts secret values before output or errors are stored; write_file content holding a secret is refused instead.
   final RoomRedactor redactor;
 
   final DateTime Function() _now;
@@ -431,6 +439,14 @@ class RoomActions {
   }
 
   static bool _safeName(String name) => name.isNotEmpty && !name.contains('/') && !name.contains('..');
+
+  static String _requireAbsoluteCwd(Map<String, String> present) {
+    final cwd = (present['cwd'] ?? '').trim();
+    if (!isAbsoluteRoomPath(cwd)) {
+      throw RoomActionException(400, '$kRoomAmbiguousLocation (working directory: "$cwd")');
+    }
+    return cwd;
+  }
 
   RoomFileWriter _writer() => RoomFileWriter(configRoot: configRoot, writeRoots: writeRoots, redact: redactor.redact);
 
@@ -509,7 +525,7 @@ class RoomActions {
     return _trim(repo);
   }
 
-  /// The validated, normalized params of [kind] checked against `kRoomActionSpecs` (blank values count as absent); throws [RoomActionException] (400) when invalid.
+  /// The validated, normalized params of [kind] checked against `kRoomActionSpecs` (blank values count as absent; write_file paths and command working directories must be absolute); throws [RoomActionException] (400) when invalid.
   Map<String, String> validate(String kind, Map<String, String> params) {
     final spec = kRoomActionSpecs[kind];
     if (spec == null) {
@@ -528,6 +544,7 @@ class RoomActions {
         );
       }
     }
+    if (kind == ActionKind.command) _requireAbsoluteCwd(present);
     for (final name in spec.requiredParams) {
       if (!present.containsKey(name)) {
         throw RoomActionException(400, '$kind requires parameter $name (required: ${spec.requiredParams.join(', ')})');
@@ -562,12 +579,15 @@ class RoomActions {
             'write_file: path "$path" contains ".." - give a path inside the write roots (${writeRoots.join(', ')})',
           );
         }
+        if (!isAbsoluteRoomPath(path)) {
+          throw RoomActionException(400, '$kRoomAmbiguousLocation (path: "$path")');
+        }
         return {'path': path, 'content': present['content']!};
       case ActionKind.command:
         final line = _req(present, 'command', kind);
         if (line.contains('\u0000')) throw const RoomActionException(400, 'command contains a NUL character');
-        final cwd = (present['cwd'] ?? '').trim();
-        return {'command': line, if (cwd.isNotEmpty) 'cwd': cwd};
+        final cwd = _requireAbsoluteCwd(present);
+        return {'command': line, 'cwd': cwd};
       default:
         final runId = _runId(present, kind);
         final project = (present['project'] ?? '').trim();
@@ -615,6 +635,9 @@ class RoomActions {
   Map<String, Object?> _prepareWrite(Map<String, String> clean) {
     final raw = clean['path'] ?? '';
     final content = clean['content'] ?? '';
+    if (redactor.redact(content) != content) {
+      throw const RoomActionException(400, kRoomWriteSecretRefusal);
+    }
     if (_hasDotDot(raw)) {
       throw RoomActionException(400, 'write_file: path "$raw" contains ".."');
     }
@@ -629,13 +652,12 @@ class RoomActions {
     } on FileSystemException catch (e) {
       throw RoomActionException(400, 'write_file refused for "$raw": ${e.message}');
     }
-    final stored = redactor.redact(content);
     return {
       'path': plan.path,
-      'content': stored,
+      'content': content,
       'diff': redactor.redact(plan.diff),
       'newFile': plan.isNewFile,
-      'bytes': utf8.encode(stored).length,
+      'bytes': plan.byteCount,
     };
   }
 
@@ -647,7 +669,7 @@ class RoomActions {
     } on RoomToolDenied catch (e) {
       throw RoomActionException(400, 'command refused: ${e.reason}');
     }
-    final cwdRaw = clean['cwd'] ?? (readRoots.roots.isEmpty ? '' : readRoots.roots.first);
+    final cwdRaw = clean['cwd'] ?? '';
     final String cwd;
     try {
       cwd = runner.resolveWorkingDirectory(cwdRaw);
@@ -666,7 +688,7 @@ class RoomActions {
     };
   }
 
-  /// Stores a proposed action with its argv (write_file with its diff, command with its dangerous flag); never runs anything.
+  /// Stores a proposed action with its argv (write_file with its diff and exact content, command with its dangerous flag); never runs anything.
   Future<RoomAction> propose({
     required String kind,
     required Map<String, String> params,
