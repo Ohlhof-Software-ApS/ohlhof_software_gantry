@@ -123,14 +123,26 @@ class SmtpNotifier implements RunNotifier {
   /// `[Gantry] <kind>: <workspace>/<run>`.
   String subjectFor(String kind) => '[Gantry] $kind: $workspace/$run';
 
-  /// The UI link of [runId] (or a hint when GANTRY_PUBLIC_URL is not set).
-  String uiUrl(String runId) {
-    if (publicUrl.isEmpty) return '(GANTRY_PUBLIC_URL not set)';
+  String get _base {
     var base = publicUrl;
     while (base.endsWith('/')) {
       base = base.substring(0, base.length - 1);
     }
-    return '$base/ui/runs/${Uri.encodeComponent(runId)}';
+    return base;
+  }
+
+  /// The UI link of [runId] (or a hint when GANTRY_PUBLIC_URL is not set).
+  String uiUrl(String runId) {
+    if (publicUrl.isEmpty) return '(GANTRY_PUBLIC_URL not set)';
+    return '$_base/ui/runs/${Uri.encodeComponent(runId)}';
+  }
+
+  /// The room UI link of [runId], with the waiting escalation when given (or a hint when GANTRY_PUBLIC_URL is not set).
+  String roomUrl(String runId, {String? escalationId}) {
+    if (publicUrl.isEmpty) return uiUrl(runId);
+    final esc = escalationId?.trim() ?? '';
+    final suffix = esc.isEmpty ? '' : '&escalation=${Uri.encodeQueryComponent(esc)}';
+    return '$_base/?run=${Uri.encodeQueryComponent(runId)}$suffix';
   }
 
   /// The first lines of the run's REPORT.md ('' when none).
@@ -152,7 +164,7 @@ class SmtpNotifier implements RunNotifier {
     }
   }
 
-  /// The plain text body: summary, run id, UI URL and the REPORT.md head.
+  /// The plain text body: summary, run id, the room link (with the waiting escalation), the old UI URL and the REPORT.md head.
   String bodyFor(String kind, RunState state, String summary) {
     final head = reportHead(state.runId);
     final sb = StringBuffer()
@@ -162,6 +174,7 @@ class SmtpNotifier implements RunNotifier {
       ..writeln()
       ..writeln('Run id: ${state.runId}')
       ..writeln('Status: ${state.status.jsonName}')
+      ..writeln('Room: ${roomUrl(state.runId, escalationId: state.waitingEscalationId)}')
       ..writeln('UI: ${uiUrl(state.runId)}')
       ..writeln()
       ..writeln('--- REPORT.md (head) ---')
