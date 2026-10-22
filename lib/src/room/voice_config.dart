@@ -3,6 +3,203 @@ import 'dart:io';
 import '../config/run_config.dart';
 import '../config/validation.dart';
 import '../config/yaml_loader.dart';
+import 'path_roots.dart';
+
+/// Default total token budget of the docs attached to one voice call.
+const int kDefaultDocsBudgetTokens = 30000;
+
+/// Default timeout of one command action in seconds.
+const int kDefaultCommandTimeoutSeconds = 300;
+
+/// Default write root folder names below the config root.
+const List<String> kDefaultWriteRootDirs = ['workspaces', 'room', 'stacks', 'tmp'];
+
+/// Default hard-deny patterns (plain literal substrings) that mark a command as dangerous.
+const List<String> kDefaultDenyPatterns = [
+  'rm -rf',
+  'git push',
+  'git reset --hard',
+  'git checkout --',
+  'git clean',
+  'docker compose down -v',
+  '--force',
+  'sudo',
+  '.env',
+  'security find-generic-password',
+  'security find-internet-password',
+  'security dump-keychain',
+];
+
+String _absPath(String raw) {
+  var p = raw.trim();
+  if (!p.startsWith('/')) p = '${Directory.current.path}/$p';
+  while (p.length > 1 && p.endsWith('/')) {
+    p = p.substring(0, p.length - 1);
+  }
+  return p;
+}
+
+/// The room settings of `<config-root>/room/room.yaml`: write roots, deny patterns, docs budget, command timeout and image capability overrides.
+class RoomSettings {
+  /// Creates settings; every value defaults to the decision defaults except [writeRoots].
+  const RoomSettings({
+    required this.writeRoots,
+    this.denyPatterns = kDefaultDenyPatterns,
+    this.docsBudgetTokens = kDefaultDocsBudgetTokens,
+    this.commandTimeout = const Duration(seconds: kDefaultCommandTimeoutSeconds),
+    this.imageInput = const {},
+  });
+
+  /// The decision defaults for [configRoot]: write roots `configRoot/` plus each of `kDefaultWriteRootDirs`.
+  factory RoomSettings.defaults(String configRoot) {
+    final root = _absPath(configRoot);
+    return RoomSettings(
+      writeRoots: List.unmodifiable([for (final d in kDefaultWriteRootDirs) PathRoots.normalize('$root/$d')]),
+    );
+  }
+
+  /// Absolute, lexically normalized write roots (no symlink resolution).
+  final List<String> writeRoots;
+
+  /// Hard-deny patterns (literal substrings) that mark a command as dangerous.
+  final List<String> denyPatterns;
+
+  /// Total token budget of the docs of one voice call.
+  final int docsBudgetTokens;
+
+  /// Timeout of one command action.
+  final Duration commandTimeout;
+
+  /// Image capability overrides keyed by route label (`providerId:model`) or bare provider id.
+  final Map<String, bool> imageInput;
+
+  /// The settings file of [configRoot].
+  static String filePath(String configRoot) => '${_absPath(configRoot)}/room/room.yaml';
+
+  /// Loads `room/room.yaml` of [configRoot]; never throws, a missing file gives the defaults, problems land in [issues].
+  static RoomSettings load(String configRoot, List<ValidationIssue> issues) {
+    final root = _absPath(configRoot);
+    final defaults = RoomSettings.defaults(root);
+    final path = filePath(root);
+    try {
+      if (!File(path).existsSync()) return defaults;
+      final map = loadConfigMap(path, issues);
+      if (map == null) return defaults;
+
+      var writeRoots = defaults.writeRoots;
+      final rawRoots = map['writeRoots'];
+      if (rawRoots != null) {
+        if (rawRoots is! List) {
+          issues.add(ValidationIssue.warning(path, 'writeRoots', 'must be a list of paths - using the defaults'));
+        } else {
+          final out = <String>[];
+          for (var i = 0; i < rawRoots.length; i++) {
+            final e = '${rawRoots[i] ?? ''}'.trim();
+            final segments = e.replaceAll('\\', '/').split('/');
+            if (e.isEmpty || e.contains('\u0000') || e.startsWith('~') || segments.any((s) => s.trim() == '..')) {
+              issues.add(
+                ValidationIssue.warning(
+                  path,
+                  'writeRoots[$i]',
+                  'must be a non-empty path without ".." and not starting with ~, got "$e" - entry skipped',
+                ),
+              );
+              continue;
+            }
+            final abs = PathRoots.normalize(e.startsWith('/') ? e : '$root/$e');
+            if (!out.contains(abs)) out.add(abs);
+          }
+          if (out.isNotEmpty) writeRoots = List.unmodifiable(out);
+        }
+      }
+
+      var denyPatterns = defaults.denyPatterns;
+      final rawDeny = map['denyPatterns'];
+      if (rawDeny != null) {
+        if (rawDeny is! List) {
+          issues.add(ValidationIssue.warning(path, 'denyPatterns', 'must be a list of strings - using the defaults'));
+        } else {
+          final out = <String>[];
+          for (var i = 0; i < rawDeny.length; i++) {
+            final v = rawDeny[i];
+            if (v is! String || v.trim().isEmpty) {
+              issues.add(ValidationIssue.warning(path, 'denyPatterns[$i]', 'must be a non-empty string - entry skipped'));
+              continue;
+            }
+            out.add(v.trim());
+          }
+          if (out.isNotEmpty) denyPatterns = List.unmodifiable(out);
+        }
+      }
+
+      var budget = defaults.docsBudgetTokens;
+      final rawBudget = map['docsBudgetTokens'];
+      if (rawBudget != null) {
+        if (rawBudget is int && rawBudget > 0) {
+          budget = rawBudget;
+        } else {
+          issues.add(
+            ValidationIssue.warning(path, 'docsBudgetTokens', 'must be a positive integer - using $kDefaultDocsBudgetTokens'),
+          );
+        }
+      }
+
+      var timeout = defaults.commandTimeout;
+      final rawTimeout = map['commandTimeoutSeconds'];
+      if (rawTimeout != null) {
+        if (rawTimeout is int && rawTimeout > 0) {
+          timeout = Duration(seconds: rawTimeout);
+        } else {
+          issues.add(
+            ValidationIssue.warning(
+              path,
+              'commandTimeoutSeconds',
+              'must be a positive integer - using $kDefaultCommandTimeoutSeconds',
+            ),
+          );
+        }
+      }
+
+      final imageInput = <String, bool>{};
+      final rawImages = map['imageInput'];
+      if (rawImages != null) {
+        if (rawImages is! Map) {
+          issues.add(ValidationIssue.warning(path, 'imageInput', 'must be a map of route or provider to true/false - ignored'));
+        } else {
+          for (final e in rawImages.entries) {
+            final key = '${e.key}'.trim();
+            final v = e.value;
+            if (key.isEmpty || v is! bool) {
+              issues.add(ValidationIssue.warning(path, 'imageInput.$key', 'must be true or false - entry skipped'));
+              continue;
+            }
+            imageInput[key] = v;
+          }
+        }
+      }
+
+      return RoomSettings(
+        writeRoots: writeRoots,
+        denyPatterns: denyPatterns,
+        docsBudgetTokens: budget,
+        commandTimeout: timeout,
+        imageInput: Map.unmodifiable(imageInput),
+      );
+    } catch (e) {
+      issues.add(ValidationIssue.warning(path, '', 'room settings could not be read ($e) - using the defaults'));
+      return defaults;
+    }
+  }
+
+  /// True when [route] accepts image input: the route override, else the provider override, else claude or kind anthropic.
+  bool imageCapable(RouteSpec route, {String providerKind = ''}) {
+    final byRoute = imageInput[route.label];
+    if (byRoute != null) return byRoute;
+    final byProvider = imageInput[route.providerId];
+    if (byProvider != null) return byProvider;
+    return route.providerId == 'claude' || providerKind == 'anthropic';
+  }
+}
 
 /// How much room memory a voice receives in its context.
 enum VoiceMemoryPolicy {
@@ -95,7 +292,7 @@ class VoiceSpec {
   /// The memory policy.
   final VoiceMemoryPolicy memory;
 
-  /// Doc paths relative to the config root, attached to every call.
+  /// Doc paths (config-root-relative, read-root-relative or absolute inside the read roots), attached to every call.
   final List<String> docs;
 
   /// Output token budget; 0 means the provider default.
@@ -120,13 +317,14 @@ class UnknownVoiceException implements Exception {
   String toString() => "unknown voice '$id'; known voices: ${known.join(', ')}";
 }
 
-/// The voices of the room, loaded from `configRoot/room/voices.yaml` with built-in defaults.
+/// The voices of the room, loaded from `configRoot/room/voices.yaml` with built-in defaults, plus the room settings of `room/room.yaml`.
 class VoiceConfig {
   VoiceConfig._({
     required this.configRoot,
     required Map<String, VoiceSpec> voices,
     required this.nudgeThreshold,
     required List<ValidationIssue> issues,
+    required this.settings,
   }) : voices = Map.unmodifiable(voices),
        issues = List.unmodifiable(issues);
 
@@ -148,25 +346,25 @@ class VoiceConfig {
   /// Problems found while loading (never fatal).
   final List<ValidationIssue> issues;
 
+  /// The room settings of `room/room.yaml`.
+  final RoomSettings settings;
+
   /// The voices file of [configRoot].
   static String filePath(String configRoot) => '${_absRoot(configRoot)}/room/voices.yaml';
 
-  /// The built-in voices with [defaultRoute] (may be null).
-  factory VoiceConfig.defaults(String configRoot, {RouteSpec? defaultRoute}) => VoiceConfig._(
-    configRoot: _absRoot(configRoot),
-    voices: _builtIns(defaultRoute),
-    nudgeThreshold: defaultNudgeThreshold,
-    issues: const [],
-  );
-
-  static String _absRoot(String raw) {
-    var p = raw.trim();
-    if (!p.startsWith('/')) p = '${Directory.current.path}/$p';
-    while (p.length > 1 && p.endsWith('/')) {
-      p = p.substring(0, p.length - 1);
-    }
-    return p;
+  /// The built-in voices with [defaultRoute] (may be null) and the default room settings.
+  factory VoiceConfig.defaults(String configRoot, {RouteSpec? defaultRoute}) {
+    final root = _absRoot(configRoot);
+    return VoiceConfig._(
+      configRoot: root,
+      voices: _builtIns(defaultRoute),
+      nudgeThreshold: defaultNudgeThreshold,
+      issues: const [],
+      settings: RoomSettings.defaults(root),
+    );
   }
+
+  static String _absRoot(String raw) => _absPath(raw);
 
   static Map<String, VoiceSpec> _builtIns(RouteSpec? route) => {
     for (final id in defaultVoiceIds) id: VoiceSpec(id: id, route: route, memory: _builtInPolicies[id]!),
@@ -174,22 +372,33 @@ class VoiceConfig {
 
   static bool _badDocPath(String p) {
     final n = p.replaceAll('\\', '/').trim();
-    return n.isEmpty || n.startsWith('/') || n.split('/').contains('..');
+    return n.isEmpty || n.contains('\u0000') || n.startsWith('~') || n.split('/').any((s) => s.trim() == '..');
   }
 
-  /// Loads the voices file of [configRoot]; never throws, problems become [issues].
+  /// Loads the voices file and the room settings of [configRoot]; never throws, problems become [issues].
   static VoiceConfig load(String configRoot) {
     final root = _absRoot(configRoot);
     final path = filePath(root);
-    if (!File(path).existsSync()) return VoiceConfig.defaults(root);
     final issues = <ValidationIssue>[];
-    final map = loadConfigMap(path, issues);
-    if (map == null) {
+    if (!File(path).existsSync()) {
+      final settings = RoomSettings.load(root, issues);
       return VoiceConfig._(
         configRoot: root,
         voices: _builtIns(null),
         nudgeThreshold: defaultNudgeThreshold,
         issues: issues,
+        settings: settings,
+      );
+    }
+    final map = loadConfigMap(path, issues);
+    if (map == null) {
+      final settings = RoomSettings.load(root, issues);
+      return VoiceConfig._(
+        configRoot: root,
+        voices: _builtIns(null),
+        nudgeThreshold: defaultNudgeThreshold,
+        issues: issues,
+        settings: settings,
       );
     }
 
@@ -263,14 +472,24 @@ class VoiceConfig {
         final rawDocs = entry['docs'];
         if (rawDocs != null) {
           if (rawDocs is! List) {
-            issues.add(ValidationIssue.error(path, '$kp.docs', 'must be a list of paths relative to the config root'));
+            issues.add(
+              ValidationIssue.error(
+                path,
+                '$kp.docs',
+                'must be a list of paths (config-root-relative, read-root-relative or absolute inside the read roots)',
+              ),
+            );
             continue;
           }
           for (var d = 0; d < rawDocs.length; d++) {
             final doc = '${rawDocs[d] ?? ''}'.trim();
             if (_badDocPath(doc)) {
               issues.add(
-                ValidationIssue.error(path, '$kp.docs[$d]', 'must be a relative path without "..", got "$doc" - entry skipped'),
+                ValidationIssue.error(
+                  path,
+                  '$kp.docs[$d]',
+                  'must be a non-empty path without ".." and not starting with ~, got "$doc" - entry skipped',
+                ),
               );
               badDoc = true;
               break;
@@ -299,7 +518,14 @@ class VoiceConfig {
         );
       }
     }
-    return VoiceConfig._(configRoot: root, voices: voices, nudgeThreshold: threshold, issues: issues);
+    final settings = RoomSettings.load(root, issues);
+    return VoiceConfig._(
+      configRoot: root,
+      voices: voices,
+      nudgeThreshold: threshold,
+      issues: issues,
+      settings: settings,
+    );
   }
 
   /// The voice [id]; throws [UnknownVoiceException] for unknown ids.

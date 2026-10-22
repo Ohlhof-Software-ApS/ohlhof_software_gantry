@@ -1,5 +1,7 @@
 import 'dart:io';
 
+import 'package:ohlhof_software_gantry/src/config/run_config.dart';
+import 'package:ohlhof_software_gantry/src/room/path_roots.dart';
 import 'package:ohlhof_software_gantry/src/room/voice_caller.dart';
 import 'package:ohlhof_software_gantry/src/room/voice_config.dart';
 import 'package:test/test.dart';
@@ -127,6 +129,7 @@ voices:
     expect(critic.input, contains('CURRENT PROMPT'));
     expect(criticText, contains('LAST LEAD ANSWER'));
     expect(criticText, contains('CRITIC DOC CONTENT'));
+    expect(criticText, contains('[doc docs/critic.md]'));
 
     await caller.call('lead', prompt: 'CURRENT PROMPT', memorySections: const ['[verbatim t1]\nEARLIER TURN t1']);
     expect(fake.requests.last.contextSections.join('\n'), contains('EARLIER TURN'));
@@ -176,5 +179,79 @@ voices:
     final custom = VoiceCaller(config: VoiceConfig.load(root), providers: const {});
     final s = custom.voiceStates(['lead', null, null, null, null]);
     expect(stateOf(s, 'lead').nudge, isTrue);
+  });
+
+  group('room settings', () {
+    test('defaults without room.yaml', () {
+      final c = VoiceConfig.load(root);
+      expect(c.settings.writeRoots, [
+        PathRoots.normalize('$root/workspaces'),
+        PathRoots.normalize('$root/room'),
+        PathRoots.normalize('$root/stacks'),
+        PathRoots.normalize('$root/tmp'),
+      ]);
+      expect(c.settings.docsBudgetTokens, 30000);
+      expect(c.settings.docsBudgetTokens, kDefaultDocsBudgetTokens);
+      expect(c.settings.commandTimeout, const Duration(seconds: 300));
+      expect(c.settings.denyPatterns, kDefaultDenyPatterns);
+      expect(c.issues, isEmpty);
+      expect(VoiceConfig.defaults(root).settings.writeRoots, c.settings.writeRoots);
+    });
+
+    test('room.yaml overrides are parsed and a .. write root is skipped with an issue', () {
+      write('room/room.yaml', '''
+writeRoots: ["ws", "/abs/x", "../escape"]
+docsBudgetTokens: 500
+commandTimeoutSeconds: 60
+imageInput:
+  "lyceum:y": true
+  claude: false
+''');
+      final c = VoiceConfig.load(root);
+      expect(c.settings.writeRoots, [PathRoots.normalize('$root/ws'), '/abs/x']);
+      expect(c.settings.docsBudgetTokens, 500);
+      expect(c.settings.commandTimeout, const Duration(seconds: 60));
+      expect(c.settings.imageInput, {'lyceum:y': true, 'claude': false});
+      expect(c.issues.where((i) => i.keyPath.startsWith('writeRoots')), hasLength(1));
+    });
+
+    test('imageCapable defaults per provider and honours overrides', () {
+      const claude = RouteSpec(role: 'room', providerId: 'claude', model: 'x');
+      const lyceum = RouteSpec(role: 'room', providerId: 'lyceum', model: 'y');
+      final defaults = VoiceConfig.load(root).settings;
+      expect(defaults.imageCapable(claude), isTrue);
+      expect(defaults.imageCapable(lyceum), isFalse);
+      expect(defaults.imageCapable(const RouteSpec(role: 'r', providerId: 'anth', model: 'm'), providerKind: 'anthropic'), isTrue);
+
+      write('room/room.yaml', '''
+imageInput:
+  "lyceum:y": true
+  claude: false
+''');
+      final overridden = VoiceConfig.load(root).settings;
+      expect(overridden.imageCapable(claude), isFalse);
+      expect(overridden.imageCapable(lyceum), isTrue);
+    });
+
+    test('an absolute docs entry is accepted', () {
+      write('room/voices.yaml', '''
+voices:
+  - id: critic
+    docs: ["/abs/project/README.md"]
+''');
+      final c = VoiceConfig.load(root);
+      expect(c.issues, isEmpty);
+      expect(c.voice('critic').docs, ['/abs/project/README.md']);
+    });
+
+    test('a docs entry with .. is still refused', () {
+      write('room/voices.yaml', '''
+voices:
+  - id: critic
+    docs: ["../outside.md"]
+''');
+      final c = VoiceConfig.load(root);
+      expect(c.issues.where((i) => i.isError), hasLength(1));
+    });
   });
 }

@@ -6,7 +6,9 @@ import 'package:ohlhof_software_ai_core/schema.dart';
 import 'package:ohlhof_software_ai_core/usage.dart';
 
 import '../config/machine_config.dart';
-import '../engine/ai_wiring.dart' show capText, providerKeyForRoute;
+import '../engine/ai_wiring.dart' show providerKeyForRoute;
+import 'path_roots.dart';
+import 'room_docs.dart';
 import 'voice_config.dart';
 
 /// Max chars of one doc attached to a voice call.
@@ -143,9 +145,14 @@ class VoiceState {
 
 /// Calls one configured voice with a structured answer schema on its resolved provider.
 class VoiceCaller {
-  /// Creates the caller; [providers] are keyed like `buildProviders` returns them.
-  VoiceCaller({required this.config, required Map<String, StructuredProvider> providers, this.machine})
-    : providers = Map.unmodifiable(providers);
+  /// Creates the caller; [providers] are keyed like `buildProviders` returns them, [roots] default to the parent of the config root.
+  VoiceCaller({
+    required this.config,
+    required Map<String, StructuredProvider> providers,
+    this.machine,
+    PathRoots? roots,
+  }) : providers = Map.unmodifiable(providers),
+       roots = roots ?? PathRoots([Directory(config.configRoot).parent.path]);
 
   /// The voice configuration.
   final VoiceConfig config;
@@ -155,6 +162,9 @@ class VoiceCaller {
 
   /// The machine config used for route-specific provider keys (optional).
   final MachineConfig? machine;
+
+  /// Read roots doc paths must resolve inside.
+  final PathRoots roots;
 
   StructuredProvider? _providerFor(VoiceSpec spec) {
     final route = spec.route;
@@ -189,7 +199,7 @@ class VoiceCaller {
   /// The availability of every configured voice.
   List<VoiceAvailability> availabilityAll() => [for (final id in config.ids) availability(id)];
 
-  /// Calls voice [voiceId] once; memory sections are dropped for memory policy none.
+  /// Calls voice [voiceId] once; memory sections are dropped for memory policy none, docs load within the docs budget.
   Future<VoiceReply> call(
     String voiceId, {
     required String prompt,
@@ -211,17 +221,14 @@ class VoiceCaller {
       if (spec.memory != VoiceMemoryPolicy.none) ...memorySections,
       if (lastLeadAnswer.trim().isNotEmpty) '[last lead answer]\n$lastLeadAnswer',
     ];
-    for (final doc in spec.docs) {
-      final file = File(config.docsPath(doc));
-      if (!file.existsSync()) {
-        sections.add('[doc $doc] (missing)');
-        continue;
-      }
-      try {
-        sections.add('[doc $doc]\n${capText(file.readAsStringSync(), kVoiceDocCapChars)}');
-      } catch (_) {
-        sections.add('[doc $doc] (unreadable)');
-      }
+    final docs = loadRoomDocs(
+      spec.docs,
+      configRoot: config.configRoot,
+      roots: roots,
+      budgetTokens: config.settings.docsBudgetTokens,
+    );
+    for (final doc in docs) {
+      sections.add(doc.toContextItem().render());
     }
     final part = VoiceAnswerPart(instructions: instructions, extraProperties: extraProperties);
     final result = await provider.execute(
