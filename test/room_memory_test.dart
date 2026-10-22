@@ -123,17 +123,20 @@ void main() {
     return dir.resolveSymbolicLinksSync();
   }
 
-  test('window boundary: the last 10 turns are verbatim, turn 11 back is not', () async {
+  test('full context below the budget: every turn is verbatim, oldest first, without FTS memory', () async {
     final turns = await _turns(store, roomId, 11);
-    final ctx = await ContextAssembler(store).assemble(roomId: roomId, policy: VoiceMemoryPolicy.full, prompt: 'hello');
+    await store.addSummary(_summary(roomId, turns.first.id, 'postgres migration agreed'));
+    final ctx = await ContextAssembler(
+      store,
+    ).assemble(roomId: roomId, policy: VoiceMemoryPolicy.full, prompt: 'postgres migration');
     final sections = ctx.toContextSections().join('\n');
-    for (final t in turns.skip(1)) {
+    for (final t in turns) {
       expect(ctx.containsTurn(t.id), isTrue);
       expect(sections, contains('[verbatim t${t.id}]'));
     }
-    expect(ctx.containsTurn(turns.first.id), isFalse);
-    expect(sections, isNot(contains('[verbatim t${turns.first.id}]')));
-    expect(ctx.verbatim.first.label, verbatimLabel(turns[1].id));
+    expect(ctx.verbatim.first.label, verbatimLabel(turns.first.id));
+    expect(ctx.memory, isEmpty);
+    expect(sections, isNot(contains('[condensed t')));
   });
 
   test('condensation trigger fires only for turns that left the window', () async {
@@ -197,10 +200,12 @@ void main() {
     final turns = await _turns(store, roomId, 12);
     await store.addSummary(_summary(roomId, turns.first.id, 'postgres migration agreed'));
     await store.upsertJournal(roomId: roomId, day: '2026-10-19', content: 'postgres migration discussed');
-    final ctx = await ContextAssembler(
+    const prompt = 'How far is the postgres migration?';
+    final full = await ContextAssembler(store).assemble(roomId: roomId, policy: VoiceMemoryPolicy.full, prompt: prompt);
+    final summary = await ContextAssembler(
       store,
-    ).assemble(roomId: roomId, policy: VoiceMemoryPolicy.full, prompt: 'How far is the postgres migration?');
-    final sections = ctx.toContextSections().join('\n');
+    ).assemble(roomId: roomId, policy: VoiceMemoryPolicy.summary, prompt: prompt);
+    final sections = [...full.toContextSections(), ...summary.toContextSections()].join('\n');
     expect(sections, matches(RegExp(r'\[verbatim t\d+\]')));
     expect(sections, matches(RegExp(r'\[condensed t\d+\]')));
     expect(sections, matches(RegExp(r'\[journal \d{4}-\d{2}-\d{2}\]')));
@@ -211,9 +216,9 @@ void main() {
   test('a multi-word prompt sharing one term with a stored summary selects it via search', () async {
     final turns = await _turns(store, roomId, 3);
     await store.addSummary(_summary(roomId, turns.first.id, 'database choice postgres agreed'));
-    final ctx = await ContextAssembler(store, windowTurns: 1).assemble(
+    final ctx = await ContextAssembler(store).assemble(
       roomId: roomId,
-      policy: VoiceMemoryPolicy.full,
+      policy: VoiceMemoryPolicy.summary,
       prompt: 'What is the status of the postgres migration rollout?',
     );
     expect(
@@ -229,16 +234,16 @@ void main() {
     final turns = await _turns(failing, room, 3);
     await failing.addSummary(_summary(room, turns.first.id, 'database choice postgres agreed'));
     final logs = <String>[];
-    final ctx = await ContextAssembler(failing, windowTurns: 1, log: logs.add).assemble(
+    final ctx = await ContextAssembler(failing, log: logs.add).assemble(
       roomId: room,
-      policy: VoiceMemoryPolicy.full,
+      policy: VoiceMemoryPolicy.summary,
       prompt: 'What is the status of the postgres migration rollout?',
     );
     expect(ctx.memory, isEmpty);
     expect(ctx.memoryTokens, 0);
     expect(logs, hasLength(1));
     expect(logs.single, contains('memory search failed'));
-    expect(ctx.verbatim, hasLength(1));
+    expect(ctx.verbatim, isEmpty);
   });
 
   test('budget cap: selected memory never exceeds the token budget', () async {
@@ -339,7 +344,7 @@ void main() {
     expect(leadSystemPrompt(prompt), prompt);
   });
 
-  test('(a) a failed user turn is not in the assembled M0 verbatim window', () async {
+  test('(a) a failed user turn is not in the assembled verbatim context', () async {
     final turns = await _turns(store, roomId, 5, content: (i) => 'content of turn $i');
     final failed = turns[2];
     await store.updateTurnState(failed.id, state: TurnState.failed, error: 'provider down');

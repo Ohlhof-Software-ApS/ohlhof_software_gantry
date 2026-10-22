@@ -79,7 +79,7 @@ class CondenseResult {
   final List<DateTime> journalDays;
 }
 
-/// Writes M1 summaries for turns that left the M0 window and day journals at day change.
+/// Pre-builds M1 summaries for every turn older than the newest `windowTurns`, so the full-context assembly can fall back to them when the budget is exceeded, and writes day journals at day change.
 class Condenser {
   /// Creates the condenser.
   Condenser(this.store, this.invoke, {this.windowTurns = kM0WindowTurns});
@@ -90,7 +90,7 @@ class Condenser {
   /// Calls the condenser voice.
   final VoiceInvoke invoke;
 
-  /// Size of the verbatim window.
+  /// Number of newest turns left uncondensed; older turns get their M1 summary ahead of time for the full-context fallback.
   final int windowTurns;
 
   /// Runs after each lead answer: condenses pending non-failed turns outside the window (one call) and rolls up finished days (one call per day); invoke failures propagate.
