@@ -254,7 +254,8 @@ shelf.Middleware requestLogMiddleware(RoomDebugLog debugLog, {void Function(Stri
 /// call records older than `kCallRecordRetention` are pruned.
 /// Never calls exit, never sets exitCode and never watches signals; a short token throws ArgumentError, a bad machine
 /// file StateError. One line per HTTP request is always written to stdout and the debug ring buffer; [logRequestLines]
-/// is kept for compatibility only. [log] receives startup notes such as boot recovery and missing voice docs.
+/// is kept for compatibility only. [log] receives startup notes such as boot recovery and missing voice docs (the
+/// voice doc check runs on every room-enabled start, also when the room store does not connect).
 Future<StartedServer> startGantryServer(
   ServerConfig config, {
   Spawner? spawner,
@@ -357,6 +358,14 @@ Future<StartedServer> startGantryServer(
         debugLog: debugLog,
         log: log,
       );
+    } else {
+      _checkVoiceDocsWithoutStore(
+        configRoot: configRoot,
+        home: home,
+        environment: env,
+        debugLog: debugLog,
+        log: log,
+      );
     }
     final room = RoomRouter(
       auth: auth,
@@ -400,6 +409,40 @@ Future<StartedServer> startGantryServer(
 String _escapeRegExp(String literal) =>
     literal.replaceAllMapped(RegExp(r'[.*+?^${}()|[\]\\]'), (m) => '\\${m[0]}');
 
+void _reportVoiceDocs(VoiceCaller caller, RoomDebugLog debugLog, void Function(String message)? log) {
+  try {
+    for (final line in voiceDocCheckLines(caller)) {
+      log?.call(line);
+      debugLog.add(line);
+    }
+  } catch (e) {
+    debugLog.add('room: checking the voice docs failed: $e');
+  }
+}
+
+void _checkVoiceDocsWithoutStore({
+  required String configRoot,
+  required String home,
+  required Map<String, String> environment,
+  required RoomDebugLog debugLog,
+  void Function(String message)? log,
+}) {
+  try {
+    final projectsRoot = _absolute(
+      _envValue(environment, 'GANTRY_PROJECTS_ROOT') ?? _parentOf(configRoot),
+      environment,
+    );
+    final caller = VoiceCaller(
+      config: VoiceConfig.load(configRoot),
+      providers: const <String, StructuredProvider>{},
+      roots: PathRoots([projectsRoot, home]),
+    );
+    _reportVoiceDocs(caller, debugLog, log);
+  } catch (e) {
+    debugLog.add('room: checking the voice docs failed: $e');
+  }
+}
+
 RoomService _buildRoomService({
   required RoomStore store,
   required String configRoot,
@@ -417,14 +460,7 @@ RoomService _buildRoomService({
   final roots = PathRoots([projectsRoot, home]);
   final built = providers ?? buildProviders(machine, environment).providers;
   final caller = VoiceCaller(config: voices, providers: built, machine: machine, roots: roots);
-  try {
-    for (final line in voiceDocCheckLines(caller)) {
-      log?.call(line);
-      debugLog.add(line);
-    }
-  } catch (e) {
-    debugLog.add('room: checking the voice docs failed: $e');
-  }
+  _reportVoiceDocs(caller, debugLog, log);
   final prices = PriceTable.defaults().merge(machine.prices);
   final redactor = RoomRedactor.fromEnvironment(environment);
   final denyPatterns = identical(settings.denyPatterns, kDefaultDenyPatterns)
@@ -435,7 +471,11 @@ RoomService _buildRoomService({
     voices: voices,
     caller: caller,
     assembler: ContextAssembler(store),
-    condenser: Condenser(store, roomVoiceInvoke(caller, debugLog: debugLog, prices: prices)),
+    condenser: Condenser(
+      store,
+      roomVoiceInvoke(caller, debugLog: debugLog, prices: prices, store: store, redactor: redactor),
+      invokeForRoom: roomVoiceInvokeFor(caller, debugLog: debugLog, prices: prices, store: store, redactor: redactor),
+    ),
     recallTools: RecallTools(store, roots),
     tools: RoomTools(roots: roots, runs: RunReaders(home: home), environment: environment),
     inbox: EscalationInbox(home: home, store: store),

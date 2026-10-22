@@ -81,8 +81,8 @@ class CondenseResult {
 
 /// Pre-builds M1 summaries for every turn older than the newest `windowTurns`, so the full-context assembly can fall back to them when the budget is exceeded, and writes day journals at day change.
 class Condenser {
-  /// Creates the condenser.
-  Condenser(this.store, this.invoke, {this.windowTurns = kM0WindowTurns});
+  /// Creates the condenser; [invokeForRoom] (when set) supplies the invoke for the room being condensed, so per-call records land in that room, else [invoke] is used.
+  Condenser(this.store, this.invoke, {this.windowTurns = kM0WindowTurns, this.invokeForRoom});
 
   /// The room store.
   final RoomStore store;
@@ -92,6 +92,11 @@ class Condenser {
 
   /// Number of newest turns left uncondensed; older turns get their M1 summary ahead of time for the full-context fallback.
   final int windowTurns;
+
+  /// Builds the condenser invoke bound to one room id (null = always [invoke]).
+  final VoiceInvoke Function(String roomId)? invokeForRoom;
+
+  VoiceInvoke _invokeFor(String roomId) => invokeForRoom?.call(roomId) ?? invoke;
 
   /// Runs after each lead answer: condenses pending non-failed turns outside the window (one call) and rolls up finished days (one call per day); invoke failures propagate.
   Future<CondenseResult> condenseAfterAnswer(String roomId, {DateTime? now}) async {
@@ -128,7 +133,7 @@ class Condenser {
         ..writeln('${verbatimLabel(t.id)} ${t.role}/${t.voice}/${t.model}/${t.created.toUtc().toIso8601String()}')
         ..writeln(t.content);
     }
-    final json = await invoke(const CondenseTurnsPart(), input.toString(), const []);
+    final json = await _invokeFor(roomId)(const CondenseTurnsPart(), input.toString(), const []);
     final raw = json['summaries'];
     if (raw is! List) return const [];
     final stored = <int>[];
@@ -174,7 +179,7 @@ class Condenser {
           ..writeln(condensedLabel(s.turnId))
           ..writeln(renderSummaryText(s));
       }
-      final json = await invoke(const JournalPart(), input.toString(), const []);
+      final json = await _invokeFor(roomId)(const JournalPart(), input.toString(), const []);
       final content = _str(json['journal']);
       if (content.isEmpty) continue;
       await store.upsertJournal(roomId: roomId, day: day, content: content);

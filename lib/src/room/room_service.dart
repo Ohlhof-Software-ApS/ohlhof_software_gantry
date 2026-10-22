@@ -339,6 +339,27 @@ VoiceInvoke roomVoiceInvoke(
       }
     };
 
+/// Per-room condenser invokes for a shared `Condenser`: the returned function gives a `roomVoiceInvoke` bound to the given room id, so every background call is recorded (turn id null) for the room it condenses.
+VoiceInvoke Function(String roomId) roomVoiceInvokeFor(
+  VoiceCaller caller, {
+  String voiceId = 'condenser',
+  DateTime Function()? now,
+  RoomDebugLog? debugLog,
+  PriceTable? prices,
+  RoomStore? store,
+  RoomRedactor? redactor,
+}) =>
+    (String roomId) => roomVoiceInvoke(
+      caller,
+      voiceId: voiceId,
+      now: now,
+      debugLog: debugLog,
+      prices: prices,
+      store: store,
+      roomId: roomId,
+      redactor: redactor,
+    );
+
 class _ToolCall {
   const _ToolCall({required this.tool, required this.arg, required this.label, required this.text, this.truncated = false});
 
