@@ -15,6 +15,54 @@ import 'supervisor.dart';
 /// Max chars of run.log shown in the UI.
 const int kUiLogChars = 300000;
 
+const Map<String, String> _uiContentTypes = {
+  'html': 'text/html; charset=utf-8',
+  'js': 'text/javascript; charset=utf-8',
+  'mjs': 'text/javascript; charset=utf-8',
+  'css': 'text/css; charset=utf-8',
+  'json': 'application/json; charset=utf-8',
+  'map': 'application/json; charset=utf-8',
+  'svg': 'image/svg+xml',
+  'png': 'image/png',
+  'jpg': 'image/jpeg',
+  'jpeg': 'image/jpeg',
+  'webp': 'image/webp',
+  'gif': 'image/gif',
+  'ico': 'image/x-icon',
+  'txt': 'text/plain; charset=utf-8',
+  'woff': 'font/woff',
+  'woff2': 'font/woff2',
+  'webmanifest': 'application/manifest+json',
+};
+
+String _uiContentTypeOf(String path) {
+  final name = path.split('/').last;
+  final dot = name.lastIndexOf('.');
+  if (dot < 0) return 'application/octet-stream';
+  return _uiContentTypes[name.substring(dot + 1).toLowerCase()] ?? 'application/octet-stream';
+}
+
+String _normalizeAbsolute(String absolutePath) {
+  final out = <String>[];
+  for (final s in absolutePath.replaceAll('\\', '/').split('/')) {
+    if (s.isEmpty || s == '.') continue;
+    if (s == '..') {
+      if (out.isNotEmpty) out.removeLast();
+      continue;
+    }
+    out.add(s);
+  }
+  return '/${out.join('/')}';
+}
+
+bool _insideRoot(String path, String root) {
+  if (path == root) return true;
+  return path.startsWith(root == '/' ? '/' : '$root/');
+}
+
+Response _uiNotFound([String message = 'not found']) =>
+    Response.notFound(message, headers: {'content-type': 'text/plain; charset=utf-8'});
+
 /// The Gantry HTTP API and UI (shelf_router). Every endpoint except the
 /// Codemagic callback requires the bearer token (or the UI cookie).
 class GantryApi {
@@ -27,6 +75,7 @@ class GantryApi {
     this.supervisor,
     this.machineFile,
     this.roomHandler,
+    this.uiDir,
   }) {
     _router = _build();
   }
@@ -48,6 +97,9 @@ class GantryApi {
 
   /// Handler of the /room/* routes; null = no room routes.
   final Handler? roomHandler;
+
+  /// Directory of the built room UI served at / with an index.html fallback; null = no UI serving.
+  final String? uiDir;
 
   late final Router _router;
 
@@ -74,7 +126,51 @@ class GantryApi {
       ..post('/callbacks/codemagic/<jobId>', _callback)
       ..get('/ui', _uiList)
       ..get('/ui/runs/<id>', _uiRun);
+    final ui = uiDir;
+    if (ui != null && ui.trim().isNotEmpty) {
+      r
+        ..get('/', _serveUi)
+        ..get('/<path|.*>', (Request request, String path) => _serveUi(request));
+    }
     return r;
+  }
+
+  Response _serveUi(Request request) {
+    final dir = uiDir;
+    if (dir == null || dir.trim().isEmpty) return _uiNotFound();
+    final segments = <String>[];
+    for (final s in request.url.pathSegments) {
+      if (s.isEmpty) continue;
+      if (s == '.' || s == '..' || s.contains('/') || s.contains('\\') || s.contains('\u0000')) {
+        return _uiNotFound();
+      }
+      segments.add(s);
+    }
+    final root = _normalizeAbsolute(Directory(dir.trim()).absolute.path);
+    final target = segments.isEmpty ? '$root/index.html' : '$root/${segments.join('/')}';
+    if (!_insideRoot(_normalizeAbsolute(target), root)) return _uiNotFound();
+    if (FileSystemEntity.typeSync(target, followLinks: false) != FileSystemEntityType.notFound) {
+      try {
+        final real = _normalizeAbsolute(File(target).resolveSymbolicLinksSync());
+        final realRoot = _normalizeAbsolute(Directory(root).resolveSymbolicLinksSync());
+        if (!_insideRoot(real, realRoot)) return _uiNotFound();
+      } on FileSystemException {
+        return _uiNotFound();
+      }
+    }
+    if (FileSystemEntity.isFileSync(target)) {
+      final type = _uiContentTypeOf(target);
+      return Response.ok(
+        File(target).readAsBytesSync(),
+        headers: {'content-type': type, if (type.startsWith('text/html')) 'cache-control': 'no-cache'},
+      );
+    }
+    final index = '$root/index.html';
+    if (!FileSystemEntity.isFileSync(index)) return _uiNotFound('UI index.html missing');
+    return Response.ok(
+      File(index).readAsBytesSync(),
+      headers: {'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-cache'},
+    );
   }
 
   static Response _json(int status, Object body) => Response(
