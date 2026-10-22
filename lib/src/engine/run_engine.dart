@@ -88,11 +88,16 @@ RunCostEstimate estimateRunCost(ConfigBundle bundle, {PriceTable? priceTable}) {
   return RunCostEstimate(usd: usd, notes: notes, warnings: warnings);
 }
 
+/// Step types whose earlier red results do not count once a later review step succeeded with green final gates.
+const Set<String> _kRedIgnoredAfterAcceptedReview = {'implement', 'gate', 'triage'};
+
 /// The final status of a run from its step results and blackboard, plus the
 /// stop reason it implies (null when none): cancelled first; aborted or any
-/// failed step is failed; red outcomes or a red final gate are failed,
-/// except when the only red step is a review a human stopped (blackboard
-/// `reviewNeedsChanges`) and no final gate is red - then needs_changes.
+/// failed step is failed; a succeeded review (passed or accepted) with green
+/// final gates is succeeded even after earlier red implement, gate or triage
+/// results; other red outcomes or a red final gate are failed, except when the
+/// only red step is a review a human stopped (blackboard `reviewNeedsChanges`)
+/// and no final gate is red - then needs_changes.
 ({RunStatus status, String? reason}) computeRunStatus({
   required bool cancelled,
   required bool aborted,
@@ -105,6 +110,19 @@ RunCostEstimate estimateRunCost(ConfigBundle bundle, {PriceTable? priceTable}) {
   }
   final red = results.where((r) => r.status == StepStatus.red.name).toList();
   final gatesRed = blackboard['finalGatesRed'] == true;
+  if (red.isNotEmpty && !gatesRed && blackboard[ReviewStep.needsChangesKey] != true) {
+    StepResult? review;
+    for (final r in results) {
+      if (r.type != 'review') continue;
+      if (review == null || r.index > review.index) review = r;
+    }
+    final last = review;
+    if (last != null &&
+        last.status == StepStatus.succeeded.name &&
+        red.every((r) => _kRedIgnoredAfterAcceptedReview.contains(r.type) && r.index < last.index)) {
+      return (status: RunStatus.succeeded, reason: null);
+    }
+  }
   if (red.isNotEmpty || gatesRed) {
     final reviewOnly =
         !gatesRed && blackboard[ReviewStep.needsChangesKey] == true && red.every((r) => r.type == 'review');

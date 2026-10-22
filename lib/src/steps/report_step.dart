@@ -11,6 +11,7 @@ import '../sandbox/git_client.dart' show GitClient;
 import '../sandbox/workspace_sandbox.dart';
 import 'implement/implement_step.dart';
 import 'implement/manual_tasks.dart';
+import 'review/review_step.dart' show ReviewStep;
 
 /// The `report` step: writes the full REPORT.md for pasting into sparring.
 class ReportStep implements RunStep {
@@ -83,6 +84,35 @@ abstract final class ReportBuilder {
       results: results,
       blackboard: ctx.blackboard,
     );
+  }
+
+  /// The outcome lines listing the findings a human accepted on the review ('' when none).
+  static String acceptedFindingsSection(Map<String, Object?> blackboard) {
+    final findings = <String>[];
+    final direct = blackboard[ReviewStep.acceptedFindingsKey];
+    if (direct is List) {
+      for (final f in direct) {
+        final t = '${f ?? ''}'.trim();
+        if (t.isNotEmpty) findings.add(t);
+      }
+    } else {
+      final record = blackboard[ReviewStep.reviewKey];
+      if (record is Map) {
+        final accepted = record['accepted'];
+        if (accepted is List) {
+          for (final f in accepted) {
+            final t = '${f ?? ''}'.trim();
+            if (t.isNotEmpty) findings.add(t);
+          }
+        }
+      }
+    }
+    if (findings.isEmpty) return '';
+    final sb = StringBuffer()..writeln('Accepted findings (accepted by a human):');
+    for (final f in findings) {
+      sb.writeln('- ${_oneLine(f)}');
+    }
+    return sb.toString();
   }
 
   /// The per-project diffstat of section 4: committed changes base..HEAD only.
@@ -334,6 +364,12 @@ abstract final class ReportBuilder {
         _ => '',
       };
       sb.writeln('- Review red escalation `${e.id}`: ${answer == null ? 'unanswered' : 'answered $choice'}$meaning');
+    }
+    final acceptedSection = acceptedFindingsSection(bb);
+    if (acceptedSection.isNotEmpty) {
+      sb
+        ..writeln()
+        ..write(acceptedSection);
     }
     if (targets.isEmpty) {
       sb.writeln('- Target branches: (workspace sandbox not prepared)');

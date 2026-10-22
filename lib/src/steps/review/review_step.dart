@@ -122,6 +122,9 @@ class ReviewStep implements RunStep {
   /// Blackboard key set to true when a human answered stop on a red review.
   static const String needsChangesKey = 'reviewNeedsChanges';
 
+  /// Blackboard key of the findings a human accepted on a red review (list of strings).
+  static const String acceptedFindingsKey = 'reviewAcceptedFindings';
+
   /// Blackboard key of the project to commit map recorded before the first review fix WP.
   static const String preFixCommitsKey = 'reviewPreFixCommits';
 
@@ -1133,6 +1136,17 @@ class ReviewStep implements RunStep {
     }
   }
 
+  static List<String> _acceptedFindingLines(_ReviewPass pass) {
+    final review = pass.review;
+    return [
+      for (final f in pass.failing)
+        if (f.isFollowUpWorthy) '[${f.severity}] ${f.project}: ${f.text}${f.citation.isEmpty ? '' : ' (${f.citation})'}',
+      for (final s in review.seamConflicts) '[major] seam conflict: $s',
+      for (final r in review.coverage)
+        if (!r.isCovered) '[decision] ${r.decisionId} ${r.status}${r.note.isEmpty ? '' : ': ${r.note}'}',
+    ];
+  }
+
   StepOutcome _finish(StepContext ctx, _ReviewPass pass, _Loop loop, String decision) {
     final review = pass.review;
     final accepted = !review.passed && decision == 'accept';
@@ -1151,7 +1165,11 @@ class ReviewStep implements RunStep {
         '${loop.tooLarge.isEmpty ? '' : ', ${loop.tooLarge.length} follow-up(s) $tooLargeLabel'}'
         '${accepted ? ' - accepted by a human' : ''}'
         '${stopped ? ' - stopped by a human (needs changes)' : ''}';
-    final artifacts = <String, Object?>{reviewKey: record, needsChangesKey: stopped};
+    final artifacts = <String, Object?>{
+      reviewKey: record,
+      needsChangesKey: stopped,
+      if (accepted) acceptedFindingsKey: _acceptedFindingLines(pass),
+    };
     if (stopped) return StepOutcome.red(note, artifacts: artifacts);
     return StepOutcome.succeeded(note: note, artifacts: artifacts);
   }
