@@ -9,6 +9,7 @@ import '../server/auth.dart';
 import '../server/run_queue.dart';
 import 'path_roots.dart';
 import 'room_actions.dart';
+import 'room_call_record.dart';
 import 'room_debug_log.dart';
 import 'room_models.dart';
 import 'room_redactor.dart';
@@ -84,6 +85,71 @@ List<TurnAttachment> parseTurnImages(Object? raw) {
   return out;
 }
 
+class _UsageTotals {
+  int calls = 0;
+  int inputTokens = 0;
+  int outputTokens = 0;
+  double costUsd = 0;
+  int unknownCostCalls = 0;
+
+  void add(RoomCallRecord r) {
+    calls++;
+    inputTokens += r.inputTokens;
+    outputTokens += r.outputTokens;
+    final c = r.costUsd;
+    if (c == null) {
+      unknownCostCalls++;
+    } else {
+      costUsd += c;
+    }
+  }
+
+  Map<String, Object?> toJson() => {
+    'calls': calls,
+    'inputTokens': inputTokens,
+    'outputTokens': outputTokens,
+    'costUsd': costUsd,
+    'unknownCostCalls': unknownCostCalls,
+  };
+}
+
+/// The usage answer of [records]: per-call rows without request, totals per room and per UTC day (sorted) and the overall total; unknown costs are counted in `unknownCostCalls`, never summed.
+Map<String, Object?> callUsageJson(List<RoomCallRecord> records) {
+  final rooms = <String, _UsageTotals>{};
+  final days = <String, _UsageTotals>{};
+  final total = _UsageTotals();
+  final calls = <Map<String, Object?>>[];
+  for (final r in records) {
+    calls.add({
+      'id': r.id,
+      'roomId': r.roomId,
+      'turnId': r.turnId,
+      'voice': r.voice,
+      'model': r.model,
+      'inputTokens': r.inputTokens,
+      'outputTokens': r.outputTokens,
+      'costUsd': r.costUsd,
+      'durationMs': r.durationMs,
+      'created': r.created.toUtc().toIso8601String(),
+    });
+    rooms.putIfAbsent(r.roomId, _UsageTotals.new).add(r);
+    days.putIfAbsent(callRecordDayKey(r.created), _UsageTotals.new).add(r);
+    total.add(r);
+  }
+  final roomIds = rooms.keys.toList()..sort();
+  final dayKeys = days.keys.toList()..sort();
+  return {
+    'calls': calls,
+    'rooms': [
+      for (final id in roomIds) {'roomId': id, ...rooms[id]!.toJson()},
+    ],
+    'days': [
+      for (final d in dayKeys) {'day': d, ...days[d]!.toJson()},
+    ],
+    'total': total.toJson(),
+  };
+}
+
 /// The /room/* routes of the commando room, guarded by the existing ServerAuth; a null service answers 503 on store-backed routes.
 class RoomRouter {
   /// Creates the router; [service] is null when the room store is unavailable, [debugLog] is the shared ring buffer (defaults to the service's one), [redactor] masks secrets in API responses (defaults to the service's one).
@@ -127,6 +193,9 @@ class RoomRouter {
     ..get('/room/attachments/<id>', _attachment)
     ..get('/room/search', _search)
     ..get('/room/voices', _voices)
+    ..get('/room/calls', _listCalls)
+    ..get('/room/calls/<id>', _getCall)
+    ..get('/room/usage', _usage)
     ..get('/room/inbox', _inbox)
     ..post('/room/inbox/<escId>/draft', _draft)
     ..post('/room/inbox/<escId>/answer', _answer)
@@ -417,6 +486,56 @@ class RoomRouter {
     if (g != null) return g;
     final roomId = _str(req.url.queryParameters['room']) ?? kGeneralRoomId;
     return _guard(() async => _json(200, {'room': roomId, 'voices': await service!.voiceState(roomId)}));
+  }
+
+  Future<Response> _listCalls(Request req) async {
+    final g = _gate(req);
+    if (g != null) return g;
+    final q = req.url.queryParameters;
+    final roomId = _str(q['room']);
+    final rawTurn = _str(q['turn']);
+    int? turnId;
+    if (rawTurn != null) {
+      turnId = int.tryParse(rawTurn);
+      if (turnId == null) return _json(400, {'error': 'turn must be an integer turn id, got "$rawTurn"'});
+    }
+    return _guard(() async {
+      final list = await service!.store.listCallRecords(roomId: roomId, turnId: turnId);
+      return _safe(200, {
+        'calls': [for (final r in list) r.toJson(includeRequest: false)],
+      });
+    });
+  }
+
+  Future<Response> _getCall(Request req, String id) async {
+    final g = _gate(req);
+    if (g != null) return g;
+    final n = int.tryParse(id);
+    if (n == null) return _json(400, {'error': 'call id must be an integer, got "$id"'});
+    return _guard(() async {
+      final r = await service!.store.callRecord(n);
+      if (r == null) return _json(404, {'error': 'unknown call $id; list the calls via GET /room/calls'});
+      return _safe(200, {'call': r.toJson()});
+    });
+  }
+
+  Future<Response> _usage(Request req) async {
+    final g = _gate(req);
+    if (g != null) return g;
+    final q = req.url.queryParameters;
+    final roomId = _str(q['room']);
+    final day = _str(q['day']);
+    if (day != null && !_isDay(day)) {
+      return _json(400, {'error': 'day must be yyyy-mm-dd (e.g. day=2026-01-02)'});
+    }
+    return _guard(() async {
+      final all = await service!.store.listCallRecords(roomId: roomId);
+      final records = [
+        for (final r in all)
+          if (day == null || callRecordDayKey(r.created) == day) r,
+      ];
+      return _safe(200, callUsageJson(records));
+    });
   }
 
   Future<Response> _inbox(Request req) async {

@@ -35,6 +35,9 @@ import 'supervisor.dart';
 /// The room store reason reported when the room is not enabled.
 const String kRoomDisabledReason = 'room disabled';
 
+/// How long voice call records are kept; older records are pruned at server start.
+const Duration kCallRecordRetention = Duration(days: 30);
+
 /// Immutable configuration of one in-process Gantry server (API plus optional commando room).
 class ServerConfig {
   /// Creates the configuration; [port] 0 binds a free port (tests).
@@ -247,7 +250,8 @@ shelf.Middleware requestLogMiddleware(RoomDebugLog debugLog, {void Function(Stri
 
 /// Starts the Gantry API in this process and returns the running server; the /room/* routes (room store, RoomRouter)
 /// are built and mounted only when [roomEnabled] is true - the default false opens no `ROOM_DB_URL` connection and gives
-/// exactly the pre-room route set. With a connected store the general room and one room per workspace are seeded.
+/// exactly the pre-room route set. With a connected store the general room and one room per workspace are seeded and
+/// call records older than `kCallRecordRetention` are pruned.
 /// Never calls exit, never sets exitCode and never watches signals; a short token throws ArgumentError, a bad machine
 /// file StateError. One line per HTTP request is always written to stdout and the debug ring buffer; [logRequestLines]
 /// is kept for compatibility only. [log] receives startup notes such as boot recovery and missing voice docs.
@@ -321,6 +325,22 @@ Future<StartedServer> startGantryServer(
         );
       } catch (e) {
         debugLog.add('room seed: failed, the server continues without seeding: $e');
+      }
+      try {
+        final pruned = await connected.pruneCallRecords(
+          olderThan: DateTime.now().toUtc().subtract(kCallRecordRetention),
+        );
+        final line = 'room call records pruned: $pruned';
+        log?.call(line);
+        debugLog.add(line);
+      } catch (e) {
+        final line = 'room call record prune failed: $e';
+        if (log != null) {
+          log(line);
+        } else {
+          stderr.writeln(line);
+        }
+        debugLog.add(line);
       }
     }
 

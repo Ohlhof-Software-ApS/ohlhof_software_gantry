@@ -13,6 +13,7 @@ import 'package:ohlhof_software_gantry/src/room/memory_room_store.dart';
 import 'package:ohlhof_software_gantry/src/room/path_roots.dart';
 import 'package:ohlhof_software_gantry/src/room/recall_tools.dart';
 import 'package:ohlhof_software_gantry/src/room/room_actions.dart';
+import 'package:ohlhof_software_gantry/src/room/room_call_record.dart';
 import 'package:ohlhof_software_gantry/src/room/room_debug_log.dart';
 import 'package:ohlhof_software_gantry/src/room/room_models.dart';
 import 'package:ohlhof_software_gantry/src/room/room_redactor.dart';
@@ -70,13 +71,19 @@ class _Fx {
 
   String get cfg => '$root/config';
 
-  void build(List<Object> responses, {Map<String, String> env = const {'PATH': '/usr/bin:/bin'}}) {
+  void build(
+    List<Object> responses, {
+    Map<String, String> env = const {'PATH': '/usr/bin:/bin'},
+    bool loadVoices = false,
+  }) {
     Directory(cfg).createSync(recursive: true);
     provider = FakeProvider('fake', responses);
-    final voices = VoiceConfig.defaults(
-      cfg,
-      defaultRoute: const RouteSpec(role: 'default', providerId: 'fake', model: 'm'),
-    );
+    final voices = loadVoices
+        ? VoiceConfig.load(cfg)
+        : VoiceConfig.defaults(
+            cfg,
+            defaultRoute: const RouteSpec(role: 'default', providerId: 'fake', model: 'm'),
+          );
     final roots = PathRoots([root]);
     final redactor = RoomRedactor.fromEnvironment(env);
     actions = RoomActions(
@@ -178,6 +185,31 @@ Map<String, String> _png({int padding = 4}) => {
   'data': base64.encode([..._pngSignature, ...List<int>.filled(padding, 0)]),
 };
 
+RoomCallRecord _record({
+  required String room,
+  int? turn,
+  int inTokens = 0,
+  int outTokens = 0,
+  double? cost,
+  required DateTime created,
+  String request = '',
+}) => RoomCallRecord(
+  roomId: room,
+  turnId: turn,
+  voice: 'lead',
+  route: 'fake:m',
+  model: 'm',
+  inputTokens: inTokens,
+  outputTokens: outTokens,
+  costUsd: cost,
+  durationMs: 7,
+  request: request,
+  created: created,
+);
+
+Map<String, dynamic> _byKey(List<dynamic> list, String key, Object value) =>
+    Map<String, dynamic>.from(list.firstWhere((e) => (e as Map)[key] == value) as Map);
+
 void main() {
   late Directory tmp;
   late _Fx fx;
@@ -217,7 +249,7 @@ void main() {
     expect(turns.last.content, 'hello Frank');
   });
 
-  test('lead context carries FTS-selected condensed and journal items matching the prompt', () async {
+  test('summary voice context carries FTS-selected condensed and journal items matching the prompt', () async {
     fx.build([_answer('noted')]);
     await fx.store.addSummary(TurnSummary(
       roomId: kGeneralRoomId,
@@ -236,7 +268,7 @@ void main() {
       fx.router.handler,
       'POST',
       '/room/rooms/general/turns',
-      body: {'prompt': 'what about the postgres migration plan'},
+      body: {'prompt': 'what about the postgres migration plan', 'voice': 'ux'},
     );
     expect(_events(await res.readAsString()).last, 'done');
     final sections = fx.provider.requests.first.contextSections;
@@ -268,7 +300,11 @@ void main() {
     final sections = fx.provider.requests.first.contextSections;
     expect(sections.any((s) => s.contains('secret earlier note')), isFalse);
     expect(sections.any((s) => s.startsWith(verbatimLabel(earlier.id))), isFalse);
-    expect(sections.where((s) => s.startsWith('[verbatim')).toList(), ['${verbatimLabel(lead.id)}\nlead proposes a plan']);
+    expect(sections.any((s) => s.startsWith('[verbatim')), isFalse);
+    final leadSections = sections.where((s) => s.contains(kLastLeadAnswerLabel)).toList();
+    expect(leadSections, hasLength(1));
+    expect(leadSections.single, startsWith('[t${lead.id} · '));
+    expect(leadSections.single, endsWith('$kLastLeadAnswerLabel\nlead proposes a plan'));
   });
 
   test('tool loop: recall then answer; at most 4 tool rounds plus a forced final', () async {
@@ -338,7 +374,9 @@ void main() {
     expect(stored.single.params['runFile'], 'workspaces/ws/runs/x.run.yaml');
     expect(fx.provider.requests[1].input, contains('proposed action #${stored.single.id}'));
     final answer = (await fx.store.listTurns(kGeneralRoomId)).last;
-    expect(answer.content, contains('proposed #${stored.single.id}'));
+    expect(answer.content, contains(kRoomActionSummaryPrefix));
+    expect(answer.content, contains('#${stored.single.id} validate'));
+    expect(answer.content, contains(': proposed'));
     expect(fx.shell.calls, isEmpty);
   });
 
@@ -485,6 +523,9 @@ void main() {
     expect((await _call(router.handler, 'GET', '/room/journal?room=general&day=2026-01-02')).statusCode, 503);
     expect((await _call(router.handler, 'POST', '/room/turns/1/retry')).statusCode, 503);
     expect((await _call(router.handler, 'GET', '/room/attachments/1')).statusCode, 503);
+    expect((await _call(router.handler, 'GET', '/room/calls')).statusCode, 503);
+    expect((await _call(router.handler, 'GET', '/room/calls/1')).statusCode, 503);
+    expect((await _call(router.handler, 'GET', '/room/usage')).statusCode, 503);
   });
 
   test('unknown voice, empty prompt and unknown room are rejected before streaming', () async {
@@ -806,6 +847,149 @@ void main() {
     final second = await state();
     expect(second['lead']!['turnsSinceLastSpoke'], 11);
     expect(second['lead']!['nudge'], isTrue);
+  });
+
+  test('[doc-errors] GET /room/voices lists the missing doc of a voice and an empty list otherwise', () async {
+    Directory('${fx.cfg}/room').createSync(recursive: true);
+    File('${fx.cfg}/room/voices.yaml').writeAsStringSync('''
+voices:
+  - id: lead
+    route: fake:m
+    docs:
+      - room/missing-doc.md
+''');
+    fx.build(const [], loadVoices: true);
+    final res = await _call(fx.router.handler, 'GET', '/room/voices?room=general');
+    expect(res.statusCode, 200);
+    final voices = (await _json(res))['voices'] as List;
+    final lead = _byKey(voices, 'voiceId', 'lead');
+    final leadErrors = lead['docErrors'] as List;
+    expect(leadErrors, hasLength(1));
+    expect((leadErrors.single as Map)['path'], 'room/missing-doc.md');
+    final critic = _byKey(voices, 'voiceId', 'critic');
+    expect(critic['docErrors'], isEmpty);
+  });
+
+  group('[call-records]', () {
+    test('GET /room/calls lists without the request body; GET /room/calls/<id> returns it', () async {
+      fx.build(const []);
+      final t = DateTime.utc(2026, 1, 2, 10);
+      final a5 = await fx.store.saveCallRecord(_record(room: 'A', turn: 5, created: t, request: 'REQ-BODY'));
+      await fx.store.saveCallRecord(_record(room: 'A', turn: 6, created: t, request: 'REQ-BODY'));
+      await fx.store.saveCallRecord(_record(room: 'B', created: t, request: 'REQ-BODY'));
+      final h = fx.router.handler;
+
+      final list = await _call(h, 'GET', '/room/calls?room=A&turn=5');
+      expect(list.statusCode, 200);
+      final text = await list.readAsString();
+      expect(text, isNot(contains('REQ-BODY')));
+      expect(text, isNot(contains('"request"')));
+      final calls = (jsonDecode(text) as Map)['calls'] as List;
+      expect(calls, hasLength(1));
+      expect((calls.single as Map)['id'], a5.id);
+      expect((calls.single as Map)['turnId'], 5);
+
+      final roomA = await _json(await _call(h, 'GET', '/room/calls?room=A'));
+      expect(roomA['calls'] as List, hasLength(2));
+      final all = await _json(await _call(h, 'GET', '/room/calls'));
+      expect(all['calls'] as List, hasLength(3));
+
+      final one = await _call(h, 'GET', '/room/calls/${a5.id}');
+      expect(one.statusCode, 200);
+      final oneText = await one.readAsString();
+      expect(oneText, contains('REQ-BODY'));
+      expect(((jsonDecode(oneText) as Map)['call'] as Map)['request'], 'REQ-BODY');
+
+      final unknown = await _call(h, 'GET', '/room/calls/999999');
+      expect(unknown.statusCode, 404);
+      expect((await _json(unknown))['error'], isNotNull);
+      expect((await _call(h, 'GET', '/room/calls/abc')).statusCode, 400);
+      expect((await _call(h, 'GET', '/room/calls?turn=x')).statusCode, 400);
+      expect((await _call(h, 'GET', '/room/calls', token: null)).statusCode, 401);
+    });
+
+    test('GET /room/usage returns per-call, per-room, per-day and overall totals', () async {
+      fx.build(const []);
+      final r1 = await fx.store.saveCallRecord(
+        _record(room: 'A', turn: 1, inTokens: 100, outTokens: 10, cost: 0.5, created: DateTime.utc(2026, 1, 1, 10)),
+      );
+      final r2 = await fx.store.saveCallRecord(
+        _record(room: 'A', turn: 2, inTokens: 200, outTokens: 20, cost: 0.25, created: DateTime.utc(2026, 1, 2, 10)),
+      );
+      await fx.store.saveCallRecord(
+        _record(room: 'B', inTokens: 50, outTokens: 5, created: DateTime.utc(2026, 1, 2, 11), request: 'REQ-BODY'),
+      );
+      final h = fx.router.handler;
+
+      final res = await _call(h, 'GET', '/room/usage');
+      expect(res.statusCode, 200);
+      final text = await res.readAsString();
+      expect(text, isNot(contains('REQ-BODY')));
+      final body = jsonDecode(text) as Map<String, dynamic>;
+      final calls = body['calls'] as List;
+      expect(calls, hasLength(3));
+      expect(_byKey(calls, 'id', r1.id)['costUsd'], closeTo(0.5, 1e-9));
+
+      final rooms = body['rooms'] as List;
+      final a = _byKey(rooms, 'roomId', 'A');
+      expect(a['calls'], 2);
+      expect(a['inputTokens'], 300);
+      expect(a['outputTokens'], 30);
+      expect((a['costUsd'] as num).toDouble(), closeTo(0.75, 1e-9));
+      expect(a['unknownCostCalls'], 0);
+      final b = _byKey(rooms, 'roomId', 'B');
+      expect(b['calls'], 1);
+      expect(b['unknownCostCalls'], 1);
+      expect((b['costUsd'] as num).toDouble(), closeTo(0, 1e-9));
+
+      final days = body['days'] as List;
+      final d1 = _byKey(days, 'day', '2026-01-01');
+      expect(d1['calls'], 1);
+      expect((d1['costUsd'] as num).toDouble(), closeTo(0.5, 1e-9));
+      final d2 = _byKey(days, 'day', '2026-01-02');
+      expect(d2['calls'], 2);
+      expect(d2['inputTokens'], 250);
+      expect(d2['unknownCostCalls'], 1);
+
+      final total = Map<String, dynamic>.from(body['total'] as Map);
+      expect(total['calls'], 3);
+      expect(total['inputTokens'], 350);
+      expect(total['outputTokens'], 35);
+      expect((total['costUsd'] as num).toDouble(), closeTo(0.75, 1e-9));
+      expect(total['unknownCostCalls'], 1);
+
+      final filtered = await _json(await _call(h, 'GET', '/room/usage?room=A&day=2026-01-02'));
+      final fCalls = filtered['calls'] as List;
+      expect(fCalls, hasLength(1));
+      expect((fCalls.single as Map)['id'], r2.id);
+      expect(((filtered['total'] as Map)['costUsd'] as num).toDouble(), closeTo(0.25, 1e-9));
+
+      expect((await _call(h, 'GET', '/room/usage?day=yesterday')).statusCode, 400);
+      expect((await _call(h, 'GET', '/room/usage?day=2026-13-01')).statusCode, 400);
+      expect((await _call(h, 'GET', '/room/usage', token: null)).statusCode, 401);
+    });
+
+    test('callUsageJson sums known costs and counts unknown ones', () {
+      final out = callUsageJson([
+        _record(room: 'x', turn: 1, inTokens: 10, outTokens: 1, cost: 0.5, created: DateTime.utc(2026, 2, 1, 23)),
+        _record(room: 'y', inTokens: 20, outTokens: 2, created: DateTime.utc(2026, 2, 2, 1)),
+      ]);
+      expect(out['calls'] as List, hasLength(2));
+      expect(((out['calls'] as List).first as Map).containsKey('request'), isFalse);
+      final rooms = out['rooms'] as List;
+      expect([for (final r in rooms) (r as Map)['roomId']], ['x', 'y']);
+      final days = out['days'] as List;
+      expect([for (final d in days) (d as Map)['day']], ['2026-02-01', '2026-02-02']);
+      final total = out['total'] as Map;
+      expect(total['calls'], 2);
+      expect(total['inputTokens'], 30);
+      expect(total['outputTokens'], 3);
+      expect(total['costUsd'], closeTo(0.5, 1e-9));
+      expect(total['unknownCostCalls'], 1);
+      final empty = callUsageJson(const []);
+      expect(empty['calls'], isEmpty);
+      expect((empty['total'] as Map)['calls'], 0);
+    });
   });
 
   test('GET /room/inbox lists the waiting escalation with its parsed content', () async {
