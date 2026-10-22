@@ -200,7 +200,7 @@ class Room {
   Map<String, Object?> toJson() => {'id': id, 'kind': kind, 'workspace': workspace, 'created': _iso(created)};
 }
 
-/// An image attached to a turn; the bytes travel only while the turn is processed.
+/// An image attached to a turn: metadata from the store, plus the bytes only while the current turn is processed.
 class TurnAttachment {
   /// Creates an attachment; [id] 0 means not stored yet.
   const TurnAttachment({this.id = 0, required this.mimeType, required this.sizeBytes, this.base64Data});
@@ -214,7 +214,7 @@ class TurnAttachment {
   /// The size of the image in bytes.
   final int sizeBytes;
 
-  /// The base64 image bytes while a turn is processed; never serialized.
+  /// The base64 image bytes, held in memory only for the voice call of the current turn; stores never return it and JSON never contains it (the bytes live in the turn_attachments table).
   final String? base64Data;
 
   /// Parses an attachment tolerantly; missing values become 0 or ''.
@@ -224,8 +224,26 @@ class TurnAttachment {
     sizeBytes: _int(json, 'sizeBytes'),
   );
 
-  /// JSON representation (id, mime type and size only, never the bytes).
-  Map<String, Object?> toJson() => {'id': id, 'mimeType': mimeType, 'sizeBytes': sizeBytes};
+  /// JSON representation: id and mime type only, never the bytes.
+  Map<String, Object?> toJson() => {'id': id, 'mimeType': mimeType};
+}
+
+/// The stored bytes of one turn attachment, served by GET /room/attachments/`id`.
+class TurnAttachmentData {
+  /// Creates the record.
+  const TurnAttachmentData({required this.id, required this.turnId, required this.mimeType, required this.bytes});
+
+  /// The attachment id.
+  final int id;
+
+  /// The turn the attachment belongs to.
+  final int turnId;
+
+  /// The mime type of the bytes.
+  final String mimeType;
+
+  /// The raw image bytes.
+  final List<int> bytes;
 }
 
 /// A verbatim conversation row (M0).

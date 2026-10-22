@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import 'room_models.dart';
 import 'room_store.dart';
 
@@ -18,12 +20,14 @@ class MemoryRoomStore implements RoomStore {
   final List<ArtefactRef> _artefacts = [];
   final Map<int, RoomAction> _actions = {};
   final Map<String, EscalationDecision> _decisions = {};
+  final Map<int, TurnAttachmentData> _attachmentData = {};
   int _nextTurn = 1;
   int _nextSummary = 1;
   int _nextJournal = 1;
   int _nextArtefact = 1;
   int _nextAction = 1;
   int _nextDecision = 1;
+  int _nextAttachment = 1;
 
   /// The shared search tokenizer of both room stores: lowercased distinct tokens of [text] in order, split on every run of non-letter, non-digit characters.
   static List<String> tokenize(String text) {
@@ -86,8 +90,31 @@ class MemoryRoomStore implements RoomStore {
     List<TurnAttachment> attachments = const [],
   }) async {
     _requireRoom(roomId);
+    final decoded = <List<int>?>[];
+    for (final a in attachments) {
+      final data = a.base64Data;
+      try {
+        decoded.add(data == null ? null : base64.decode(data));
+      } on FormatException {
+        throw const RoomStoreException('attachment data is not valid base64');
+      }
+    }
+    final turnId = _nextTurn++;
+    final meta = <TurnAttachment>[];
+    for (var i = 0; i < attachments.length; i++) {
+      final a = attachments[i];
+      final bytes = decoded[i] ?? const <int>[];
+      final id = _nextAttachment++;
+      _attachmentData[id] = TurnAttachmentData(
+        id: id,
+        turnId: turnId,
+        mimeType: a.mimeType,
+        bytes: List<int>.unmodifiable(bytes),
+      );
+      meta.add(TurnAttachment(id: id, mimeType: a.mimeType, sizeBytes: decoded[i] == null ? a.sizeBytes : bytes.length));
+    }
     final turn = Turn(
-      id: _nextTurn++,
+      id: turnId,
       roomId: roomId,
       role: role,
       voice: voice,
@@ -96,7 +123,7 @@ class MemoryRoomStore implements RoomStore {
       created: created?.toUtc() ?? _now(),
       state: state,
       error: error,
-      attachments: List<TurnAttachment>.unmodifiable(attachments),
+      attachments: List<TurnAttachment>.unmodifiable(meta),
     );
     _turns.add(turn);
     return turn;
@@ -139,6 +166,9 @@ class MemoryRoomStore implements RoomStore {
 
   @override
   Future<int> countTurns(String roomId) async => _turns.where((t) => t.roomId == roomId).length;
+
+  @override
+  Future<TurnAttachmentData?> attachment(int id) async => _attachmentData[id];
 
   @override
   Future<TurnSummary> addSummary(TurnSummary summary) async {

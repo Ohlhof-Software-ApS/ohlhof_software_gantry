@@ -13,7 +13,7 @@ abstract interface class RoomStore {
   /// All rooms, sorted by created, then id.
   Future<List<Room>> listRooms();
 
-  /// Appends a verbatim turn with [state] and [error]; throws `RoomStoreException` for an unknown room. Ids are global and increasing. The [attachments] are stored with the turn and returned by `turn` and `listTurns`.
+  /// Appends a verbatim turn with [state] and [error]; throws `RoomStoreException` for an unknown room. Ids are global and increasing. The bytes of [attachments] (their `base64Data`) are stored separately with real unique ids; the returned turn, `turn` and `listTurns` carry only id, mime type and size.
   Future<Turn> appendTurn({
     required String roomId,
     required String role,
@@ -37,6 +37,9 @@ abstract interface class RoomStore {
 
   /// Number of turns of [roomId].
   Future<int> countTurns(String roomId);
+
+  /// The stored bytes and mime type of attachment [id], or null when unknown.
+  Future<TurnAttachmentData?> attachment(int id);
 
   /// Stores an M1 summary, assigning id and created when 0 or epoch; throws for an unknown room.
   Future<TurnSummary> addSummary(TurnSummary summary);

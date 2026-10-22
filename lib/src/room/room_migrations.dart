@@ -132,7 +132,18 @@ create table if not exists escalation_decisions (
   RoomMigration(
     version: 3,
     name: 'turn attachments',
-    statements: ["alter table turns add column if not exists attachments text not null default '[]'"],
+    statements: [
+      '''
+create table if not exists turn_attachments (
+  id bigserial primary key,
+  turn_id bigint not null references turns(id),
+  mime_type text not null,
+  size_bytes integer not null,
+  data bytea not null,
+  created_at timestamptz not null default now()
+)''',
+      'create index if not exists turn_attachments_turn_idx on turn_attachments (turn_id, id)',
+    ],
   ),
 ];
 

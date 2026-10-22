@@ -124,6 +124,7 @@ class RoomRouter {
     ..post('/room/rooms/<roomId>/turns', _postTurn)
     ..get('/room/turns/<turnId>', _getTurn)
     ..post('/room/turns/<turnId>/retry', _retry)
+    ..get('/room/attachments/<id>', _attachment)
     ..get('/room/search', _search)
     ..get('/room/voices', _voices)
     ..get('/room/inbox', _inbox)
@@ -377,6 +378,21 @@ class RoomRouter {
       final t = await service!.recall(id);
       if (t == null) return _json(404, {'error': 'unknown turn $turnId'});
       return _safe(200, {'turn': await _turnJson(t)});
+    });
+  }
+
+  Future<Response> _attachment(Request req, String id) async {
+    final g = _gate(req);
+    if (g != null) return g;
+    final n = int.tryParse(id);
+    if (n == null) return _json(404, {'error': 'unknown attachment $id'});
+    return _guard(() async {
+      final a = await service!.attachment(n);
+      if (a == null) return _json(404, {'error': 'unknown attachment $id'});
+      return Response.ok(
+        a.bytes,
+        headers: {'content-type': a.mimeType, 'cache-control': 'private, max-age=3600'},
+      );
     });
   }
 

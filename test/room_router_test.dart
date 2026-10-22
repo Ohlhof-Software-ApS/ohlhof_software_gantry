@@ -484,6 +484,7 @@ void main() {
     expect((await _call(router.handler, 'GET', '/room/artefact?ref=x')).statusCode, 503);
     expect((await _call(router.handler, 'GET', '/room/journal?room=general&day=2026-01-02')).statusCode, 503);
     expect((await _call(router.handler, 'POST', '/room/turns/1/retry')).statusCode, 503);
+    expect((await _call(router.handler, 'GET', '/room/attachments/1')).statusCode, 503);
   });
 
   test('unknown voice, empty prompt and unknown room are rejected before streaming', () async {
@@ -651,6 +652,48 @@ void main() {
       final user = (await fx.store.listTurns(kGeneralRoomId)).first;
       expect(user.attachments, hasLength(1));
       expect(user.attachments.single.mimeType, 'image/png');
+    });
+
+    test('a stored image is served by GET /room/attachments/<id> with its content type', () async {
+      fx.build([_answer('seen')]);
+      final bytes = [..._pngSignature, 1, 2, 3, 4];
+      final h = fx.router.handler;
+      final res = await _call(
+        h,
+        'POST',
+        '/room/rooms/general/turns',
+        body: {
+          'prompt': 'look',
+          'images': [
+            {'mimeType': 'image/png', 'data': base64.encode(bytes)},
+          ],
+        },
+      );
+      expect(_events(await res.readAsString()).last, 'done');
+
+      final turnsRes = await _call(h, 'GET', '/room/rooms/general/turns');
+      final turnsText = await turnsRes.readAsString();
+      expect(turnsText, isNot(contains(base64.encode(bytes))));
+      final turns = [for (final t in (jsonDecode(turnsText) as Map)['turns'] as List) Map<String, dynamic>.from(t as Map)];
+      final user = turns.firstWhere((t) => t['role'] == TurnRole.user);
+      final attachments = user['attachments'] as List;
+      expect(attachments, hasLength(1));
+      final meta = Map<String, dynamic>.from(attachments.single as Map);
+      expect(meta.keys.toSet(), {'id', 'mimeType'});
+      expect(meta['mimeType'], 'image/png');
+      final id = (meta['id'] as num).toInt();
+      expect(id, greaterThan(0));
+
+      final got = await _call(h, 'GET', '/room/attachments/$id');
+      expect(got.statusCode, 200);
+      expect(got.headers['content-type'], 'image/png');
+      expect(await got.read().expand((c) => c).toList(), bytes);
+
+      final unknown = await _call(h, 'GET', '/room/attachments/9999');
+      expect(unknown.statusCode, 404);
+      expect((await _json(unknown))['error'], isNotNull);
+      expect((await _call(h, 'GET', '/room/attachments/abc')).statusCode, 404);
+      expect((await _call(h, 'GET', '/room/attachments/$id', token: null)).statusCode, 401);
     });
   });
 

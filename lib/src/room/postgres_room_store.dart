@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:typed_data';
 
 import 'package:postgres/postgres.dart';
 
@@ -52,43 +53,10 @@ Map<String, dynamic> _decode(Object? raw) {
   return <String, dynamic>{};
 }
 
-String _encodeAttachments(List<TurnAttachment> attachments) {
-  if (attachments.isEmpty) return '[]';
-  return jsonEncode([
-    for (final a in attachments)
-      {...a.toJson(), 'base64': a.base64Data ?? ''},
-  ]);
-}
-
-List<TurnAttachment> _decodeAttachments(Object? raw) {
-  try {
-    Object? v = raw;
-    if (v is String) {
-      if (v.trim().isEmpty) return const <TurnAttachment>[];
-      v = jsonDecode(v);
-    }
-    if (v is! List) return const <TurnAttachment>[];
-    final out = <TurnAttachment>[];
-    for (final e in v) {
-      if (e is! Map) continue;
-      try {
-        final m = e.map((k, val) => MapEntry('$k', val));
-        final base = TurnAttachment.fromJson(m);
-        final data = m['base64'];
-        out.add(TurnAttachment(
-          id: base.id,
-          mimeType: base.mimeType,
-          sizeBytes: base.sizeBytes,
-          base64Data: data is String && data.isNotEmpty ? data : null,
-        ));
-      } catch (_) {
-        // An invalid entry is skipped.
-      }
-    }
-    return List<TurnAttachment>.unmodifiable(out);
-  } catch (_) {
-    return const <TurnAttachment>[];
-  }
+List<int> _bytesOf(Object? raw) {
+  if (raw is List<int>) return raw;
+  if (raw is List) return [for (final e in raw) _int(e)];
+  return const <int>[];
 }
 
 /// `RoomStore` on PostgreSQL (package postgres); the connection comes only from the URL passed to [connect].
@@ -199,7 +167,7 @@ class PostgresRoomStore implements RoomStore {
     created: _time(m['created']) ?? _epoch,
   );
 
-  static Turn _turnFromRow(Map<String, dynamic> m) {
+  static Turn _turnFromRow(Map<String, dynamic> m, [List<TurnAttachment> attachments = const []]) {
     final state = '${m['state'] ?? TurnState.ok}'.trim();
     return Turn(
       id: _int(m['id']),
@@ -211,8 +179,37 @@ class PostgresRoomStore implements RoomStore {
       created: _time(m['created']) ?? _epoch,
       state: TurnState.all.contains(state) ? state : TurnState.ok,
       error: '${m['error'] ?? ''}',
-      attachments: _decodeAttachments(m['attachments']),
+      attachments: List<TurnAttachment>.unmodifiable(attachments),
     );
+  }
+
+  static TurnAttachment _attachmentFromRow(Map<String, dynamic> m) => TurnAttachment(
+    id: _int(m['id']),
+    mimeType: '${m['mime_type'] ?? ''}',
+    sizeBytes: _int(m['size_bytes']),
+  );
+
+  static const String _attachmentMetaColumns = 'id, turn_id, mime_type, size_bytes';
+
+  Future<List<TurnAttachment>> _attachmentsOfTurn(int turnId) async {
+    final rows = await _query(
+      'select $_attachmentMetaColumns from turn_attachments where turn_id = @turn order by id asc',
+      {'turn': turnId},
+    );
+    return [for (final r in rows) _attachmentFromRow(r)];
+  }
+
+  Future<Map<int, List<TurnAttachment>>> _attachmentsBetween(String roomId, int fromTurn, int toTurn) async {
+    final rows = await _query(
+      'select a.id, a.turn_id, a.mime_type, a.size_bytes from turn_attachments a join turns t on t.id = a.turn_id '
+      'where t.room_id = @room and a.turn_id >= @from and a.turn_id <= @to order by a.id asc',
+      {'room': roomId, 'from': fromTurn, 'to': toTurn},
+    );
+    final out = <int, List<TurnAttachment>>{};
+    for (final r in rows) {
+      out.putIfAbsent(_int(r['turn_id']), () => <TurnAttachment>[]).add(_attachmentFromRow(r));
+    }
+    return out;
   }
 
   static TurnSummary _summaryFromRow(Map<String, dynamic> m) => TurnSummary.fromJson({
@@ -254,7 +251,7 @@ class PostgresRoomStore implements RoomStore {
     'updated': _iso(m['updated']),
   });
 
-  static const String _turnColumns = 'id, room_id, role, voice, model, content, created, state, error, attachments';
+  static const String _turnColumns = 'id, room_id, role, voice, model, content, created, state, error';
 
   static const String _journalColumns = "id, room_id, to_char(day, 'YYYY-MM-DD') as day, content, created";
 
@@ -301,29 +298,55 @@ class PostgresRoomStore implements RoomStore {
     List<TurnAttachment> attachments = const [],
   }) async {
     await _requireRoom(roomId);
-    final rows = await _query(
-      'insert into turns (room_id, role, voice, model, content, created, state, error, attachments) '
-      'values (@room, @role, @voice, @model, @content, cast(@created as timestamptz), @state, @error, @attachments) '
-      'returning $_turnColumns',
-      {
-        'room': roomId,
-        'role': role,
-        'voice': voice,
-        'model': model,
-        'content': content,
-        'created': (created ?? _now()).toUtc().toIso8601String(),
-        'state': state,
-        'error': error,
-        'attachments': _encodeAttachments(attachments),
-      },
-    );
-    return _turnFromRow(rows.single);
+    final decoded = <Uint8List>[];
+    for (final a in attachments) {
+      try {
+        decoded.add(Uint8List.fromList(base64.decode(a.base64Data ?? '')));
+      } on FormatException {
+        throw const RoomStoreException('attachment data is not valid base64');
+      }
+    }
+    return _conn.runTx((tx) async {
+      final inserted = await tx.execute(
+        Sql.named(
+          'insert into turns (room_id, role, voice, model, content, created, state, error) '
+          'values (@room, @role, @voice, @model, @content, cast(@created as timestamptz), @state, @error) '
+          'returning $_turnColumns',
+        ),
+        parameters: {
+          'room': roomId,
+          'role': role,
+          'voice': voice,
+          'model': model,
+          'content': content,
+          'created': (created ?? _now()).toUtc().toIso8601String(),
+          'state': state,
+          'error': error,
+        },
+      );
+      final turnRow = inserted.single.toColumnMap();
+      final turnId = _int(turnRow['id']);
+      final stored = <TurnAttachment>[];
+      for (var i = 0; i < attachments.length; i++) {
+        final bytes = decoded[i];
+        final rows = await tx.execute(
+          Sql.named(
+            'insert into turn_attachments (turn_id, mime_type, size_bytes, data) '
+            'values (@turn, @mime, @size, @data:bytea) returning $_attachmentMetaColumns',
+          ),
+          parameters: {'turn': turnId, 'mime': attachments[i].mimeType, 'size': bytes.length, 'data': bytes},
+        );
+        stored.add(_attachmentFromRow(rows.single.toColumnMap()));
+      }
+      return _turnFromRow(turnRow, stored);
+    });
   }
 
   @override
   Future<Turn?> turn(int id) async {
     final rows = await _query('select $_turnColumns from turns where id = @id', {'id': id});
-    return rows.isEmpty ? null : _turnFromRow(rows.first);
+    if (rows.isEmpty) return null;
+    return _turnFromRow(rows.first, await _attachmentsOfTurn(id));
   }
 
   @override
@@ -351,7 +374,9 @@ class PostgresRoomStore implements RoomStore {
       sql = 'select $_turnColumns from turns where $where order by id asc';
     }
     final rows = await _query(sql, params);
-    return [for (final r in rows) _turnFromRow(r)];
+    if (rows.isEmpty) return <Turn>[];
+    final byTurn = await _attachmentsBetween(roomId, _int(rows.first['id']), _int(rows.last['id']));
+    return [for (final r in rows) _turnFromRow(r, byTurn[_int(r['id'])] ?? const <TurnAttachment>[])];
   }
 
   @override
@@ -362,13 +387,26 @@ class PostgresRoomStore implements RoomStore {
       {'state': state, 'error': error, 'id': turnId},
     );
     if (rows.isEmpty) throw RoomStoreException('unknown turn $turnId');
-    return _turnFromRow(rows.single);
+    return _turnFromRow(rows.single, await _attachmentsOfTurn(turnId));
   }
 
   @override
   Future<int> countTurns(String roomId) async {
     final rows = await _query('select count(*) as n from turns where room_id = @room', {'room': roomId});
     return _int(rows.single['n']);
+  }
+
+  @override
+  Future<TurnAttachmentData?> attachment(int id) async {
+    final rows = await _query('select id, turn_id, mime_type, data from turn_attachments where id = @id', {'id': id});
+    if (rows.isEmpty) return null;
+    final m = rows.first;
+    return TurnAttachmentData(
+      id: _int(m['id']),
+      turnId: _int(m['turn_id']),
+      mimeType: '${m['mime_type'] ?? ''}',
+      bytes: _bytesOf(m['data']),
+    );
   }
 
   @override

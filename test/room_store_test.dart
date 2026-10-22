@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import 'package:ohlhof_software_gantry/src/room/memory_room_store.dart';
 import 'package:ohlhof_software_gantry/src/room/room_migrations.dart';
 import 'package:ohlhof_software_gantry/src/room/room_models.dart';
@@ -496,17 +498,19 @@ void main() {
     const png = TurnAttachment(mimeType: 'image/png', sizeBytes: 4, base64Data: 'iVBORw==');
     const jpeg = TurnAttachment(mimeType: 'image/jpeg', sizeBytes: 3, base64Data: '/9j/');
 
-    void expectSame(List<TurnAttachment> got) {
+    void expectMeta(List<TurnAttachment> got) {
       expect(got, hasLength(2));
+      expect(got[0].id, greaterThan(0));
+      expect(got[1].id, greaterThan(0));
+      expect(got[0].id, isNot(got[1].id));
       expect(got[0].mimeType, 'image/png');
       expect(got[0].sizeBytes, 4);
-      expect(got[0].base64Data, 'iVBORw==');
       expect(got[1].mimeType, 'image/jpeg');
       expect(got[1].sizeBytes, 3);
-      expect(got[1].base64Data, '/9j/');
+      expect(got.every((a) => a.base64Data == null), isTrue);
     }
 
-    test('a turn appended with attachments returns them from turn and listTurns', () async {
+    test('appended attachments get real unique ids; turn and listTurns carry only metadata', () async {
       await store.ensureRoom();
       final t = await store.appendTurn(
         roomId: kGeneralRoomId,
@@ -514,10 +518,47 @@ void main() {
         content: 'look at these',
         attachments: const [png, jpeg],
       );
-      expectSame(t.attachments);
-      expectSame((await store.turn(t.id))!.attachments);
+      expectMeta(t.attachments);
+      final back = (await store.turn(t.id))!;
+      expectMeta(back.attachments);
+      expect(back.attachments.map((a) => a.id), t.attachments.map((a) => a.id));
       final listed = await store.listTurns(kGeneralRoomId);
-      expectSame(listed.single.attachments);
+      expectMeta(listed.single.attachments);
+
+      final json = jsonEncode(listed.single.toJson());
+      expect(json, isNot(contains('iVBORw')));
+      expect(json, isNot(contains('/9j/')));
+      expect(json, isNot(contains('base64')));
+      final entries = listed.single.toJson()['attachments']! as List;
+      for (final e in entries) {
+        expect((e as Map).keys.toSet(), {'id', 'mimeType'});
+      }
+    });
+
+    test('attachment(id) returns mime type and bytes; an unknown id returns null', () async {
+      await store.ensureRoom();
+      final t = await store.appendTurn(
+        roomId: kGeneralRoomId,
+        role: TurnRole.user,
+        content: 'images',
+        attachments: const [png, jpeg],
+      );
+      final first = (await store.attachment(t.attachments[0].id))!;
+      expect(first.mimeType, 'image/png');
+      expect(first.turnId, t.id);
+      expect(first.bytes, [0x89, 0x50, 0x4E, 0x47]);
+      final second = (await store.attachment(t.attachments[1].id))!;
+      expect(second.mimeType, 'image/jpeg');
+      expect(second.bytes, [0xFF, 0xD8, 0xFF]);
+      expect(await store.attachment(9999), isNull);
+    });
+
+    test('attachment ids are unique across turns', () async {
+      await store.ensureRoom();
+      final a = await store.appendTurn(roomId: kGeneralRoomId, role: TurnRole.user, content: 'a', attachments: const [png]);
+      final b = await store.appendTurn(roomId: kGeneralRoomId, role: TurnRole.user, content: 'b', attachments: const [png]);
+      expect(a.attachments.single.id, greaterThan(0));
+      expect(b.attachments.single.id, isNot(a.attachments.single.id));
     });
 
     test('a turn without attachments has an empty list and is otherwise unchanged', () async {
@@ -537,9 +578,10 @@ void main() {
       expect(back.content, 'answer');
       expect(back.state, TurnState.ok);
       expect(back.error, '');
+      expect(back.toJson().containsKey('attachments'), isFalse);
     });
 
-    test('updateTurnState to failed keeps the attachments', () async {
+    test('updateTurnState to failed keeps the attachment metadata', () async {
       await store.ensureRoom();
       final t = await store.appendTurn(
         roomId: kGeneralRoomId,
@@ -549,16 +591,23 @@ void main() {
       );
       final failed = await store.updateTurnState(t.id, state: TurnState.failed, error: 'boom');
       expect(failed.state, TurnState.failed);
-      expectSame(failed.attachments);
-      expectSame((await store.turn(t.id))!.attachments);
+      expectMeta(failed.attachments);
+      expectMeta((await store.turn(t.id))!.attachments);
     });
 
-    test('migrations: versions 1, 2, 3 and v3 only adds the attachments column', () {
+    test('migrations: versions 1, 2, 3 and v3 creates the turn_attachments table without touching turns', () {
       expect(kRoomMigrations.map((m) => m.version).toList(), [1, 2, 3]);
       final v3 = kRoomMigrations.firstWhere((m) => m.version == 3);
-      expect(v3.statements, hasLength(1));
-      expect(v3.statements.single, startsWith('alter table turns add column'));
-      expect(v3.statements.single, contains('attachments'));
+      expect(v3.statements, hasLength(2));
+      final table = v3.statements.first;
+      expect(table, contains('create table if not exists turn_attachments'));
+      expect(table, contains('turn_id bigint not null references turns(id)'));
+      expect(table, contains('mime_type'));
+      expect(table, contains('size_bytes'));
+      expect(table, contains('data bytea'));
+      expect(table, contains('created_at'));
+      expect(v3.statements[1], contains('on turn_attachments (turn_id'));
+      expect(v3.statements.any((s) => s.contains('alter table turns')), isFalse);
     });
   });
 }

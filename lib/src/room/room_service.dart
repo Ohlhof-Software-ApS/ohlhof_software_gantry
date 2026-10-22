@@ -330,6 +330,9 @@ class RoomService {
   /// The verbatim turn [turnId], or null.
   Future<Turn?> recall(int turnId) => store.turn(turnId);
 
+  /// The stored bytes and mime type of turn attachment [id], or null when unknown.
+  Future<TurnAttachmentData?> attachment(int id) => store.attachment(id);
+
   /// The tool trace of answer turn [turnId]: tool name, arguments, bounded result and artefact ref per call.
   Future<List<ArtefactRef>> toolTrace(int turnId) => store.artefactRefsForTurn(turnId);
 
@@ -432,7 +435,24 @@ class RoomService {
     }
     if (!isKnownVoice(voice)) throw ArgumentError.value(voice, 'voice', 'unknown voice');
     final reset = await store.updateTurnState(turnId, state: TurnState.ok);
-    return _runTurn(reset, voice, retry: true);
+    return _runTurn(await _withImageData(reset), voice, retry: true);
+  }
+
+  Future<Turn> _withImageData(Turn turn) async {
+    if (turn.attachments.isEmpty) return turn;
+    final out = <TurnAttachment>[];
+    for (final a in turn.attachments) {
+      final data = await store.attachment(a.id);
+      out.add(
+        TurnAttachment(
+          id: a.id,
+          mimeType: a.mimeType,
+          sizeBytes: a.sizeBytes,
+          base64Data: data == null ? null : base64.encode(data.bytes),
+        ),
+      );
+    }
+    return turn.copyWith(attachments: out);
   }
 
   Stream<RoomTurnEvent> _postTurn(String roomId, String prompt, String voice, List<TurnAttachment> attachments) async* {
@@ -443,9 +463,20 @@ class RoomService {
       created: _now(),
       attachments: attachments,
     );
-    final withData = attachments.isNotEmpty && user.attachments.every((a) => a.base64Data == null)
-        ? user.copyWith(attachments: attachments)
-        : user;
+    final stored = user.attachments;
+    final withData = attachments.isEmpty
+        ? user
+        : user.copyWith(
+            attachments: [
+              for (var i = 0; i < attachments.length; i++)
+                TurnAttachment(
+                  id: i < stored.length ? stored[i].id : 0,
+                  mimeType: attachments[i].mimeType,
+                  sizeBytes: attachments[i].sizeBytes,
+                  base64Data: attachments[i].base64Data,
+                ),
+            ],
+          );
     yield* _runTurn(withData, voice);
   }
 
