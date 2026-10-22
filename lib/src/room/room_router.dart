@@ -11,15 +11,83 @@ import 'path_roots.dart';
 import 'room_actions.dart';
 import 'room_debug_log.dart';
 import 'room_models.dart';
+import 'room_redactor.dart';
 import 'room_service.dart';
 import 'room_tools.dart';
 import 'voice_caller.dart';
 import 'voice_config.dart';
 
+bool _startsWith(List<int> bytes, List<int> prefix, [int offset = 0]) {
+  if (bytes.length < offset + prefix.length) return false;
+  for (var i = 0; i < prefix.length; i++) {
+    if (bytes[offset + i] != prefix[i]) return false;
+  }
+  return true;
+}
+
+/// True when the magic number of [bytes] matches the image [mimeType] (PNG, JPEG or WebP).
+bool imageMagicMatches(String mimeType, List<int> bytes) {
+  switch (mimeType) {
+    case 'image/png':
+      return _startsWith(bytes, const [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]);
+    case 'image/jpeg':
+      return _startsWith(bytes, const [0xFF, 0xD8, 0xFF]);
+    case 'image/webp':
+      return _startsWith(bytes, ascii.encode('RIFF')) && _startsWith(bytes, ascii.encode('WEBP'), 8);
+    default:
+      return false;
+  }
+}
+
+/// Parses the optional `images` array of a turn body (`{mimeType, data}` entries, data base64 with an optional data URL prefix); throws `FormatException` with a readable reason.
+List<TurnAttachment> parseTurnImages(Object? raw) {
+  if (raw == null) return const <TurnAttachment>[];
+  if (raw is! List) throw const FormatException('images must be a list of {mimeType, data} objects');
+  if (raw.length > kRoomMaxImagesPerTurn) {
+    throw FormatException('at most $kRoomMaxImagesPerTurn images per turn, got ${raw.length}');
+  }
+  final maxB64 = ((kRoomMaxImageBytes + 2) ~/ 3) * 4;
+  final out = <TurnAttachment>[];
+  for (var i = 0; i < raw.length; i++) {
+    final n = i + 1;
+    final e = raw[i];
+    if (e is! Map) throw FormatException('image $n must be an object {mimeType, data}');
+    final mime = '${e['mimeType'] ?? ''}'.trim().toLowerCase();
+    if (!kRoomImageMimeTypes.contains(mime)) {
+      throw FormatException('image $n has mime type "$mime" (allowed: ${kRoomImageMimeTypes.join(', ')})');
+    }
+    var data = '${e['data'] ?? ''}'.trim();
+    if (data.startsWith('data:')) {
+      final comma = data.indexOf(',');
+      if (comma < 0 || !data.substring(0, comma).contains(';base64')) {
+        throw FormatException('image $n has a data URL that is not base64');
+      }
+      data = data.substring(comma + 1);
+    }
+    data = data.replaceAll(RegExp(r'\s'), '');
+    if (data.isEmpty) throw FormatException('image $n has no data');
+    if (data.length > maxB64) throw FormatException('image $n is larger than $kRoomMaxImageBytes bytes');
+    final List<int> bytes;
+    try {
+      bytes = base64.decode(data);
+    } on FormatException {
+      throw FormatException('image $n is not valid base64');
+    }
+    if (bytes.length > kRoomMaxImageBytes) {
+      throw FormatException('image $n is larger than $kRoomMaxImageBytes bytes');
+    }
+    if (!imageMagicMatches(mime, bytes)) {
+      throw FormatException('image $n is not a valid $mime file (its bytes do not match the type)');
+    }
+    out.add(TurnAttachment(mimeType: mime, sizeBytes: bytes.length, base64Data: base64.encode(bytes)));
+  }
+  return out;
+}
+
 /// The /room/* routes of the commando room, guarded by the existing ServerAuth; a null service answers 503 on store-backed routes.
 class RoomRouter {
-  /// Creates the router; [service] is null when the room store is unavailable, [debugLog] is the shared ring buffer (defaults to the service's one).
-  RoomRouter({required this.auth, required this.queue, this.service, this.debugLog}) {
+  /// Creates the router; [service] is null when the room store is unavailable, [debugLog] is the shared ring buffer (defaults to the service's one), [redactor] masks secrets in API responses (defaults to the service's one).
+  RoomRouter({required this.auth, required this.queue, this.service, this.debugLog, this.redactor}) {
     _router = _build();
   }
 
@@ -35,10 +103,17 @@ class RoomRouter {
   /// The shared debug ring buffer exposed at GET /room/debug/log (null = the service's buffer, if any).
   final RoomDebugLog? debugLog;
 
+  /// Redacts secret values in action and turn responses (null = the service's redactor, else none).
+  final RoomRedactor? redactor;
+
+  static final RoomRedactor _none = RoomRedactor.none();
+
   late final Router _router;
 
   /// The shelf handler of the room routes.
   Handler get handler => _router.call;
+
+  RoomRedactor get _r => redactor ?? service?.redactor ?? _none;
 
   Router _build() => Router()
     ..get('/room/health', _health)
@@ -68,6 +143,8 @@ class RoomRouter {
     body: jsonEncode(body, toEncodable: (Object? o) => o is DateTime ? o.toUtc().toIso8601String() : '$o'),
     headers: {'content-type': 'application/json; charset=utf-8'},
   );
+
+  Response _safe(int status, Object body) => _json(status, _r.redactJson(body) ?? body);
 
   static Future<Map<String, Object?>?> _body(Request req) async {
     try {
@@ -121,18 +198,19 @@ class RoomRouter {
       'state': t.state,
       'error': t.error,
       'toolTrace': trace,
+      'attachments': [for (final a in t.attachments) a.toJson()],
     };
   }
 
-  static List<int> _sse(String name, Map<String, Object?> data) => utf8.encode(
+  static List<int> _sse(String name, Object? data) => utf8.encode(
     'event: $name\ndata: ${jsonEncode(data, toEncodable: (Object? o) => '$o')}\n\n',
   );
 
-  static Response _sseResponse(Stream<RoomTurnEvent> events) {
+  Response _sseResponse(Stream<RoomTurnEvent> events) {
     final controller = StreamController<List<int>>();
     events.listen(
-      (e) => controller.add(_sse(e.name, e.data)),
-      onError: (Object e) => controller.add(_sse('error', {'message': '$e'})),
+      (e) => controller.add(_sse(e.name, _r.redactJson(e.data))),
+      onError: (Object e) => controller.add(_sse('error', {'message': _r.redact('$e')})),
       onDone: controller.close,
     );
     return Response.ok(
@@ -162,15 +240,15 @@ class RoomRouter {
     try {
       return await body();
     } on RoomActionException catch (e) {
-      return _json(e.statusCode, {'error': e.message});
+      return _json(e.statusCode, {'error': _r.redact(e.message)});
     } on UnknownVoiceException catch (e) {
       return _json(400, {'error': '$e'});
     } on VoiceUnavailableException catch (e) {
       return _json(503, {'error': '$e'});
     } on ArgumentError catch (e) {
-      return _json(400, {'error': '${e.message}'});
+      return _json(400, {'error': _r.redact('${e.message}')});
     } catch (e) {
-      return _json(500, {'error': '$e'});
+      return _json(500, {'error': _r.redact('$e')});
     }
   }
 
@@ -229,7 +307,7 @@ class RoomRouter {
       for (final t in turns) {
         out.add(await _turnJson(t));
       }
-      return _json(200, {'turns': out});
+      return _safe(200, {'turns': out});
     });
   }
 
@@ -243,10 +321,16 @@ class RoomRouter {
     final prompt = _str(body['prompt']) ?? '';
     if (!s.isKnownVoice(voice)) return _json(400, {'error': 'unknown voice "$voice"'});
     if (prompt.isEmpty) return _json(400, {'error': 'prompt must not be empty'});
+    final List<TurnAttachment> images;
+    try {
+      images = parseTurnImages(body['images']);
+    } on FormatException catch (e) {
+      return _json(400, {'error': e.message});
+    }
     if (await s.room(roomId) == null) return _json(404, {'error': 'unknown room $roomId'});
     final Stream<RoomTurnEvent> events;
     try {
-      events = s.postTurn(roomId: roomId, prompt: prompt, voice: voice);
+      events = s.postTurn(roomId: roomId, prompt: prompt, voice: voice, attachments: images);
     } on ArgumentError catch (e) {
       return _json(400, {'error': '${e.message}'});
     }
@@ -278,8 +362,8 @@ class RoomRouter {
     } on StateError catch (e) {
       return _json(409, {'error': '${e.message}; only failed turns can be retried'});
     } catch (e) {
-      stderr.writeln('room: retry of turn $id failed: $e');
-      return _json(500, {'error': 'retry of turn $id failed: $e'});
+      stderr.writeln('room: retry of turn $id failed: ${_r.redact('$e')}');
+      return _json(500, {'error': _r.redact('retry of turn $id failed: $e')});
     }
     return _sseResponse(events);
   }
@@ -292,7 +376,7 @@ class RoomRouter {
     return _guard(() async {
       final t = await service!.recall(id);
       if (t == null) return _json(404, {'error': 'unknown turn $turnId'});
-      return _json(200, {'turn': await _turnJson(t)});
+      return _safe(200, {'turn': await _turnJson(t)});
     });
   }
 
@@ -306,7 +390,7 @@ class RoomRouter {
         roomId: _str(q['room']),
         limit: _int(q['limit'], 20),
       );
-      return _json(200, {
+      return _safe(200, {
         'hits': [for (final h in hits) h.toJson()],
       });
     });
@@ -325,7 +409,7 @@ class RoomRouter {
     return _guard(() async {
       await _refreshOutcomes();
       final items = await service!.inboxItems();
-      return _json(200, {
+      return _safe(200, {
         'escalations': [for (final i in items) i.toJson()],
       });
     });
@@ -339,7 +423,7 @@ class RoomRouter {
     return _guard(() async {
       final draft = await service!.draftEscalation(escId, roomId: _str(body['room']) ?? kGeneralRoomId);
       if (draft == null) return _json(404, {'error': 'unknown escalation $escId'});
-      return _json(200, {'escalationId': escId, 'draft': draft});
+      return _safe(200, {'escalationId': escId, 'draft': draft});
     });
   }
 
@@ -359,7 +443,7 @@ class RoomRouter {
         roomId: _str(body['room']) ?? kGeneralRoomId,
       );
       if (action == null) return _json(404, {'error': 'unknown escalation $escId'});
-      return _json(200, {'action': action.toJson()});
+      return _safe(200, {'action': action.toJson()});
     });
   }
 
@@ -369,22 +453,44 @@ class RoomRouter {
     final q = req.url.queryParameters;
     return _guard(() async {
       final list = await service!.listActions(roomId: _str(q['room']), status: _str(q['status']));
-      return _json(200, {
+      return _safe(200, {
         'actions': [for (final a in list) a.toJson()],
       });
     });
   }
 
+  static bool _truthy(Object? v) =>
+      v == true || (v is String && v.trim().toLowerCase() == 'true') || (v is num && v == 1);
+
   Future<Response> _approve(Request req, String id) async {
     final g = _gate(req);
     if (g != null) return g;
-    return _guard(() async => _json(200, {'action': (await service!.approveAction(id)).toJson()}));
+    final String text;
+    try {
+      text = await req.readAsString();
+    } catch (_) {
+      return _json(400, {'error': 'body must be a JSON object (or empty)'});
+    }
+    var confirm = false;
+    if (text.trim().isNotEmpty) {
+      Object? decoded;
+      try {
+        decoded = jsonDecode(text);
+      } catch (_) {
+        return _json(400, {'error': 'body must be a JSON object (or empty), e.g. {"confirm": true}'});
+      }
+      if (decoded is! Map) {
+        return _json(400, {'error': 'body must be a JSON object (or empty), e.g. {"confirm": true}'});
+      }
+      confirm = _truthy(decoded['confirm']);
+    }
+    return _guard(() async => _safe(200, {'action': (await service!.approveAction(id, confirm: confirm)).toJson()}));
   }
 
   Future<Response> _reject(Request req, String id) async {
     final g = _gate(req);
     if (g != null) return g;
-    return _guard(() async => _json(200, {'action': (await service!.rejectAction(id)).toJson()}));
+    return _guard(() async => _safe(200, {'action': (await service!.rejectAction(id)).toJson()}));
   }
 
   Response _debugLog(Request req) {
@@ -413,7 +519,7 @@ class RoomRouter {
     return _guard(() async {
       try {
         final r = await service!.artefact(ref);
-        if (r.ok) return _json(200, {'ref': ref, 'label': r.label, 'content': capOutput(r.text)});
+        if (r.ok) return _safe(200, {'ref': ref, 'label': r.label, 'content': capOutput(r.text)});
         final err = r.error;
         final lower = err.toLowerCase();
         if (lower.contains('denied') || lower.contains('outside')) {
@@ -447,7 +553,7 @@ class RoomRouter {
       }
       final entry = await s.journal(roomId, day);
       if (entry == null) return _json(404, {'error': 'no journal for $roomId on $day'});
-      return _json(200, {'roomId': roomId, 'day': day, 'content': capOutput(entry.content)});
+      return _safe(200, {'roomId': roomId, 'day': day, 'content': capOutput(entry.content)});
     });
   }
 

@@ -15,6 +15,7 @@ import 'package:ohlhof_software_gantry/src/room/recall_tools.dart';
 import 'package:ohlhof_software_gantry/src/room/room_actions.dart';
 import 'package:ohlhof_software_gantry/src/room/room_debug_log.dart';
 import 'package:ohlhof_software_gantry/src/room/room_models.dart';
+import 'package:ohlhof_software_gantry/src/room/room_redactor.dart';
 import 'package:ohlhof_software_gantry/src/room/room_router.dart';
 import 'package:ohlhof_software_gantry/src/room/room_service.dart';
 import 'package:ohlhof_software_gantry/src/room/room_tools.dart';
@@ -69,7 +70,7 @@ class _Fx {
 
   String get cfg => '$root/config';
 
-  void build(List<Object> responses) {
+  void build(List<Object> responses, {Map<String, String> env = const {'PATH': '/usr/bin:/bin'}}) {
     Directory(cfg).createSync(recursive: true);
     provider = FakeProvider('fake', responses);
     final voices = VoiceConfig.defaults(
@@ -77,13 +78,14 @@ class _Fx {
       defaultRoute: const RouteSpec(role: 'default', providerId: 'fake', model: 'm'),
     );
     final roots = PathRoots([root]);
+    final redactor = RoomRedactor.fromEnvironment(env);
     actions = RoomActions(
       store: store,
       home: home,
       configRoot: cfg,
       gantryBin: '/opt/gantry/bin/gantry',
       shell: shell,
-      environment: const {'PATH': '/usr/bin:/bin'},
+      environment: env,
     );
     service = RoomService(
       store: store,
@@ -96,8 +98,15 @@ class _Fx {
       inbox: EscalationInbox(home: home, store: store),
       actions: actions,
       debugLog: log,
+      redactor: redactor,
     );
-    router = RoomRouter(auth: ServerAuth(_token), queue: RunQueue(home: home), service: service, debugLog: log);
+    router = RoomRouter(
+      auth: ServerAuth(_token),
+      queue: RunQueue(home: home),
+      service: service,
+      debugLog: log,
+      redactor: redactor,
+    );
   }
 }
 
@@ -161,6 +170,13 @@ Future<void> _expectNotHandled(MemoryRoomStore store, String escId) async {
   final d = await store.escalationDecision(escId);
   expect(d == null || d.finalText.isEmpty, isTrue, reason: 'unexpected handled row: ${d?.toJson()}');
 }
+
+const List<int> _pngSignature = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+
+Map<String, String> _png({int padding = 4}) => {
+  'mimeType': 'image/png',
+  'data': base64.encode([..._pngSignature, ...List<int>.filled(padding, 0)]),
+};
 
 void main() {
   late Directory tmp;
@@ -498,6 +514,163 @@ void main() {
     expect((await _call(h, 'GET', '/room/actions')).statusCode, 200);
     expect((await fx.store.action(c.id))!.status, ActionStatus.proposed);
     expect(fx.shell.calls, hasLength(1));
+  });
+
+  group('approve confirm', () {
+    test('a dangerous command needs {"confirm":true}; a plain approve answers 4xx and runs nothing', () async {
+      fx.build(const []);
+      final h = fx.router.handler;
+      final a = await fx.actions.propose(
+        kind: ActionKind.command,
+        params: {'command': 'git push origin main', 'cwd': fx.root},
+      );
+      expect(a.params['dangerous'], isTrue);
+
+      final plain = await _call(h, 'POST', '/room/actions/${a.id}/approve');
+      expect(plain.statusCode, inInclusiveRange(400, 499));
+      expect(await plain.readAsString(), contains('confirm'));
+      expect(fx.shell.calls, isEmpty);
+      expect((await fx.store.action(a.id))!.status, ActionStatus.proposed);
+
+      final unconfirmed = await _call(h, 'POST', '/room/actions/${a.id}/approve', body: {'confirm': false});
+      expect(unconfirmed.statusCode, inInclusiveRange(400, 499));
+      expect(fx.shell.calls, isEmpty);
+
+      final confirmed = await _call(h, 'POST', '/room/actions/${a.id}/approve', body: {'confirm': true});
+      expect(confirmed.statusCode, 200);
+      expect(fx.shell.calls, hasLength(1));
+      expect(fx.shell.calls.single.last, 'git push origin main');
+      final stored = (await fx.store.action(a.id))!;
+      expect(stored.status, ActionStatus.executed);
+      expect(((await _json(confirmed))['action'] as Map)['status'], ActionStatus.executed);
+    });
+
+    test('a body-less approve of a validate action still works', () async {
+      fx.build(const []);
+      final a = await fx.actions.propose(kind: ActionKind.validate, params: {'runFile': 'workspaces/ws/runs/x.run.yaml'});
+      final res = await _call(fx.router.handler, 'POST', '/room/actions/${a.id}/approve');
+      expect(res.statusCode, 200);
+      expect(fx.shell.calls, hasLength(1));
+      expect((await fx.store.action(a.id))!.status, ActionStatus.executed);
+    });
+
+    test('a non-object approve body is refused with 400 and runs nothing', () async {
+      fx.build(const []);
+      final a = await fx.actions.propose(kind: ActionKind.validate, params: {'runFile': 'workspaces/ws/runs/x.run.yaml'});
+      final res = await _call(fx.router.handler, 'POST', '/room/actions/${a.id}/approve', body: [1]);
+      expect(res.statusCode, 400);
+      expect(fx.shell.calls, isEmpty);
+      expect((await fx.store.action(a.id))!.status, ActionStatus.proposed);
+    });
+  });
+
+  group('turn images', () {
+    test('7 images are refused with 400 before any voice call', () async {
+      fx.build(const []);
+      final res = await _call(
+        fx.router.handler,
+        'POST',
+        '/room/rooms/general/turns',
+        body: {
+          'prompt': 'look',
+          'images': [for (var i = 0; i < 7; i++) _png()],
+        },
+      );
+      expect(res.statusCode, 400);
+      expect(fx.provider.requests, isEmpty);
+      expect(await fx.store.listTurns(kGeneralRoomId), isEmpty);
+    });
+
+    test('an image over 5 MB is refused with 400', () async {
+      fx.build(const []);
+      final res = await _call(
+        fx.router.handler,
+        'POST',
+        '/room/rooms/general/turns',
+        body: {
+          'prompt': 'look',
+          'images': [_png(padding: 5 * 1024 * 1024 + 1)],
+        },
+      );
+      expect(res.statusCode, 400);
+      expect(fx.provider.requests, isEmpty);
+    });
+
+    test('a GIF is refused with 400', () async {
+      fx.build(const []);
+      final res = await _call(
+        fx.router.handler,
+        'POST',
+        '/room/rooms/general/turns',
+        body: {
+          'prompt': 'look',
+          'images': [
+            {'mimeType': 'image/gif', 'data': base64.encode([...ascii.encode('GIF89a'), 0, 0, 0, 0])},
+          ],
+        },
+      );
+      expect(res.statusCode, 400);
+      expect(fx.provider.requests, isEmpty);
+    });
+
+    test('bytes that do not match the declared type are refused', () {
+      expect(
+        () => parseTurnImages([
+          {'mimeType': 'image/jpeg', 'data': base64.encode([..._pngSignature, 0])},
+        ]),
+        throwsFormatException,
+      );
+      expect(() => parseTurnImages('nope'), throwsFormatException);
+      expect(
+        () => parseTurnImages([
+          {'mimeType': 'image/png', 'data': '!!!not base64'},
+        ]),
+        throwsFormatException,
+      );
+      expect(parseTurnImages(null), isEmpty);
+    });
+
+    test('a valid PNG with a data URL prefix is stored and the non-capable route gets the text note', () async {
+      fx.build([_answer('seen')]);
+      final png = _png();
+      final res = await _call(
+        fx.router.handler,
+        'POST',
+        '/room/rooms/general/turns',
+        body: {
+          'prompt': 'look at this',
+          'images': [
+            {'mimeType': 'image/png', 'data': 'data:image/png;base64,${png['data']}'},
+          ],
+        },
+      );
+      expect(res.statusCode, 200);
+      expect(_events(await res.readAsString()).last, 'done');
+      expect(fx.provider.requests, hasLength(1));
+      expect(fx.provider.requests.first.input, contains(kRoomImagesUnreadableNote));
+      final user = (await fx.store.listTurns(kGeneralRoomId)).first;
+      expect(user.attachments, hasLength(1));
+      expect(user.attachments.single.mimeType, 'image/png');
+    });
+  });
+
+  test('GET /room/actions redacts secret env values in the output tail', () async {
+    fx.build(const [], env: const {'PATH': '/usr/bin:/bin', 'TEST_API_KEY': 'abcdefgh12345'});
+    await fx.store.saveAction(
+      RoomAction(
+        roomId: kGeneralRoomId,
+        kind: ActionKind.validate,
+        status: ActionStatus.executed,
+        outputTail: 'key=abcdefgh12345 done',
+        exitCode: 0,
+        proposedAt: DateTime.utc(2025, 1, 1),
+      ),
+    );
+    final res = await _call(fx.router.handler, 'GET', '/room/actions');
+    expect(res.statusCode, 200);
+    final text = await res.readAsString();
+    expect(text, contains('[redacted]'));
+    expect(text, isNot(contains('abcdefgh12345')));
   });
 
   test('the status board lists the fixture runs', () async {

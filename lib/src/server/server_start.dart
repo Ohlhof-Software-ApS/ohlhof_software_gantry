@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:ohlhof_software_ai_core/providers.dart' show StructuredProvider;
+import 'package:ohlhof_software_ai_core/usage.dart' show PriceTable;
 import 'package:shelf/shelf.dart' as shelf;
 import 'package:shelf/shelf_io.dart' as shelf_io;
 
@@ -18,6 +19,7 @@ import '../room/recall_tools.dart';
 import '../room/room_actions.dart';
 import '../room/room_debug_log.dart';
 import '../room/room_models.dart' show Room, kGeneralRoomId;
+import '../room/room_redactor.dart';
 import '../room/room_router.dart';
 import '../room/room_service.dart';
 import '../room/room_store.dart';
@@ -335,7 +337,13 @@ Future<StartedServer> startGantryServer(
         debugLog: debugLog,
       );
     }
-    final room = RoomRouter(auth: auth, queue: queue, service: service, debugLog: debugLog);
+    final room = RoomRouter(
+      auth: auth,
+      queue: queue,
+      service: service,
+      debugLog: debugLog,
+      redactor: service?.redactor ?? RoomRedactor.fromEnvironment(env),
+    );
     roomHandler = room.handler;
   } else {
     reason = kRoomDisabledReason;
@@ -368,6 +376,9 @@ Future<StartedServer> startGantryServer(
   );
 }
 
+String _escapeRegExp(String literal) =>
+    literal.replaceAllMapped(RegExp(r'[.*+?^${}()|[\]\\]'), (m) => '\\${m[0]}');
+
 RoomService _buildRoomService({
   required RoomStore store,
   required String configRoot,
@@ -379,16 +390,22 @@ RoomService _buildRoomService({
   required RoomDebugLog debugLog,
 }) {
   final voices = VoiceConfig.load(configRoot);
-  final built = providers ?? buildProviders(machine, environment).providers;
-  final caller = VoiceCaller(config: voices, providers: built, machine: machine);
+  final settings = voices.settings;
   final projectsRoot = _absolute(_envValue(environment, 'GANTRY_PROJECTS_ROOT') ?? _parentOf(configRoot), environment);
   final roots = PathRoots([projectsRoot, home]);
+  final built = providers ?? buildProviders(machine, environment).providers;
+  final caller = VoiceCaller(config: voices, providers: built, machine: machine, roots: roots);
+  final prices = PriceTable.defaults().merge(machine.prices);
+  final redactor = RoomRedactor.fromEnvironment(environment);
+  final denyPatterns = identical(settings.denyPatterns, kDefaultDenyPatterns)
+      ? null
+      : [for (final p in settings.denyPatterns) _escapeRegExp(p)];
   return RoomService(
     store: store,
     voices: voices,
     caller: caller,
     assembler: ContextAssembler(store),
-    condenser: Condenser(store, roomVoiceInvoke(caller, debugLog: debugLog)),
+    condenser: Condenser(store, roomVoiceInvoke(caller, debugLog: debugLog, prices: prices)),
     recallTools: RecallTools(store, roots),
     tools: RoomTools(roots: roots, runs: RunReaders(home: home), environment: environment),
     inbox: EscalationInbox(home: home, store: store),
@@ -398,7 +415,19 @@ RoomService _buildRoomService({
       configRoot: configRoot,
       machineFile: machinePath,
       environment: environment,
+      commandTimeout: settings.commandTimeout,
+      writeRoots: settings.writeRoots,
+      readRoots: roots,
+      denyPatterns: denyPatterns,
+      redactor: redactor,
     ),
     debugLog: debugLog,
+    prices: prices,
+    redactor: redactor,
+    imageCapable: (spec) {
+      final route = spec.route;
+      if (route == null) return false;
+      return settings.imageCapable(route, providerKind: machine.providers[route.providerId]?.kind ?? '');
+    },
   );
 }
