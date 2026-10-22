@@ -14,7 +14,9 @@ import 'escalation_inbox.dart';
 import 'recall_tools.dart';
 import 'room_actions.dart';
 import 'room_debug_log.dart';
+import 'room_docs.dart';
 import 'room_models.dart';
+import 'room_redactor.dart';
 import 'room_store.dart';
 import 'room_tools.dart';
 import 'voice_caller.dart';
@@ -31,6 +33,21 @@ const int kRoomMaxProposeAttemptsPerKind = 2;
 
 /// Max chars of the error stored with a failed user turn.
 const int kFailedTurnErrorChars = 500;
+
+/// Maximum number of image attachments of one turn.
+const int kRoomMaxImagesPerTurn = 6;
+
+/// Maximum size of one image attachment in bytes (5 MB).
+const int kRoomMaxImageBytes = 5 * 1024 * 1024;
+
+/// The mime types an image attachment may have.
+const Set<String> kRoomImageMimeTypes = {'image/png', 'image/jpeg', 'image/webp'};
+
+/// The note a voice on a route without image input gets instead of the images.
+const String kRoomImagesUnreadableNote = 'images attached but cannot be read on this route';
+
+/// The input line telling a voice that [count] images were attached but cannot be read on its route.
+String roomImagesUnreadableLine(int count) => '[$count image(s) from Frank: $kRoomImagesUnreadableNote]';
 
 /// The provenance rule appended to the input of every voice call.
 const String kRoomProvenanceRule = '''
@@ -120,7 +137,7 @@ void _logVoiceCall(
     double? cost;
     if (usage != null) {
       try {
-        cost = (prices ?? PriceTable.defaults()).costUsd(usage);
+        cost = prices?.costUsd(usage) ?? PriceTable.defaults().costUsd(usage);
       } catch (_) {
         cost = null;
       }
@@ -149,6 +166,7 @@ Future<Map<String, dynamic>> _callVoice({
   required List<String> sections,
   RoomDebugLog? debugLog,
   PriceTable? prices,
+  List<ContextImage> images = const [],
 }) async {
   final watch = Stopwatch()..start();
   final route = spec.route?.label ?? '';
@@ -160,6 +178,7 @@ Future<Map<String, dynamic>> _callVoice({
         input: input,
         model: spec.route!.model,
         maxTokens: spec.maxTokens,
+        images: images,
         contextSections: sections,
       ),
     );
@@ -171,7 +190,7 @@ Future<Map<String, dynamic>> _callVoice({
   }
 }
 
-/// A condenser invoke that calls the voice [voiceId] (default condenser) through [caller], with the server clock in its context and one [debugLog] line per call.
+/// A condenser invoke that calls the voice [voiceId] (default condenser) through [caller], with the server clock in its context and one [debugLog] line per call (machine [prices] first, built-in prices as fallback).
 VoiceInvoke roomVoiceInvoke(
   VoiceCaller caller, {
   String voiceId = 'condenser',
@@ -207,7 +226,7 @@ typedef _Proposal = ({String kind, Map<String, String> params});
 
 /// Orchestrates the commando room: turns with layered memory and a bounded tool loop, search, voice state, inbox and approval-gated actions. Knows nothing about HTTP.
 class RoomService {
-  /// Creates the service; every collaborator is injected ([debugLog] defaults to a stdout ring buffer, [prices] to the core defaults).
+  /// Creates the service; every collaborator is injected ([debugLog] defaults to a stdout ring buffer, [prices] to the core defaults, [redactor] to a no-op, [imageCapable] to the provider-based default rule).
   RoomService({
     required this.store,
     required this.voices,
@@ -221,9 +240,12 @@ class RoomService {
     DateTime Function()? now,
     RoomDebugLog? debugLog,
     PriceTable? prices,
+    RoomRedactor? redactor,
+    this.imageCapable,
   }) : _now = now ?? _utcNow,
        debugLog = debugLog ?? RoomDebugLog(),
-       prices = prices ?? PriceTable.defaults();
+       prices = prices ?? PriceTable.defaults(),
+       redactor = redactor ?? RoomRedactor.none();
 
   /// The room store.
   final RoomStore store;
@@ -255,14 +277,39 @@ class RoomService {
   /// The debug log receiving one line per voice call (and turn failures).
   final RoomDebugLog debugLog;
 
-  /// Prices used for the cost of a voice call in the debug log.
+  /// Prices used for the cost of a voice call in the debug log (built-in prices are the fallback per model).
   final PriceTable prices;
 
+  /// Redacts secret values before text reaches a voice, the store or an event.
+  final RoomRedactor redactor;
+
+  /// Decides whether the route of a voice accepts image input (null = the default rule of `routeSupportsImages`).
+  final bool Function(VoiceSpec spec)? imageCapable;
+
   final DateTime Function() _now;
+
+  final Map<String, Map<String, List<String>>> _pendingToolResults = {};
+
+  final Map<int, String> _proposers = {};
 
   static DateTime _utcNow() => DateTime.now().toUtc();
 
   static final RegExp _dayPattern = RegExp(r'^\d{4}-\d{2}-\d{2}$');
+
+  /// True when the route of [spec] accepts images: the injected rule, else provider kind anthropic, else a provider with id claude.
+  bool routeSupportsImages(VoiceSpec spec) {
+    final rule = imageCapable;
+    if (rule != null) return rule(spec);
+    final route = spec.route;
+    if (route == null) return false;
+    final kind = caller.machine?.providers[route.providerId]?.kind;
+    if (kind != null) return kind == 'anthropic';
+    try {
+      return resolveVoiceProvider(caller, spec).id == 'claude';
+    } catch (_) {
+      return false;
+    }
+  }
 
   /// All rooms.
   Future<List<Room>> rooms() => store.listRooms();
@@ -345,11 +392,35 @@ class RoomService {
     return out;
   }
 
-  /// Runs one turn: throws ArgumentError at once for an unknown voice or an empty prompt; the stream always ends with `done`.
-  Stream<RoomTurnEvent> postTurn({required String roomId, required String prompt, String voice = 'lead'}) {
+  /// Runs one turn with optional image [attachments]: throws ArgumentError at once for an unknown voice, an empty prompt or invalid attachments; the stream always ends with `done`.
+  Stream<RoomTurnEvent> postTurn({
+    required String roomId,
+    required String prompt,
+    String voice = 'lead',
+    List<TurnAttachment> attachments = const [],
+  }) {
     if (!isKnownVoice(voice)) throw ArgumentError.value(voice, 'voice', 'unknown voice');
     if (prompt.trim().isEmpty) throw ArgumentError.value(prompt, 'prompt', 'must not be empty');
-    return _postTurn(roomId, prompt.trim(), voice);
+    _validateAttachments(attachments);
+    return _postTurn(roomId, prompt.trim(), voice, attachments);
+  }
+
+  static void _validateAttachments(List<TurnAttachment> attachments) {
+    if (attachments.length > kRoomMaxImagesPerTurn) {
+      throw ArgumentError('at most $kRoomMaxImagesPerTurn images per turn, got ${attachments.length}');
+    }
+    for (var i = 0; i < attachments.length; i++) {
+      final a = attachments[i];
+      if (!kRoomImageMimeTypes.contains(a.mimeType)) {
+        throw ArgumentError('image ${i + 1} has mime type "${a.mimeType}" (allowed: ${kRoomImageMimeTypes.join(', ')})');
+      }
+      final data = a.base64Data ?? '';
+      final padding = data.endsWith('==') ? 2 : (data.endsWith('=') ? 1 : 0);
+      final decoded = data.isEmpty ? 0 : (data.length * 3 ~/ 4) - padding;
+      if (a.sizeBytes > kRoomMaxImageBytes || decoded > kRoomMaxImageBytes) {
+        throw ArgumentError('image ${i + 1} is larger than $kRoomMaxImageBytes bytes');
+      }
+    }
   }
 
   /// Retries the failed user turn [turnId] on [voice], reusing the same turn; throws before streaming for an unknown turn or voice (ArgumentError) or a turn that is not a failed user turn (StateError).
@@ -364,9 +435,18 @@ class RoomService {
     return _runTurn(reset, voice, retry: true);
   }
 
-  Stream<RoomTurnEvent> _postTurn(String roomId, String prompt, String voice) async* {
-    final user = await store.appendTurn(roomId: roomId, role: TurnRole.user, content: prompt, created: _now());
-    yield* _runTurn(user, voice);
+  Stream<RoomTurnEvent> _postTurn(String roomId, String prompt, String voice, List<TurnAttachment> attachments) async* {
+    final user = await store.appendTurn(
+      roomId: roomId,
+      role: TurnRole.user,
+      content: prompt,
+      created: _now(),
+      attachments: attachments,
+    );
+    final withData = attachments.isNotEmpty && user.attachments.every((a) => a.base64Data == null)
+        ? user.copyWith(attachments: attachments)
+        : user;
+    yield* _runTurn(withData, voice);
   }
 
   static String _cut(String s, int max) => s.length <= max ? s : s.substring(0, max);
@@ -376,15 +456,66 @@ class RoomService {
     return '${p.kind}|${[for (final k in keys) '$k=${p.params[k]}'].join('&')}';
   }
 
+  _ToolCall _redacted(_ToolCall c) => _ToolCall(
+    tool: c.tool,
+    arg: redactor.redact(c.arg),
+    label: redactor.redact(c.label),
+    text: redactor.redact(c.text),
+    truncated: c.truncated,
+  );
+
+  static List<ContextImage> _contextImages(List<TurnAttachment> attachments) {
+    final out = <ContextImage>[];
+    final total = attachments.length;
+    for (var i = 0; i < total; i++) {
+      final data = (attachments[i].base64Data ?? '').trim();
+      if (data.isEmpty) continue;
+      out.add(
+        ContextImage(
+          description: 'Image ${i + 1} of $total attached by Frank to this turn',
+          base64: data,
+          mimeType: attachments[i].mimeType,
+        ),
+      );
+    }
+    return out;
+  }
+
+  List<String> _takePendingToolResults(String roomId, String voice) {
+    final byVoice = _pendingToolResults[roomId];
+    final list = byVoice?.remove(voice);
+    if (byVoice != null && byVoice.isEmpty) _pendingToolResults.remove(roomId);
+    return list ?? const <String>[];
+  }
+
+  void _queueToolResults(String roomId, String voice, List<String> texts, {bool front = false}) {
+    if (texts.isEmpty) return;
+    final list = _pendingToolResults.putIfAbsent(roomId, () => <String, List<String>>{}).putIfAbsent(voice, () => <String>[]);
+    if (front) {
+      list.insertAll(0, texts);
+    } else {
+      list.addAll(texts);
+    }
+  }
+
   Stream<RoomTurnEvent> _runTurn(Turn user, String voice, {bool retry = false}) async* {
     final roomId = user.roomId;
     final prompt = user.content;
     var doneId = user.id;
     var answerStored = false;
     final proposedIds = <int>[];
+    var pending = const <String>[];
     yield RoomTurnEvent('started', {'turnId': user.id, 'voice': voice, if (retry) 'retry': true});
     try {
       final spec = voices.voice(voice);
+      pending = _takePendingToolResults(roomId, voice);
+      final images = <ContextImage>[];
+      var imageNote = '';
+      final attachments = user.attachments;
+      if (attachments.isNotEmpty) {
+        if (routeSupportsImages(spec)) images.addAll(_contextImages(attachments));
+        if (images.isEmpty) imageNote = roomImagesUnreadableLine(attachments.length);
+      }
       final ctx = await _assemble(roomId, spec, prompt, beforeTurnId: user.id);
       final items = [...ctx.verbatim, ...ctx.memory, ...ctx.docs];
       yield RoomTurnEvent('context', {
@@ -402,7 +533,14 @@ class RoomService {
       Map<String, dynamic> json;
       while (true) {
         final forced = round >= kRoomMaxToolRounds;
-        json = await _invoke(spec, system, _input(prompt, calls, forced: forced), sections, tools: !forced);
+        json = await _invoke(
+          spec,
+          system,
+          _input(prompt, calls, forced: forced, pending: pending, imageNote: imageNote),
+          sections,
+          tools: !forced,
+          images: images,
+        );
         final requests = forced ? const <({String tool, String arg})>[] : _requestsOf(json);
         final proposals = <_Proposal>[
           for (final p in _proposalsOf(json))
@@ -411,7 +549,7 @@ class RoomService {
         if (!forced && requests.isEmpty && proposals.isEmpty) break;
         if (!forced) round++;
         for (final r in requests.take(kRoomMaxToolRequestsPerRound)) {
-          final call = await _runTool(r.tool, r.arg);
+          final call = _redacted(await _runTool(r.tool, r.arg));
           calls.add(call);
           yield RoomTurnEvent('tool', {
             'round': round,
@@ -422,19 +560,20 @@ class RoomService {
         }
         for (final p in proposals) {
           final r = await _propose(p, voice, roomId, attemptsByKind);
-          calls.add(r.call);
+          final call = _redacted(r.call);
+          calls.add(call);
           if (r.actionId != null) {
             proposedIds.add(r.actionId!);
             outcomes.add('proposed #${r.actionId} ${p.kind}');
           } else {
-            outcomes.add('refused ${p.kind}: ${r.reason}');
+            outcomes.add(redactor.redact('refused ${p.kind}: ${r.reason}'));
           }
           final warning = r.warning;
-          if (warning != null) yield RoomTurnEvent('warning', {'message': warning});
+          if (warning != null) yield RoomTurnEvent('warning', {'message': redactor.redact(warning)});
           yield RoomTurnEvent('tool', {
             'round': round,
             'tool': 'propose',
-            'label': r.call.label,
+            'label': call.label,
             'truncated': false,
             'kind': p.kind,
             'proposed': r.actionId != null,
@@ -445,6 +584,7 @@ class RoomService {
       var answerText = '${json['answer'] ?? ''}'.trim();
       if (answerText.isEmpty) answerText = '(no answer)';
       if (outcomes.isNotEmpty) answerText = '$answerText\n\nActions: ${outcomes.join('; ')}';
+      answerText = redactor.redact(answerText);
       final model = spec.route?.model ?? '';
       final answer = await store.appendTurn(
         roomId: roomId,
@@ -473,7 +613,7 @@ class RoomService {
             ),
           );
         } catch (e) {
-          warnings.add('tool trace ${c.label} of turn ${answer.id} was not stored: $e');
+          warnings.add(redactor.redact('tool trace ${c.label} of turn ${answer.id} was not stored: $e'));
         }
       }
       for (final w in warnings) {
@@ -493,7 +633,7 @@ class RoomService {
         try {
           await c.condenseAfterAnswer(roomId, now: _now());
         } catch (e) {
-          failure = 'condenser failed: $e';
+          failure = redactor.redact('condenser failed: $e');
         }
         if (failure != null) {
           debugLog.add('room: $failure');
@@ -501,7 +641,7 @@ class RoomService {
         }
       }
     } catch (e) {
-      final msg = '$e';
+      final msg = redactor.redact('$e');
       if (answerStored) {
         debugLog.add('room: turn ${user.id} failed after its answer $doneId was stored: $msg');
         yield RoomTurnEvent('error', {
@@ -511,10 +651,11 @@ class RoomService {
           'proposedActionIds': proposedIds,
         });
       } else {
+        _queueToolResults(roomId, voice, pending, front: true);
         try {
           await store.updateTurnState(user.id, state: TurnState.failed, error: _cut(msg, kFailedTurnErrorChars));
         } catch (e2) {
-          debugLog.add('room: marking turn ${user.id} as failed did not work: $e2');
+          debugLog.add(redactor.redact('room: marking turn ${user.id} as failed did not work: $e2'));
         }
         debugLog.add('room: turn ${user.id} failed (voice $voice): ${_cut(msg, kFailedTurnErrorChars)}');
         yield RoomTurnEvent('error', {
@@ -550,6 +691,7 @@ class RoomService {
     attemptsByKind[kind] = attempts;
     try {
       final action = await actions.propose(kind: kind, params: p.params, proposedBy: voice, roomId: roomId);
+      _proposers[action.id] = voice;
       return (
         call: _ToolCall(
           tool: 'propose',
@@ -588,7 +730,7 @@ class RoomService {
         ..writeln()
         ..writeln(kRoomProvenanceRule);
       final json = await _invoke(spec, _systemFor(spec), input.toString(), ctx.toContextSections(), tools: false);
-      return '${json['answer'] ?? ''}'.trim();
+      return redactor.redact('${json['answer'] ?? ''}'.trim());
     });
   }
 
@@ -616,10 +758,11 @@ class RoomService {
   Future<List<RoomAction>> listActions({String? roomId, String? status}) =>
       store.listActions(roomId: roomId, status: status);
 
-  /// Approves and executes the proposed action [id] (the only path that executes anything); an answer action executed with exit code 0 records its escalation as handled.
-  Future<RoomAction> approveAction(String id) async {
-    final action = await actions.approve(id);
+  /// Approves and executes the proposed action [id] (the only path that executes anything; a dangerous command needs [confirm]); an answer action executed with exit code 0 records its escalation as handled, an executed or failed command or write_file is stored as a tool turn and fed back to the proposing voice.
+  Future<RoomAction> approveAction(String id, {bool confirm = false}) async {
+    final action = await actions.approve(id, confirm: confirm);
     if (_isExecutedAnswer(action)) await _recordHandled(action);
+    await _feedBack(action);
     return action;
   }
 
@@ -628,6 +771,43 @@ class RoomService {
 
   static bool _isExecutedAnswer(RoomAction a) =>
       a.kind == ActionKind.answer && a.status == ActionStatus.executed && a.exitCode == 0;
+
+  String _toolResultText(RoomAction a) {
+    final tail = a.outputTail.trim();
+    final error = a.error.trim();
+    final body = StringBuffer();
+    if (tail.isNotEmpty) body.write(a.outputTail);
+    if (error.isNotEmpty) {
+      if (body.isNotEmpty) body.write('\n');
+      body.write('error: ${a.error}');
+    }
+    final String head;
+    if (a.kind == ActionKind.command) {
+      head = 'tool result (command #${a.id}, exit ${a.exitCode ?? '-'}):';
+    } else {
+      head = 'tool result (write_file #${a.id}, ${a.status}, ${a.params['path'] ?? ''}):';
+    }
+    return redactor.redact(body.isEmpty ? head : '$head\n$body');
+  }
+
+  Future<void> _feedBack(RoomAction action) async {
+    if (action.kind != ActionKind.command && action.kind != ActionKind.writeFile) return;
+    if (action.status != ActionStatus.executed && action.status != ActionStatus.failed) return;
+    final text = _toolResultText(action);
+    final voice = _proposers.remove(action.id) ?? 'lead';
+    try {
+      await store.appendTurn(
+        roomId: action.roomId,
+        role: TurnRole.tool,
+        voice: voice,
+        content: text,
+        created: _now(),
+      );
+    } catch (e) {
+      debugLog.add(redactor.redact('room: storing the tool result of action #${action.id} failed: $e'));
+    }
+    _queueToolResults(action.roomId, voice, [text]);
+  }
 
   Future<void> _recordHandled(RoomAction action) async {
     final params = action.params;
@@ -667,6 +847,7 @@ class RoomService {
     String input,
     List<String> sections, {
     required bool tools,
+    List<ContextImage> images = const [],
   }) => _callVoice(
     caller: caller,
     spec: spec,
@@ -675,12 +856,31 @@ class RoomService {
     sections: [...sections, serverClockSection(_now())],
     debugLog: debugLog,
     prices: prices,
+    images: images,
   );
 
-  String _input(String prompt, List<_ToolCall> calls, {required bool forced}) {
-    final sb = StringBuffer()
+  String _input(
+    String prompt,
+    List<_ToolCall> calls, {
+    required bool forced,
+    List<String> pending = const [],
+    String imageNote = '',
+  }) {
+    final sb = StringBuffer();
+    if (pending.isNotEmpty) {
+      sb.writeln('## Tool results of approved actions');
+      for (final p in pending) {
+        sb
+          ..writeln()
+          ..writeln(redactor.redact(p));
+      }
+      sb.writeln();
+    }
+    sb
       ..writeln('## Prompt')
-      ..writeln(prompt)
+      ..writeln(prompt);
+    if (imageNote.isNotEmpty) sb.writeln(imageNote);
+    sb
       ..writeln()
       ..writeln(kRoomProvenanceRule)
       ..writeln()
@@ -831,13 +1031,15 @@ class RoomService {
     }
     final docs = <String>[];
     final docLabels = <String>[];
-    for (final rel in spec.docs) {
-      final file = File(voices.docsPath(rel));
-      if (!file.existsSync()) continue;
-      var text = file.readAsStringSync();
-      if (text.length > kVoiceDocCapChars) text = capOutput(text, maxChars: kVoiceDocCapChars);
-      docs.add(text);
-      docLabels.add('[doc $rel]');
+    final loaded = loadRoomDocs(
+      spec.docs,
+      configRoot: voices.configRoot,
+      roots: tools.roots,
+      budgetTokens: voices.settings.docsBudgetTokens,
+    );
+    for (final d in loaded) {
+      docs.add(redactor.redact(d.text));
+      docLabels.add(d.label);
     }
     return assembler.assemble(
       roomId: roomId,
