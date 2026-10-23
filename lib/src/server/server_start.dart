@@ -25,6 +25,8 @@ import '../room/room_service.dart';
 import '../room/room_store.dart';
 import '../room/room_tools.dart';
 import '../room/run_readers.dart';
+import '../room/run_spend_reader.dart';
+import '../room/spend_service.dart';
 import '../room/voice_caller.dart';
 import '../room/voice_config.dart';
 import 'api_router.dart';
@@ -353,8 +355,9 @@ Future<StartedServer> startGantryServer(
     }
 
     RoomService? service;
+    SpendService? spend;
     if (connected != null) {
-      service = _buildRoomService(
+      final built = _buildRoomService(
         store: connected,
         configRoot: configRoot,
         home: home,
@@ -365,6 +368,8 @@ Future<StartedServer> startGantryServer(
         debugLog: debugLog,
         log: log,
       );
+      service = built.service;
+      spend = built.spend;
     } else {
       _checkVoiceDocsWithoutStore(
         configRoot: configRoot,
@@ -380,6 +385,7 @@ Future<StartedServer> startGantryServer(
       service: service,
       debugLog: debugLog,
       redactor: service?.redactor ?? RoomRedactor.fromEnvironment(env),
+      spend: spend,
     );
     roomHandler = room.handler;
   } else {
@@ -468,7 +474,7 @@ void _checkVoiceDocsWithoutStore({
   }
 }
 
-RoomService _buildRoomService({
+({RoomService service, SpendService spend}) _buildRoomService({
   required RoomStore store,
   required String configRoot,
   required String home,
@@ -487,11 +493,13 @@ RoomService _buildRoomService({
   final caller = VoiceCaller(config: voices, providers: built, machine: machine, roots: roots);
   _reportVoiceDocs(caller, debugLog, log);
   final prices = PriceTable.defaults().merge(machine.prices);
+  final spendReader = RunSpendReader(home: home, prices: prices);
+  final spend = SpendService(store: store, runs: spendReader, prices: prices);
   final redactor = RoomRedactor.fromEnvironment(environment);
   final denyPatterns = identical(settings.denyPatterns, kDefaultDenyPatterns)
       ? null
       : [for (final p in settings.denyPatterns) _escapeRegExp(p)];
-  return RoomService(
+  final service = RoomService(
     store: store,
     voices: voices,
     caller: caller,
@@ -525,4 +533,5 @@ RoomService _buildRoomService({
       return settings.imageCapable(route, providerKind: machine.providers[route.providerId]?.kind ?? '');
     },
   );
+  return (service: service, spend: spend);
 }
