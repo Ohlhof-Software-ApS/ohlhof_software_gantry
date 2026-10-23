@@ -89,6 +89,38 @@ const String kRoomForcedFinalLine =
     'still processed but cannot be corrected any more - do not claim their outcome, the server appends the real '
     'outcome to your answer. Say clearly what you could not verify.';
 
+/// The note appended to an answer whose tool rounds were stopped early by the answer cost cap of [capUsd].
+String roomAnswerCapNote(double capUsd) =>
+    'Note: the answer cost cap of ${PriceTable.formatUsd(capUsd)} was reached; tool rounds stopped early and this '
+    'answer uses what was gathered so far.';
+
+/// The server-local day of [t] as `yyyy-mm-dd`, zero padded (honours the TZ env of the server).
+String roomLocalDayKey(DateTime t) {
+  final d = t.toLocal();
+  String two(int n) => n.toString().padLeft(2, '0');
+  return '${d.year.toString().padLeft(4, '0')}-${two(d.month)}-${two(d.day)}';
+}
+
+/// Thrown before a voice call when the daily room cost cap is reached; new voice calls are refused until the next server-local day.
+class RoomDailyCapReached implements Exception {
+  /// Creates the exception for the configured [capUsd] and today's [spentUsd].
+  const RoomDailyCapReached({required this.capUsd, required this.spentUsd});
+
+  /// The configured daily cap in USD.
+  final double capUsd;
+
+  /// The room voice spend of today in USD.
+  final double spentUsd;
+
+  /// The clear refusal message shown to Frank.
+  String get message =>
+      'Daily room cost cap of ${PriceTable.formatUsd(capUsd)} reached (${PriceTable.formatUsd(spentUsd)} spent today, '
+      'server local time); new voice calls are refused until tomorrow.';
+
+  @override
+  String toString() => message;
+}
+
 /// One server-sent event of a room turn.
 class RoomTurnEvent {
   /// Creates an event.
@@ -376,7 +408,7 @@ typedef _Outcome = ({int? id, String kind, String reason});
 
 typedef _Assembly = ({AssembledContext ctx, List<Turn> included});
 
-/// Orchestrates the commando room: turns with layered memory and a bounded tool loop, search, voice state, inbox and approval-gated actions. Knows nothing about HTTP.
+/// Orchestrates the commando room: turns with layered memory and a bounded tool loop, search, voice state, inbox and approval-gated actions, guarded by the answer and daily cost caps of `room.yaml`. Knows nothing about HTTP.
 class RoomService {
   /// Creates the service; every collaborator is injected ([debugLog] defaults to a stdout ring buffer, [prices] to the core defaults, [redactor] to a no-op, [imageCapable] to the provider-based default rule).
   RoomService({
@@ -463,6 +495,31 @@ class RoomService {
     } catch (_) {
       return false;
     }
+  }
+
+  /// The summed known cost in USD of all room call records (every room) created on the current server-local day of the injected clock; unknown costs count as 0.
+  Future<double> todayVoiceCostUsd() async {
+    final today = roomLocalDayKey(_now());
+    var sum = 0.0;
+    for (final r in await store.listCallRecords()) {
+      if (roomLocalDayKey(r.created) == today) sum += r.costUsd ?? 0;
+    }
+    return sum;
+  }
+
+  Future<void> _checkDailyCap() async {
+    final cap = voices.settings.dailyCostCapUsd;
+    if (cap == null) return;
+    final spent = await todayVoiceCostUsd();
+    if (spent >= cap) throw RoomDailyCapReached(capUsd: cap, spentUsd: spent);
+  }
+
+  static double _knownCost(List<_PendingCall> calls) {
+    var sum = 0.0;
+    for (final c in calls) {
+      sum += c.costUsd ?? 0;
+    }
+    return sum;
   }
 
   /// All rooms.
@@ -763,10 +820,12 @@ class RoomService {
       final attemptsByKind = <String, int>{};
       final seen = <String>{};
       final outcomes = <_Outcome>[];
+      final answerCap = voices.settings.answerCostCapUsd;
+      var capReached = false;
       var round = 0;
       Map<String, dynamic> json;
       while (true) {
-        final forced = round >= kRoomMaxToolRounds;
+        final forced = round >= kRoomMaxToolRounds || capReached;
         final sections = await _liveSections(roomId, spec, assembly);
         json = await _invoke(
           spec,
@@ -813,11 +872,18 @@ class RoomService {
           });
         }
         if (forced) break;
+        if (_knownCost(pendingCalls) > answerCap) {
+          capReached = true;
+          final note = roomAnswerCapNote(answerCap);
+          debugLog.add('room: turn ${user.id} (voice $voice): $note');
+          yield RoomTurnEvent('warning', {'message': note});
+        }
       }
       var answerText = '${json['answer'] ?? ''}'.trim();
       if (answerText.isEmpty) answerText = '(no answer)';
       final summary = await _actionSummaryLine(outcomes);
       if (summary.isNotEmpty) answerText = '$answerText\n\n$summary';
+      if (capReached) answerText = '$answerText\n\n${roomAnswerCapNote(answerCap)}';
       answerText = redactor.redact(answerText);
       final model = spec.route?.model ?? '';
       final answer = await store.appendTurn(
@@ -959,7 +1025,7 @@ class RoomService {
   /// The waiting escalations.
   Future<List<InboxItem>> inboxItems() => inbox.waiting();
 
-  /// A lead draft for [escId] (stored in the decision record), or null for an unknown escalation; the voice call is stored as a call record with turn id null.
+  /// A lead draft for [escId] (stored in the decision record), or null for an unknown escalation; the voice call is stored as a call record with turn id null and is refused with `RoomDailyCapReached` when the daily cap is reached.
   Future<String?> draftEscalation(String escId, {String roomId = kGeneralRoomId}) async {
     if (await inbox.find(escId) == null) return null;
     final spec = voices.voice('lead');
@@ -1106,19 +1172,22 @@ class RoomService {
     List<ContextImage> images = const [],
     String roomId = '',
     void Function(_PendingCall call)? onCall,
-  }) => _callVoice(
-    caller: caller,
-    spec: spec,
-    part: _part(system, tools: tools),
-    input: input,
-    sections: [serverClockSection(_now()), ...sections],
-    debugLog: debugLog,
-    prices: prices,
-    images: images,
-    redactor: redactor,
-    room: roomId,
-    onCall: onCall,
-  );
+  }) async {
+    await _checkDailyCap();
+    return _callVoice(
+      caller: caller,
+      spec: spec,
+      part: _part(system, tools: tools),
+      input: input,
+      sections: [serverClockSection(_now()), ...sections],
+      debugLog: debugLog,
+      prices: prices,
+      images: images,
+      redactor: redactor,
+      room: roomId,
+      onCall: onCall,
+    );
+  }
 
   String _input(
     String prompt,
