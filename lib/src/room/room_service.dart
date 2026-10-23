@@ -80,6 +80,7 @@ You may request read-only tools via toolRequests (each {tool, arg}); results com
 - run_list: arg empty; run_status, run_escalations, run_review, run_report: arg = run id
 - read_call: arg = "turnId [filter]" - the stored call record(s) and the exact assembled request that produced that turn; with a filter only the request lines containing it (use it to check what you really saw)
 - read_log: arg = filter text - matching lines of the server debug log (newest $kRoomReadLogMaxLines)
+- read_spend: arg = "[from] [to] [group]" (from/to yyyy-mm-dd, group day|week|month; defaults this month, day) - spend totals for room voices and Gantry runs, split by source, model and workspace - read-only
 ${roomActionHelpText()}
 $_kProposalFeedback''';
 
@@ -1322,6 +1323,30 @@ class RoomService {
     return _capped(tool, arg, label, lines.join('\n'));
   }
 
+  Future<_ToolCall> _readSpend(String arg) async {
+    const tool = 'read_spend';
+    final days = <String>[];
+    var group = '';
+    for (final w in _words(arg)) {
+      if (RegExp(r'^\d').hasMatch(w)) {
+        days.add(w);
+      } else {
+        group = w;
+      }
+    }
+    final label = _refLabel('read_spend ${arg.trim()}'.trim());
+    if (days.length > 2) {
+      return _ToolCall(tool: tool, arg: arg, label: label, text: 'error: read_spend takes at most two dates (from to)');
+    }
+    final r = await tools.dispatch({
+      'tool': tool,
+      'from': days.isNotEmpty ? days[0] : '',
+      'to': days.length > 1 ? days[1] : '',
+      'group': group,
+    });
+    return _fromResult(tool, arg, label, r);
+  }
+
   Future<_ToolCall> _runTool(String tool, String arg, String roomId) async {
     try {
       switch (tool) {
@@ -1351,6 +1376,8 @@ class RoomService {
           return await _readCall(roomId, arg);
         case 'read_log':
           return _readLog(arg);
+        case 'read_spend':
+          return await _readSpend(arg);
         case 'list':
           return _fromResult(tool, arg, _refLabel(arg), tools.list(arg));
         case 'read':

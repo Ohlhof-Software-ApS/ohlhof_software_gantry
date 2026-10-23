@@ -46,6 +46,17 @@ String? uiDirFromEnvironment(Map<String, String> env) {
   return v.isEmpty ? null : v;
 }
 
+/// The read_spend reader over [spend]: the inclusive local `yyyy-mm-dd` range is mapped exactly like GET /room/spend (from local midnight to the local midnight after `to`) and answered with the same totals JSON.
+SpendTotalsReader roomSpendReader(SpendService spend) =>
+    ({required String from, required String to, required String group}) {
+      DateTime day(String d, int plusDays) => DateTime(
+        int.parse(d.substring(0, 4)),
+        int.parse(d.substring(5, 7)),
+        int.parse(d.substring(8, 10)) + plusDays,
+      );
+      return spend.totalsJson(from: day(from, 0), to: day(to, 1), group: group);
+    };
+
 /// Immutable configuration of one in-process Gantry server (API plus optional commando room).
 class ServerConfig {
   /// Creates the configuration; [port] 0 binds a free port (tests).
@@ -510,7 +521,12 @@ void _checkVoiceDocsWithoutStore({
       invokeForRoom: roomVoiceInvokeFor(caller, debugLog: debugLog, prices: prices, store: store, redactor: redactor),
     ),
     recallTools: RecallTools(store, roots),
-    tools: RoomTools(roots: roots, runs: RunReaders(home: home), environment: environment),
+    tools: RoomTools(
+      roots: roots,
+      runs: RunReaders(home: home),
+      environment: environment,
+      spend: roomSpendReader(spend),
+    ),
     inbox: EscalationInbox(home: home, store: store),
     actions: RoomActions(
       store: store,

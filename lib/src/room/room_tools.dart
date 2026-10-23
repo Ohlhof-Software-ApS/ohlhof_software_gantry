@@ -32,6 +32,7 @@ const List<String> kRoomTools = [
   'run_escalations',
   'run_review',
   'run_report',
+  'read_spend',
 ];
 
 /// Executables and their allowed subcommands (the only processes room tools start).
@@ -50,6 +51,16 @@ const List<String> kRoomDeniedArgPrefixes = [
   '--work-tree',
   '--no-index',
 ];
+
+/// The spend groups read_spend accepts.
+const Set<String> kRoomSpendGroups = {'day', 'week', 'month'};
+
+/// Reads the `/room/spend` totals JSON for the inclusive local day range [from] to [to] (`yyyy-mm-dd`) grouped by [group].
+typedef SpendTotalsReader = Future<Map<String, Object?>> Function({
+  required String from,
+  required String to,
+  required String group,
+});
 
 const int _maxListEntries = 500;
 const int _maxGrepHits = 200;
@@ -86,7 +97,7 @@ class RoomToolResult {
   Map<String, Object?> toJson() => {'tool': tool, 'text': text, 'denied': denied, 'truncated': truncated};
 }
 
-/// Read-only lookup tools for room voices: list, read, grep, git log/show/diff and run-folder readers.
+/// Read-only lookup tools for room voices: list, read, grep, git log/show/diff, run-folder readers and spend totals.
 class RoomTools {
   /// Creates the tools; the child environment keeps only PATH and HOME of [environment] (default: the process environment).
   RoomTools({
@@ -96,6 +107,7 @@ class RoomTools {
     this.maxChars = kRoomToolOutputCap,
     Map<String, String>? environment,
     this.timeout = const Duration(seconds: 30),
+    this.spend,
   }) : childEnvironment = Map.unmodifiable(_childEnv(environment ?? Platform.environment));
 
   /// The roots every path must resolve inside.
@@ -115,6 +127,9 @@ class RoomTools {
 
   /// The explicit environment of child processes.
   final Map<String, String> childEnvironment;
+
+  /// Reads the spend totals (null denies read_spend).
+  final SpendTotalsReader? spend;
 
   static Map<String, String> _childEnv(Map<String, String> env) => {
     if (env['PATH'] != null) 'PATH': env['PATH']!,
@@ -329,6 +344,46 @@ class RoomTools {
     }
   }
 
+  static final RegExp _dayPattern = RegExp(r'^\d{4}-\d{2}-\d{2}$');
+
+  static bool _isDay(String d) {
+    if (!_dayPattern.hasMatch(d)) return false;
+    final p = DateTime.tryParse(d);
+    return p != null && p.month == int.parse(d.substring(5, 7)) && p.day == int.parse(d.substring(8, 10));
+  }
+
+  static String _dayOf(DateTime d) {
+    String two(int n) => n.toString().padLeft(2, '0');
+    return '${d.year.toString().padLeft(4, '0')}-${two(d.month)}-${two(d.day)}';
+  }
+
+  /// Spend totals of room voices and Gantry runs from [from] to [to] (`yyyy-mm-dd`, inclusive, server local time; defaults: first day of this month, today) grouped by [group] (day, week or month; default day); read-only, never throws.
+  Future<RoomToolResult> readSpend({String from = '', String to = '', String group = ''}) async {
+    const tool = 'read_spend';
+    final reader = spend;
+    if (reader == null) return RoomToolResult.denied(tool, 'spend totals are not available');
+    final rawGroup = group.trim().toLowerCase();
+    final g = rawGroup.isEmpty ? 'day' : rawGroup;
+    if (!kRoomSpendGroups.contains(g)) {
+      return RoomToolResult.denied(tool, 'group must be day, week or month, got "$group"');
+    }
+    final now = DateTime.now();
+    final f = from.trim().isEmpty ? _dayOf(DateTime(now.year, now.month, 1)) : from.trim();
+    final t = to.trim().isEmpty ? _dayOf(now) : to.trim();
+    if (!_isDay(f)) return RoomToolResult.denied(tool, 'from must be yyyy-mm-dd (e.g. 2026-01-01), got "$from"');
+    if (!_isDay(t)) return RoomToolResult.denied(tool, 'to must be yyyy-mm-dd (e.g. 2026-01-31), got "$to"');
+    if (f.compareTo(t) > 0) return RoomToolResult.denied(tool, 'from $f is after to $t');
+    try {
+      final totals = await reader(from: f, to: t, group: g);
+      final text =
+          'spend totals from $f to $t grouped by $g (USD; computed costs are marked)\n'
+          '${const JsonEncoder.withIndent('  ').convert(totals)}';
+      return RoomToolResult.capped(tool, text, maxChars: maxChars);
+    } catch (e) {
+      return RoomToolResult.denied(tool, 'spend totals failed: $e');
+    }
+  }
+
   /// The single process gate: allowlist, denied argument prefixes and root containment are checked before anything runs.
   Future<RoomToolResult> runCommand(List<String> argv, {required String workingDirectory}) async {
     final tool = argv.isEmpty ? 'command' : (argv.length >= 2 ? '${argv[0]}_${argv[1]}' : argv[0]);
@@ -394,6 +449,8 @@ class RoomTools {
           return await gitShow(s('path'), s('rev'));
         case 'git_diff':
           return await gitDiff(s('path'), from: s('from'), to: s('to'));
+        case 'read_spend':
+          return await readSpend(from: s('from'), to: s('to'), group: s('group'));
         case 'run_status':
         case 'run_escalations':
         case 'run_review':
