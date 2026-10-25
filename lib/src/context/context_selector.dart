@@ -75,7 +75,7 @@ class ContextSelection {
   /// The budget the selection was made against.
   final int budgetTokens;
 
-  /// Full files + surface section, chars / 4.
+  /// Full files + surface section, chars / 4 (forUnit uses its chars-per-token ratio instead).
   final int estimatedTokens;
 
   /// Files dropped to the surface map because of the budget, in drop order.
@@ -110,11 +110,21 @@ class ContextSelector {
   /// Default token budget.
   static const int kDefaultBudgetTokens = 150000;
 
+  /// Default characters per provider token for request estimates (measured: 2,447,503 chars counted as 1,024,444 tokens).
+  static const double kDefaultCharsPerToken = 2.2;
+
   /// Groups in budget drop order (owned and extra files are never dropped).
   static const List<String> dropOrder = ['closure', 'contract', 'dossier', 'hub'];
 
   /// Rough cost of one attached file (content + path + wrapper, chars / 4).
   static int estimateFileTokens(SourceFile f) => (f.content.length + f.path.length + 120) ~/ 4;
+
+  /// Estimated tokens of [chars] at [charsPerToken] (rounded up; an invalid ratio uses the default, negative chars count as 0).
+  static int tokensAtRatio(int chars, {double charsPerToken = kDefaultCharsPerToken}) {
+    final ratio = charsPerToken.isFinite && charsPerToken > 0 ? charsPerToken : kDefaultCharsPerToken;
+    final c = chars < 0 ? 0 : chars;
+    return (c / ratio).ceil();
+  }
 
   /// Selects the context of one call.
   ///
@@ -228,6 +238,50 @@ class ContextSelector {
       ..writeln('- surface map: $others other file(s) (~${_k(surfaceTokens)} tokens)');
     if (total > budgetTokens) {
       sb.writeln('- WARNING: total exceeds the budget; the project is larger than one call comfortably holds');
+    }
+    sb.write('- total ≈ ${_k(total)} tokens');
+
+    return ContextSelection(
+      mode: ContextMode.full,
+      fullFiles: List.unmodifiable(selected),
+      surfaceSection: surface,
+      budgetTokens: budgetTokens,
+      estimatedTokens: total,
+      explanation: sb.toString(),
+    );
+  }
+
+  /// Every file of one review unit ([unitPaths]) in full, everything else as surface map; never drops; estimate at [charsPerToken].
+  static ContextSelection forUnit(
+    List<SourceFile> files,
+    SurfaceMap map,
+    Iterable<String> unitPaths, {
+    String unitName = '',
+    int budgetTokens = kDefaultBudgetTokens,
+    double charsPerToken = kDefaultCharsPerToken,
+  }) {
+    final wanted = unitPaths.map(normalizeRelPath).where((p) => p.isNotEmpty).toSet();
+    final selected = files.where((f) => wanted.contains(normalizeRelPath(f.path))).toList()
+      ..sort((a, b) => normalizeRelPath(a.path).compareTo(normalizeRelPath(b.path)));
+
+    final excluded = selected.map((f) => normalizeRelPath(f.path)).toSet();
+    final surface = map.render(excludePaths: excluded);
+    final fullChars = selected.fold<int>(0, (s, f) => s + f.content.length + f.path.length + 120);
+    final chars = fullChars + surface.length;
+    final total = tokensAtRatio(chars, charsPerToken: charsPerToken);
+    final ratio = charsPerToken.isFinite && charsPerToken > 0 ? charsPerToken : kDefaultCharsPerToken;
+    final others = map.entries.where((e) => !excluded.contains(normalizeRelPath(e.path))).length;
+    final name = unitName.trim().isEmpty ? '(unnamed)' : unitName.trim();
+
+    final sb = StringBuffer()
+      ..writeln('Context preflight — mode: full per unit "$name" · budget ${_k(budgetTokens)} tokens')
+      ..writeln('- full files: ${selected.length} (every file of unit $name, $fullChars chars)')
+      ..writeln('- surface map: $others other file(s) (${surface.length} chars)')
+      ..writeln('- estimate at $ratio chars per token');
+    if (total > budgetTokens) {
+      sb.writeln(
+        '- WARNING: unit $name exceeds the budget (~${_k(total)} > ${_k(budgetTokens)} tokens); nothing was dropped',
+      );
     }
     sb.write('- total ≈ ${_k(total)} tokens');
 
