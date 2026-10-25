@@ -1,9 +1,11 @@
 import '../../config/plan_config.dart';
+import '../../config/review_units.dart';
 import '../../config/run_config.dart';
 import '../../config/validation.dart';
 import '../../context/context_selector.dart';
 import '../../context/output_estimate.dart';
 import '../../context/surface_map.dart';
+import '../../context/token_estimate.dart';
 import '../../engine/ai_wiring.dart' show kNoEscalateTag;
 import '../../engine/cancel_token.dart';
 import '../../engine/escalation.dart';
@@ -35,6 +37,7 @@ class _ReviewPass {
     required this.gatesRed,
     required this.coverDecisions,
     this.reReview,
+    this.unitCoverage = const <Map<String, Object?>>[],
   });
 
   final List<ReviewMapOutput> maps;
@@ -43,6 +46,7 @@ class _ReviewPass {
   final bool gatesRed;
   final List<RunDecision> coverDecisions;
   final ReReviewContext? reReview;
+  final List<Map<String, Object?>> unitCoverage;
 
   bool isNoted(ReviewFinding f) => review.notedFindings.any(
     (n) => identical(n, f) || (n.citation == f.citation && n.text == f.text && n.project == f.project),
@@ -83,6 +87,37 @@ class _Loop {
   bool get reverted => revertedRound > 0;
 }
 
+/// One planned review mapper call: a whole project (unit null) or one touched unit of it.
+class _MapperPlan {
+  _MapperPlan({
+    required this.project,
+    this.unit,
+    required this.selection,
+    required this.input,
+    required this.estimatedTokens,
+    required this.fullPaths,
+    required this.surfaceUnits,
+  });
+
+  final String project;
+  final String? unit;
+  final ContextSelection selection;
+  final String input;
+  final int estimatedTokens;
+  final List<String> fullPaths;
+  final List<String> surfaceUnits;
+
+  String get label => '$project/${unit ?? kWholeProjectUnitName}';
+
+  Map<String, Object?> toCoverageJson() => {
+    'project': project,
+    'unit': unit ?? kWholeProjectUnitName,
+    'fullFiles': fullPaths,
+    'surfaceUnits': surfaceUnits,
+    'estimatedTokens': estimatedTokens,
+  };
+}
+
 typedef _Candidates = ({
   List<PlanWorkPackage> wps,
   List<Map<String, Object?>> dropped,
@@ -91,12 +126,19 @@ typedef _Candidates = ({
 
 typedef _GitAccess = ({GitClient git, String Function(String project) root, List<String> projects});
 
+typedef _InputBuilder =
+    String Function(String project, String diff, ContextSelection selection, String? unit, List<String> surfaceUnits);
+
 /// The `review` step (mode map_reduce): one mapper per touched project with
-/// that project in full, citations validated by the tool, a reducer that
+/// that project in full - or, for a project that declares review units, one
+/// mapper per touched unit with that unit in full and the other units as
+/// surface - citations validated by the tool, a reducer that
 /// sees mapper outputs + seams + final gates (no code) and builds the
 /// decision coverage table, and the honest oracle: the tool verdict fails
 /// on a red final gate, the failOn severities (blockers and majors need a
-/// reachable trigger) and coverage gaps. A red verdict raises a review_red
+/// reachable trigger) and coverage gaps. Every mapper input is estimated
+/// first; a mapper above reviewBudgetTokens escalates instead of shrinking.
+/// A red verdict raises a review_red
 /// escalation offering `kReviewRedOptions`: fix records the pre-fix commit of
 /// every project, runs the blocker/major follow-ups as fix WPs on routing role
 /// fix with the implement fixAttempts (each sized against the implement output
@@ -106,9 +148,9 @@ typedef _GitAccess = ({GitClient git, String Function(String project) root, List
 /// while every final gate is green - otherwise the last verdict stands (NOT
 /// PASSED) and only accept or stop is offered. accept succeeds with the
 /// findings listed as accepted, stop leaves the step red so the run ends
-/// needs_changes. Writes review.json/review.md. In review-only mode (the
-/// `gantry review` command) exactly one mapper and reducer pass runs, without
-/// escalation, fix round or needs_changes flag.
+/// needs_changes. Writes review.json/review.md (with the per-unit coverage).
+/// In review-only mode (the `gantry review` command) exactly one mapper and
+/// reducer pass runs, without escalation, fix round or needs_changes flag.
 class ReviewStep implements RunStep {
   /// Creates the step; [diffOf] overrides the sandbox diff,
   /// [changedFilesOf] the changed files of the final gate re-run (tests),
@@ -128,11 +170,17 @@ class ReviewStep implements RunStep {
   /// Blackboard key of the project to commit map recorded before the first review fix WP.
   static const String preFixCommitsKey = 'reviewPreFixCommits';
 
+  /// Key of the per-mapper coverage list (project, unit, fullFiles, surfaceUnits, estimatedTokens) in the review record and review.json.
+  static const String unitCoverageKey = 'unitCoverage';
+
   /// The human decision recorded by a review-only pass.
   static const String reviewOnlyDecision = 'review-only';
 
   /// Diff cap per project.
   static const int diffCapChars = 60000;
+
+  /// Diff cap of the whole project diff of a project with units (the per-unit cap applies after filtering).
+  static const int unitProjectDiffCapChars = 4000000;
 
   /// First index of follow-up work packages executed as fix WPs.
   static const int followUpIndexBase = 200;
@@ -167,6 +215,61 @@ class ReviewStep implements RunStep {
     for (final o in kReviewRedOptions)
       if (canFix || o.id != 'fix') o,
   ];
+
+  /// Splits a unified diff at its `diff --git` headers into project-relative path to block (the b-path, the a-path when no b-path exists); text before the first header is dropped.
+  static Map<String, String> splitDiffByFile(String diff) {
+    final out = <String, String>{};
+    final starts = RegExp(r'^diff --git ', multiLine: true).allMatches(diff).map((m) => m.start).toList();
+    for (var i = 0; i < starts.length; i++) {
+      final end = i + 1 < starts.length ? starts[i + 1] : diff.length;
+      final block = diff.substring(starts[i], end);
+      final nl = block.indexOf('\n');
+      final header = nl < 0 ? block : block.substring(0, nl);
+      final path = _diffHeaderPath(header);
+      if (path.isEmpty) continue;
+      out[path] = '${out[path] ?? ''}$block';
+    }
+    return out;
+  }
+
+  static String _diffHeaderPath(String header) {
+    final rest = header.substring('diff --git '.length).trim();
+    var idx = rest.lastIndexOf(' "b/');
+    if (idx < 0) idx = rest.lastIndexOf(' b/');
+    final a = idx >= 0 ? rest.substring(0, idx) : rest;
+    final b = idx >= 0 ? rest.substring(idx + 1) : '';
+    String strip(String s, String prefix) {
+      var t = s.trim();
+      if (t.length >= 2 && t.startsWith('"') && t.endsWith('"')) t = t.substring(1, t.length - 1);
+      if (t.startsWith(prefix)) t = t.substring(prefix.length);
+      return normalizeRelPath(t);
+    }
+
+    final bp = strip(b, 'b/');
+    if (bp.isNotEmpty && bp != 'dev/null') return bp;
+    return strip(a, 'a/');
+  }
+
+  /// The blocks of [blocks] whose path is in [paths], joined in diff order and capped at [maxChars].
+  static String unitDiff(Map<String, String> blocks, Iterable<String> paths, {int maxChars = diffCapChars}) {
+    final wanted = paths.map(normalizeRelPath).toSet();
+    final sb = StringBuffer();
+    for (final e in blocks.entries) {
+      if (wanted.contains(e.key)) sb.write(e.value);
+    }
+    final d = sb.toString();
+    return d.length > maxChars ? '${d.substring(0, maxChars)}\n[... diff truncated ...]' : d;
+  }
+
+  /// One review.md coverage line of a coverage entry: unit, files in full, surface-only units and estimated input tokens.
+  static String coverageLine(Map<String, Object?> entry) {
+    final full = [for (final f in _list(entry['fullFiles'])) '$f'];
+    final surface = [for (final s in _list(entry['surfaceUnits'])) '$s'];
+    final preview = full.isEmpty ? '' : ' (${full.take(3).join(', ')}${full.length > 3 ? ', …' : ''})';
+    return '- ${entry['project']}/${entry['unit']}: ${full.length} files in full$preview; '
+        'surface only: ${surface.isEmpty ? 'none' : surface.join(', ')}; '
+        'estimated input ~${entry['estimatedTokens']} tokens';
+  }
 
   /// Sizes one fix work package against the implement output [budget] from the
   /// sizes of [files]: a fitting package comes back unchanged as the only part;
@@ -377,6 +480,156 @@ class ReviewStep implements RunStep {
     return out;
   }
 
+  static int _estimate(String input, ContextSelection selection, double ratio) => estimateTextsTokens([
+    const ReviewMapPart().systemInstructions,
+    input,
+    for (final a in selection.attachments) a.toMarkerText(),
+    ...selection.contextSections,
+  ], charsPerToken: ratio);
+
+  /// Builds every mapper plan before any call: projects without units exactly as before, projects with units one
+  /// plan per touched unit; a unit overlap returns a failure note.
+  Future<({List<_MapperPlan> plans, String? failure})> _planMappers(
+    StepContext ctx,
+    WpSnapshot snap,
+    List<String> touched, {
+    required int budget,
+    required int reviewBudget,
+    required double ratio,
+    required _InputBuilder inputFor,
+  }) async {
+    final plans = <_MapperPlan>[];
+    final allProjects = [for (final p in ctx.bundle.workspace.projects) p.name];
+    for (final p in touched) {
+      ctx.cancel.throwIfCancelled();
+      final otherProjects = [
+        for (final n in allProjects)
+          if (n != p) n,
+      ];
+      final project = ctx.bundle.workspace.project(p);
+      if (project == null || !project.hasUnits) {
+        final selection = ContextSelector.forProject(snap.files, snap.map, p, budgetTokens: budget);
+        final input = inputFor(p, await _diff(ctx, p), selection, null, const <String>[]);
+        plans.add(
+          _MapperPlan(
+            project: p,
+            selection: selection,
+            input: input,
+            estimatedTokens: _estimate(input, selection, ratio),
+            fullPaths: selection.fullPaths,
+            surfaceUnits: otherProjects,
+          ),
+        );
+        continue;
+      }
+      final blocks = splitDiffByFile(await _projectDiff(ctx, p));
+      final changed = <String>{...blocks.keys, ...await _changedPaths(ctx, p)};
+      final prefix = '$p/';
+      final snapPaths = <String>{
+        for (final f in snap.files)
+          if (normalizeRelPath(f.path).startsWith(prefix)) normalizeRelPath(f.path).substring(prefix.length),
+      };
+      final membership = computeUnitMembership(project, {...snapPaths, ...changed});
+      if (membership.hasOverlaps) {
+        final lines = [for (final o in membership.overlaps) '${o.path} matches units ${o.first} and ${o.second}'];
+        return (plans: const <_MapperPlan>[], failure: 'review unit overlap: ${lines.join('; ')} (project $p)');
+      }
+      var units = [
+        for (final u in membership.unitNames)
+          if (changed.any((c) => membership.unitOf(c) == u)) u,
+      ];
+      if (units.isEmpty) {
+        units = [
+          for (final u in membership.unitNames)
+            if (membership.filesOf(u).isNotEmpty) u,
+        ];
+        ctx.emit(RunEventType.warning, {
+          'message': 'review: no changed file of $p could be assigned to a unit - every unit of $p is reviewed',
+          'project': p,
+        });
+      }
+      for (final u in units) {
+        final full = [for (final r in membership.filesOf(u)) '$prefix$r'];
+        final selection = ContextSelector.forUnit(
+          snap.files,
+          snap.map,
+          full,
+          unitName: u,
+          budgetTokens: reviewBudget,
+          charsPerToken: ratio,
+        );
+        final unitSurface = [
+          for (final o in membership.unitNames)
+            if (o != u && membership.filesOf(o).isNotEmpty) o,
+        ];
+        final diff = unitDiff(blocks, [
+          for (final c in changed)
+            if (membership.unitOf(c) == u) c,
+        ]);
+        final input = inputFor(p, diff, selection, u, unitSurface);
+        plans.add(
+          _MapperPlan(
+            project: p,
+            unit: u,
+            selection: selection,
+            input: input,
+            estimatedTokens: _estimate(input, selection, ratio),
+            fullPaths: selection.fullPaths,
+            surfaceUnits: [...unitSurface, ...otherProjects],
+          ),
+        );
+      }
+    }
+    return (plans: plans, failure: null);
+  }
+
+  /// Escalates the touched units above the review budget (never shrinking them) and returns the failed outcome.
+  Future<StepOutcome> _overBudget(StepContext ctx, List<_MapperPlan> over, int budget) async {
+    final note = 'review unit over budget: ${[for (final o in over) '${o.label} ~${o.estimatedTokens} > $budget'].join('; ')}';
+    ctx.emit(RunEventType.warning, {
+      'message': 'review: $note',
+      'budget': budget,
+      'units': [
+        for (final o in over) {'unit': o.label, 'estimatedTokens': o.estimatedTokens},
+      ],
+    });
+    if (!reviewOnly) {
+      final first = over.first;
+      final context = StringBuffer()
+        ..writeln('Touched units over the review budget of $budget estimated input tokens:');
+      for (final o in over) {
+        context.writeln('- ${o.label}: ~${o.estimatedTokens} tokens (${o.fullPaths.length} file(s) in full)');
+      }
+      context
+        ..writeln()
+        ..writeln(
+          'The review never shrinks a unit: every file of a touched unit is attached in full. Split the unit in '
+          'workspace.yaml (the units of the project) or raise reviewBudgetTokens in the run file (review step) or '
+          'in machine.yaml (limits), then resume the run.',
+        );
+      await ctx.escalate(
+        Escalation(
+          escalationClass: EscalationClass.other,
+          question:
+              'Review unit ${first.label} needs ~${first.estimatedTokens} estimated input tokens, more than the review '
+              'budget of $budget tokens${over.length > 1 ? ' (${over.length} units over budget)' : ''}. Split the unit '
+              'in workspace.yaml or raise reviewBudgetTokens in the run file or machine.yaml.',
+          context: context.toString(),
+          options: const [
+            EscalationOption(
+              id: 'stop',
+              label: 'Stop',
+              consequence: 'the review step fails; split the unit or raise the budget, then resume',
+            ),
+          ],
+          recommendation: 'stop',
+          signature: 'review_budget:${[for (final o in over) '${o.label}:${o.estimatedTokens}'].join(',')}:$budget',
+        ),
+      );
+    }
+    return StepOutcome.failed(note);
+  }
+
   Future<({_ReviewPass? pass, StepOutcome? failure})> _reviewOnce(
     StepContext ctx,
     WpExecutor executor,
@@ -399,44 +652,82 @@ class ReviewStep implements RunStep {
         ContextSelector.kDefaultBudgetTokens;
     final snap = executor.snapshot();
     final attachedAll = <String, int>{};
+    final limits = ctx.bundle.machine.limits;
+    final ratio = limits.charsPerToken;
+    final reviewBudget = resolveReviewBudgetTokens(
+      runValue: spec.reviewBudgetTokens,
+      machineValue: limits.reviewBudgetTokens,
+    );
+
+    String inputFor(String p, String diff, ContextSelection selection, String? unit, List<String> surfaceUnits) =>
+        ReviewMapPart.buildInput(
+          intent: ctx.bundle.run.intent,
+          project: p,
+          planOverview: overview,
+          diff: diff,
+          gateLines: _gateLines(finalGates, project: p),
+          contextExplanation: selection.explanation,
+          dossierSummary: dossier,
+          decisions: decisions,
+          coverDecisions: coverDecisions,
+          reReview: reReview,
+          unit: unit,
+          unitsInFull: unit == null ? const <String>[] : [unit],
+          surfaceUnits: surfaceUnits,
+        );
+
+    final planned = await _planMappers(
+      ctx,
+      snap,
+      touched,
+      budget: budget,
+      reviewBudget: reviewBudget,
+      ratio: ratio,
+      inputFor: inputFor,
+    );
+    final planFailure = planned.failure;
+    if (planFailure != null) {
+      ctx.emit(RunEventType.warning, {'message': 'review: $planFailure'});
+      return (pass: null, failure: StepOutcome.failed(planFailure));
+    }
+    final plans = planned.plans;
+    final over = [
+      for (final m in plans)
+        if (m.estimatedTokens > reviewBudget) m,
+    ];
+    if (over.isNotEmpty) return (pass: null, failure: await _overBudget(ctx, over, reviewBudget));
 
     final maps = <ReviewMapOutput>[];
-    for (final p in touched) {
+    for (final mapper in plans) {
       ctx.cancel.throwIfCancelled();
-      final selection = ContextSelector.forProject(snap.files, snap.map, p, budgetTokens: budget);
-      final input = ReviewMapPart.buildInput(
-        intent: ctx.bundle.run.intent,
-        project: p,
-        planOverview: overview,
-        diff: await _diff(ctx, p),
-        gateLines: _gateLines(finalGates, project: p),
-        contextExplanation: selection.explanation,
-        dossierSummary: dossier,
-        decisions: decisions,
-        coverDecisions: coverDecisions,
-        reReview: reReview,
-      );
+      final p = mapper.project;
+      final unit = mapper.unit;
+      final selection = mapper.selection;
       ReviewMapOutput out;
       try {
         final result = await ctx.stageRunner('review').execute(
           stage: 'review_map',
           part: const ReviewMapPart(),
-          input: input,
+          input: mapper.input,
           files: selection.attachments,
           contextSections: selection.contextSections,
           tags: {
             'project': p,
+            'unit': ?unit,
             'reviewRound': round,
             if (reReview != null) 'reReview': true,
             if (reviewOnly) kNoEscalateTag: true,
           },
         );
-        out = ReviewMapOutput.parse(result.json, project: p);
+        out = ReviewMapOutput.parse(result.json, project: p, unit: unit ?? '');
       } on RunCancelled {
         rethrow;
       } catch (error) {
         if (ctx.cancel.isCancelled) rethrow;
-        return (pass: null, failure: StepOutcome.failed('review mapper for $p failed: $error'));
+        return (
+          pass: null,
+          failure: StepOutcome.failed('review mapper for ${unit == null ? p : mapper.label} failed: $error'),
+        );
       }
       final counts = CitationValidator.lineCounts(selection.fullFiles);
       attachedAll.addAll(counts);
@@ -444,7 +735,14 @@ class ReviewStep implements RunStep {
       final contributions = ReviewDecisionContribution.validate(out.contributions, counts);
       CitationValidator.record(ctx, source: 'review', rejected: [
         for (final r in checked.rejected)
-          {'text': r.item.text, 'citation': r.citation, 'reason': r.reason, 'project': p, 'severity': r.item.severity},
+          {
+            'text': r.item.text,
+            'citation': r.citation,
+            'reason': r.reason,
+            'project': p,
+            'unit': ?unit,
+            'severity': r.item.severity,
+          },
         for (final r in contributions.rejected) {...r, 'project': p},
       ]);
       maps.add(
@@ -509,6 +807,7 @@ class ReviewStep implements RunStep {
         gatesRed: gatesRed,
         coverDecisions: coverDecisions,
         reReview: reReview,
+        unitCoverage: [for (final m in plans) m.toCoverageJson()],
       ),
       failure: null,
     );
@@ -1225,6 +1524,7 @@ class ReviewStep implements RunStep {
       'fixRoundReverted': loop.reverted,
       'fixRevertReason': loop.revertReason,
       'reReviewSkipped': loop.reReviewSkipped,
+      unitCoverageKey: pass.unitCoverage,
     };
     ctx.folder.writeJson('review.json', json);
     ctx.folder.writeText('review.md', _markdown(ctx, pass, loop, decision, spec.failOn));
@@ -1249,6 +1549,7 @@ class ReviewStep implements RunStep {
       'fixRoundReverted': loop.reverted,
       'fixRevertReason': loop.revertReason,
       'reReviewSkipped': loop.reReviewSkipped,
+      unitCoverageKey: pass.unitCoverage,
     };
     ctx.blackboard[reviewKey] = record;
     ctx.folder.writeArtifacts(ctx.blackboard);
@@ -1303,6 +1604,35 @@ class ReviewStep implements RunStep {
     }
   }
 
+  /// The whole diff of a project with units (uncapped override, large sandbox cap); '' when unavailable.
+  Future<String> _projectDiff(StepContext ctx, String project) async {
+    try {
+      final override = diffOf;
+      if (override != null) return await override(project);
+      final sandbox = ctx.services.maybe<WorkspaceSandbox>();
+      if (sandbox == null || !sandbox.isPrepared) return '';
+      return await sandbox.diff(project, maxChars: unitProjectDiffCapChars);
+    } on RunCancelled {
+      rethrow;
+    } catch (error) {
+      ctx.emit(RunEventType.warning, {'message': 'review: diff of $project failed: $error', 'project': project});
+      return '';
+    }
+  }
+
+  /// Project-relative changed files of [project] from the sandbox (empty without a prepared sandbox).
+  Future<List<String>> _changedPaths(StepContext ctx, String project) async {
+    final sandbox = ctx.services.maybe<WorkspaceSandbox>();
+    if (sandbox == null || !sandbox.isPrepared) return const <String>[];
+    try {
+      return [for (final c in await sandbox.changedFiles(project)) normalizeRelPath(c.path)];
+    } on RunCancelled {
+      rethrow;
+    } catch (_) {
+      return const <String>[];
+    }
+  }
+
   static PlanConfig? _plan(StepContext ctx) {
     final bundled = ctx.bundle.plan;
     if (bundled != null) return bundled;
@@ -1339,6 +1669,8 @@ class ReviewStep implements RunStep {
     return sb.toString();
   }
 
+  static String _mapLabel(ReviewMapOutput m) => m.unit.isEmpty ? m.project : '${m.project}/${m.unit}';
+
   static String _markdown(StepContext ctx, _ReviewPass pass, _Loop loop, String? decision, List<String> failOn) {
     final review = pass.review;
     final maps = pass.maps;
@@ -1349,7 +1681,7 @@ class ReviewStep implements RunStep {
       ..writeln('- Result: ${review.passed ? 'PASSED' : 'NOT PASSED'}')
       ..writeln('- Final gates: ${pass.gatesRed ? 'red' : 'no red gate'}')
       ..writeln('- Fails on: ${failOn.isEmpty ? '(no severity)' : failOn.join(', ')}; uncovered decisions always, partial ones count as major')
-      ..writeln('- Mappers: ${maps.map((m) => m.project).join(', ')}')
+      ..writeln('- Mappers: ${maps.map(_mapLabel).join(', ')}')
       ..writeln('- Fix rounds: ${loop.round} of ${loop.maxRounds}${loop.autoUsed ? ' (one answered by autoFix)' : ''}');
     if (loop.reverted) {
       sb.writeln(
@@ -1436,7 +1768,7 @@ class ReviewStep implements RunStep {
     for (final m in maps) {
       sb
         ..writeln()
-        ..writeln('### ${m.project}')
+        ..writeln(m.unit.isEmpty ? '### ${m.project}' : '### ${m.project} / unit ${m.unit}')
         ..writeln(m.summary.isEmpty ? '' : m.summary);
       if (m.findings.isEmpty) sb.writeln('- none');
       for (final f in m.findings) {
@@ -1522,6 +1854,14 @@ class ReviewStep implements RunStep {
     if (review.lessonCandidates.isEmpty) sb.writeln('none');
     for (final l in review.lessonCandidates) {
       sb.writeln('- $l');
+    }
+    if (pass.unitCoverage.isNotEmpty) {
+      sb
+        ..writeln()
+        ..writeln('## Coverage');
+      for (final e in pass.unitCoverage) {
+        sb.writeln(coverageLine(e));
+      }
     }
     return sb.toString();
   }
