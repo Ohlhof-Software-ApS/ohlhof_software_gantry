@@ -52,14 +52,26 @@ String _oneLine(String s, {int max = 300}) {
   return t.length <= max ? t : '${t.substring(0, max)}...';
 }
 
+typedef _UnitCoverage = ({
+  String project,
+  String unit,
+  int count,
+  List<String> files,
+  List<String> surface,
+  int tokens,
+});
+
 /// Builds REPORT.md: intent, outcome, decisions, steps, files, gates,
-/// findings, assumptions, escalations, manual tasks, the models-per-WP table
-/// (every attempt with route, outcome, cause and input tokens, plus non-WP
-/// fallback calls), cost (failed calls with reported usage priced), lessons,
-/// pointers.
+/// findings, review coverage, assumptions, escalations, manual tasks, the
+/// models-per-WP table (every attempt with route, outcome, cause and input
+/// tokens, plus non-WP fallback calls), cost (failed calls with reported
+/// usage priced), lessons, pointers.
 abstract final class ReportBuilder {
   /// Upper bound of the report size.
   static const int maxChars = 60000;
+
+  /// Max file paths listed per review coverage line before `+K more`.
+  static const int coverageMaxListedFiles = 10;
 
   static final RegExp _workspaceCitation = RegExp(r'(^|[\s,;(])[A-Za-z0-9_.-]+/[^\s,;:]+:\d+');
 
@@ -111,6 +123,64 @@ abstract final class ReportBuilder {
     final sb = StringBuffer()..writeln('Accepted findings (accepted by a human):');
     for (final f in findings) {
       sb.writeln('- ${_oneLine(f)}');
+    }
+    return sb.toString();
+  }
+
+  static _UnitCoverage _coverageEntry(Map<dynamic, dynamic> e) {
+    final rawFiles = e['fullFiles'] ?? e['filesInFull'] ?? e['files'];
+    var files = <String>[];
+    var count = 0;
+    if (rawFiles is List) {
+      files = [
+        for (final f in rawFiles)
+          if (_str(f).isNotEmpty) _str(f),
+      ];
+      count = files.length;
+    } else if (rawFiles is num) {
+      count = rawFiles.toInt();
+    }
+    final rawSurface = e['surfaceUnits'] ?? e['surface'];
+    final surface = [
+      for (final s in _list(rawSurface))
+        if (_str(s).isNotEmpty) _str(s),
+    ];
+    final tokens = _intOf(e['estimatedTokens']) ?? _intOf(e['estimatedInputTokens']) ?? 0;
+    return (
+      project: _str(e['project']),
+      unit: _str(e['unit']),
+      count: count,
+      files: files,
+      surface: surface,
+      tokens: tokens,
+    );
+  }
+
+  /// The review coverage lines per touched project and unit from the review record ('' when the record has none).
+  static String reviewCoverageSection(Map<String, Object?> blackboard) {
+    final record = blackboard[ReviewStep.reviewKey];
+    if (record is! Map) return '';
+    final raw = record[ReviewStep.unitCoverageKey];
+    if (raw is! List || raw.isEmpty) return '';
+    final entries = [
+      for (final e in raw)
+        if (e is Map) _coverageEntry(e),
+    ]..sort((a, b) {
+        final c = a.project.compareTo(b.project);
+        return c != 0 ? c : a.unit.compareTo(b.unit);
+      });
+    if (entries.isEmpty) return '';
+    final sb = StringBuffer()
+      ..writeln('### Review coverage')
+      ..writeln();
+    for (final e in entries) {
+      final shown = e.files.take(coverageMaxListedFiles).toList();
+      final more = e.files.length - shown.length;
+      final names = shown.isEmpty ? '' : ' (${shown.join(', ')}${more > 0 ? ', +$more more' : ''})';
+      sb.writeln(
+        '- ${e.project}/${e.unit}: ${e.count} files in full$names, '
+        'surface: ${e.surface.isEmpty ? 'none' : e.surface.join(', ')}, est. input ${e.tokens} tokens',
+      );
     }
     return sb.toString();
   }
@@ -600,6 +670,12 @@ abstract final class ReportBuilder {
       for (final f in other) {
         sb.writeln('- [${f['severity']}] ${f['text']}');
       }
+    }
+    final coverageSection = reviewCoverageSection(bb);
+    if (coverageSection.isNotEmpty) {
+      sb
+        ..writeln()
+        ..write(coverageSection);
     }
 
     // 6a. Assumptions
