@@ -14,6 +14,9 @@ const int kDefaultFullContextBudgetTokens = 300000;
 /// Default timeout of one command action in seconds.
 const int kDefaultCommandTimeoutSeconds = 300;
 
+/// Default summed cost in USD of one answer above which its tool rounds stop.
+const double kDefaultAnswerCostCapUsd = 10;
+
 /// Default write root folder names below the config root.
 const List<String> kDefaultWriteRootDirs = ['workspaces', 'room', 'stacks', 'tmp'];
 
@@ -42,7 +45,7 @@ String _absPath(String raw) {
   return p;
 }
 
-/// The room settings of `<config-root>/room/room.yaml`: write roots, deny patterns, docs budget, full context budget, command timeout and image capability overrides.
+/// The room settings of `<config-root>/room/room.yaml`: write roots, deny patterns, docs budget, full context budget, command timeout, image capability overrides, the answer cost cap (`answerCostCap`) and the daily cost cap (`dailyCostCap`).
 class RoomSettings {
   /// Creates settings; every value defaults to the decision defaults except [writeRoots].
   const RoomSettings({
@@ -52,6 +55,8 @@ class RoomSettings {
     this.fullContextBudget = kDefaultFullContextBudgetTokens,
     this.commandTimeout = const Duration(seconds: kDefaultCommandTimeoutSeconds),
     this.imageInput = const {},
+    this.answerCostCapUsd = kDefaultAnswerCostCapUsd,
+    this.dailyCostCapUsd,
   });
 
   /// The decision defaults for [configRoot]: write roots `configRoot/` plus each of `kDefaultWriteRootDirs`.
@@ -80,8 +85,19 @@ class RoomSettings {
   /// Image capability overrides keyed by route label (`providerId:model`) or bare provider id.
   final Map<String, bool> imageInput;
 
+  /// Summed cost in USD of one answer above which no further tool rounds run.
+  final double answerCostCapUsd;
+
+  /// Room voice spend in USD per server-local day at which new voice calls are refused; null means unset.
+  final double? dailyCostCapUsd;
+
   /// The settings file of [configRoot].
   static String filePath(String configRoot) => '${_absPath(configRoot)}/room/room.yaml';
+
+  static double? _cap(Object? raw) {
+    if (raw is num && raw.isFinite && raw > 0) return raw.toDouble();
+    return null;
+  }
 
   /// Loads `room/room.yaml` of [configRoot]; never throws, a missing file gives the defaults, problems land in [issues].
   static RoomSettings load(String configRoot, List<ValidationIssue> issues) {
@@ -201,6 +217,40 @@ class RoomSettings {
         }
       }
 
+      var answerCap = defaults.answerCostCapUsd;
+      final rawAnswerCap = map['answerCostCap'];
+      if (rawAnswerCap != null) {
+        final parsed = _cap(rawAnswerCap);
+        if (parsed != null) {
+          answerCap = parsed;
+        } else {
+          issues.add(
+            ValidationIssue.warning(
+              path,
+              'answerCostCap',
+              'must be a positive number of USD, got ${describeType(rawAnswerCap)} - using $kDefaultAnswerCostCapUsd',
+            ),
+          );
+        }
+      }
+
+      var dailyCap = defaults.dailyCostCapUsd;
+      final rawDailyCap = map['dailyCostCap'];
+      if (rawDailyCap != null) {
+        final parsed = _cap(rawDailyCap);
+        if (parsed != null) {
+          dailyCap = parsed;
+        } else {
+          issues.add(
+            ValidationIssue.warning(
+              path,
+              'dailyCostCap',
+              'must be a positive number of USD, got ${describeType(rawDailyCap)} - no daily cap',
+            ),
+          );
+        }
+      }
+
       return RoomSettings(
         writeRoots: writeRoots,
         denyPatterns: denyPatterns,
@@ -208,6 +258,8 @@ class RoomSettings {
         fullContextBudget: fullBudget,
         commandTimeout: timeout,
         imageInput: Map.unmodifiable(imageInput),
+        answerCostCapUsd: answerCap,
+        dailyCostCapUsd: dailyCap,
       );
     } catch (e) {
       issues.add(ValidationIssue.warning(path, '', 'room settings could not be read ($e) - using the defaults'));

@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'package:ohlhof_software_ai_core/providers.dart' show StructuredProvider;
 import 'package:ohlhof_software_ai_core/usage.dart' show PriceTable;
+import 'package:postgres/postgres.dart' show Sql;
 import 'package:shelf/shelf.dart' as shelf;
 import 'package:shelf/shelf_io.dart' as shelf_io;
 
@@ -25,6 +26,8 @@ import '../room/room_service.dart';
 import '../room/room_store.dart';
 import '../room/room_tools.dart';
 import '../room/run_readers.dart';
+import '../room/run_spend_reader.dart';
+import '../room/spend_service.dart';
 import '../room/voice_caller.dart';
 import '../room/voice_config.dart';
 import 'api_router.dart';
@@ -35,7 +38,7 @@ import 'supervisor.dart';
 /// The room store reason reported when the room is not enabled.
 const String kRoomDisabledReason = 'room disabled';
 
-/// How long voice call records are kept; older records are pruned at server start.
+/// How long the stored request body of a voice call record is kept; older records keep all metadata and lose only the request at server start.
 const Duration kCallRecordRetention = Duration(days: 30);
 
 /// The trimmed GANTRY_UI_DIR of [env], or null when unset or blank (no UI serving).
@@ -43,6 +46,47 @@ String? uiDirFromEnvironment(Map<String, String> env) {
   final v = (env['GANTRY_UI_DIR'] ?? '').trim();
   return v.isEmpty ? null : v;
 }
+
+/// Clears only the stored request body of call records created strictly before [olderThan] and keeps every metadata field (time, room, turn, voice, route, model, tokens, cost, duration, error); returns how many requests were cleared. PostgreSQL updates the rows in place; other stores re-save the old records without request (their ids change).
+Future<int> pruneCallRequests(RoomStore store, {required DateTime olderThan}) async {
+  final cutoff = olderThan.toUtc();
+  if (store is PostgresRoomStore) {
+    final result = await store.connection.execute(
+      Sql.named(
+        "update room_calls set request = '' where created < cast(@t as timestamptz) and request <> '' returning id",
+      ),
+      parameters: {'t': cutoff.toIso8601String()},
+    );
+    return result.length;
+  }
+  final old = [
+    for (final r in await store.listCallRecords())
+      if (r.created.toUtc().isBefore(cutoff)) r,
+  ];
+  if (old.isEmpty) return 0;
+  var withRequest = 0;
+  for (final r in old) {
+    final full = await store.callRecord(r.id);
+    if (full != null && full.request.isNotEmpty) withRequest++;
+  }
+  if (withRequest == 0) return 0;
+  await store.pruneCallRecords(olderThan: cutoff);
+  for (final r in old.reversed) {
+    await store.saveCallRecord(r.copyWith(id: 0, request: ''));
+  }
+  return withRequest;
+}
+
+/// The read_spend reader over [spend]: the inclusive local `yyyy-mm-dd` range is mapped exactly like GET /room/spend (from local midnight to the local midnight after `to`) and answered with the same totals JSON.
+SpendTotalsReader roomSpendReader(SpendService spend) =>
+    ({required String from, required String to, required String group}) {
+      DateTime day(String d, int plusDays) => DateTime(
+        int.parse(d.substring(0, 4)),
+        int.parse(d.substring(5, 7)),
+        int.parse(d.substring(8, 10)) + plusDays,
+      );
+      return spend.totalsJson(from: day(from, 0), to: day(to, 1), group: group);
+    };
 
 /// Immutable configuration of one in-process Gantry server (API plus optional commando room).
 class ServerConfig {
@@ -257,8 +301,8 @@ shelf.Middleware requestLogMiddleware(RoomDebugLog debugLog, {void Function(Stri
 /// Starts the Gantry API in this process and returns the running server; the /room/* routes (room store, RoomRouter)
 /// are built and mounted only when [roomEnabled] is true - the default false opens no `ROOM_DB_URL` connection and gives
 /// exactly the pre-room route set. With a connected store the general room and one room per workspace are seeded and
-/// call records older than `kCallRecordRetention` are pruned. With env `GANTRY_UI_DIR` set the built room UI is served
-/// from that directory at / (index.html fallback for unmatched GETs).
+/// call records older than `kCallRecordRetention` lose their stored request body (their metadata is kept). With env
+/// `GANTRY_UI_DIR` set the built room UI is served from that directory at / (index.html fallback for unmatched GETs).
 /// Never calls exit, never sets exitCode and never watches signals; a short token throws ArgumentError, a bad machine
 /// file StateError. One line per HTTP request is always written to stdout and the debug ring buffer; [logRequestLines]
 /// is kept for compatibility only. [log] receives startup notes such as boot recovery and missing voice docs (the
@@ -335,10 +379,11 @@ Future<StartedServer> startGantryServer(
         debugLog.add('room seed: failed, the server continues without seeding: $e');
       }
       try {
-        final pruned = await connected.pruneCallRecords(
+        final pruned = await pruneCallRequests(
+          connected,
           olderThan: DateTime.now().toUtc().subtract(kCallRecordRetention),
         );
-        final line = 'room call records pruned: $pruned';
+        final line = 'room call record requests pruned: $pruned';
         log?.call(line);
         debugLog.add(line);
       } catch (e) {
@@ -353,8 +398,9 @@ Future<StartedServer> startGantryServer(
     }
 
     RoomService? service;
+    SpendService? spend;
     if (connected != null) {
-      service = _buildRoomService(
+      final built = _buildRoomService(
         store: connected,
         configRoot: configRoot,
         home: home,
@@ -365,6 +411,8 @@ Future<StartedServer> startGantryServer(
         debugLog: debugLog,
         log: log,
       );
+      service = built.service;
+      spend = built.spend;
     } else {
       _checkVoiceDocsWithoutStore(
         configRoot: configRoot,
@@ -380,6 +428,7 @@ Future<StartedServer> startGantryServer(
       service: service,
       debugLog: debugLog,
       redactor: service?.redactor ?? RoomRedactor.fromEnvironment(env),
+      spend: spend,
     );
     roomHandler = room.handler;
   } else {
@@ -468,7 +517,7 @@ void _checkVoiceDocsWithoutStore({
   }
 }
 
-RoomService _buildRoomService({
+({RoomService service, SpendService spend}) _buildRoomService({
   required RoomStore store,
   required String configRoot,
   required String home,
@@ -487,11 +536,13 @@ RoomService _buildRoomService({
   final caller = VoiceCaller(config: voices, providers: built, machine: machine, roots: roots);
   _reportVoiceDocs(caller, debugLog, log);
   final prices = PriceTable.defaults().merge(machine.prices);
+  final spendReader = RunSpendReader(home: home, prices: prices);
+  final spend = SpendService(store: store, runs: spendReader, prices: prices);
   final redactor = RoomRedactor.fromEnvironment(environment);
   final denyPatterns = identical(settings.denyPatterns, kDefaultDenyPatterns)
       ? null
       : [for (final p in settings.denyPatterns) _escapeRegExp(p)];
-  return RoomService(
+  final service = RoomService(
     store: store,
     voices: voices,
     caller: caller,
@@ -502,7 +553,12 @@ RoomService _buildRoomService({
       invokeForRoom: roomVoiceInvokeFor(caller, debugLog: debugLog, prices: prices, store: store, redactor: redactor),
     ),
     recallTools: RecallTools(store, roots),
-    tools: RoomTools(roots: roots, runs: RunReaders(home: home), environment: environment),
+    tools: RoomTools(
+      roots: roots,
+      runs: RunReaders(home: home),
+      environment: environment,
+      spend: roomSpendReader(spend),
+    ),
     inbox: EscalationInbox(home: home, store: store),
     actions: RoomActions(
       store: store,
@@ -525,4 +581,5 @@ RoomService _buildRoomService({
       return settings.imageCapable(route, providerKind: machine.providers[route.providerId]?.kind ?? '');
     },
   );
+  return (service: service, spend: spend);
 }

@@ -15,6 +15,8 @@ import 'room_models.dart';
 import 'room_redactor.dart';
 import 'room_service.dart';
 import 'room_tools.dart';
+import 'spend.dart';
+import 'spend_service.dart';
 import 'voice_caller.dart';
 import 'voice_config.dart';
 
@@ -113,6 +115,19 @@ class _UsageTotals {
   };
 }
 
+/// The per-answer call totals of [records]: calls, tokens, the sum of the recorded known costs, unknown-cost calls and total duration.
+Map<String, Object?> answerCallTotalsJson(Iterable<RoomCallRecord> records) {
+  final t = _UsageTotals();
+  var durationMs = 0;
+  final seen = <int>{};
+  for (final r in records) {
+    if (r.id != 0 && !seen.add(r.id)) continue;
+    t.add(r);
+    durationMs += r.durationMs;
+  }
+  return {...t.toJson(), 'durationMs': durationMs};
+}
+
 /// The usage answer of [records]: per-call rows without request, totals per room and per UTC day (sorted) and the overall total; unknown costs are counted in `unknownCostCalls`, never summed.
 Map<String, Object?> callUsageJson(List<RoomCallRecord> records) {
   final rooms = <String, _UsageTotals>{};
@@ -152,8 +167,8 @@ Map<String, Object?> callUsageJson(List<RoomCallRecord> records) {
 
 /// The /room/* routes of the commando room, guarded by the existing ServerAuth; a null service answers 503 on store-backed routes.
 class RoomRouter {
-  /// Creates the router; [service] is null when the room store is unavailable, [debugLog] is the shared ring buffer (defaults to the service's one), [redactor] masks secrets in API responses (defaults to the service's one).
-  RoomRouter({required this.auth, required this.queue, this.service, this.debugLog, this.redactor}) {
+  /// Creates the router; [service] is null when the room store is unavailable, [debugLog] is the shared ring buffer (defaults to the service's one), [redactor] masks secrets in API responses (defaults to the service's one), [spend] serves the spend routes (defaults to a room-only service over the service's store).
+  RoomRouter({required this.auth, required this.queue, this.service, this.debugLog, this.redactor, this.spend}) {
     _router = _build();
   }
 
@@ -172,6 +187,11 @@ class RoomRouter {
   /// Redacts secret values in action and turn responses (null = the service's redactor, else none).
   final RoomRedactor? redactor;
 
+  /// The spend service of GET /room/spend and /room/spend/items (null = room-only spend over the service's store).
+  final SpendService? spend;
+
+  SpendService? _fallbackSpend;
+
   static final RoomRedactor _none = RoomRedactor.none();
 
   late final Router _router;
@@ -180,6 +200,9 @@ class RoomRouter {
   Handler get handler => _router.call;
 
   RoomRedactor get _r => redactor ?? service?.redactor ?? _none;
+
+  SpendService get _spend =>
+      spend ?? (_fallbackSpend ??= SpendService(store: service!.store, prices: service!.prices));
 
   Router _build() => Router()
     ..get('/room/health', _health)
@@ -196,6 +219,8 @@ class RoomRouter {
     ..get('/room/calls', _listCalls)
     ..get('/room/calls/<id>', _getCall)
     ..get('/room/usage', _usage)
+    ..get('/room/spend', _spendTotals)
+    ..get('/room/spend/items', _spendItems)
     ..get('/room/inbox', _inbox)
     ..post('/room/inbox/<escId>/draft', _draft)
     ..post('/room/inbox/<escId>/answer', _answer)
@@ -243,7 +268,41 @@ class RoomRouter {
     return p != null && p.month == int.parse(d.substring(5, 7)) && p.day == int.parse(d.substring(8, 10));
   }
 
-  Future<Map<String, Object?>> _turnJson(Turn t) async {
+  static DateTime _localDay(String d, int plusDays) => DateTime(
+    int.parse(d.substring(0, 4)),
+    int.parse(d.substring(5, 7)),
+    int.parse(d.substring(8, 10)) + plusDays,
+  );
+
+  static ({DateTime? from, DateTime? to, String? error}) _spendRange(Map<String, String> q) {
+    final rawFrom = _str(q['from']);
+    final rawTo = _str(q['to']);
+    DateTime? from;
+    DateTime? to;
+    if (rawFrom != null) {
+      if (!_isDay(rawFrom)) {
+        return (from: null, to: null, error: 'from must be yyyy-mm-dd (local date, e.g. from=2026-01-02)');
+      }
+      from = _localDay(rawFrom, 0);
+    }
+    if (rawTo != null) {
+      if (!_isDay(rawTo)) {
+        return (from: null, to: null, error: 'to must be yyyy-mm-dd (local date, inclusive, e.g. to=2026-01-31)');
+      }
+      to = _localDay(rawTo, 1);
+    }
+    return (from: from, to: to, error: null);
+  }
+
+  Future<int?> _precedingUserId(Turn answer) async {
+    final before = await service!.store.listTurns(answer.roomId, beforeId: answer.id, last: 50);
+    for (var j = before.length - 1; j >= 0; j--) {
+      if (before[j].role == TurnRole.user) return before[j].id;
+    }
+    return null;
+  }
+
+  Future<Map<String, Object?>> _turnJson(Turn t, {Map<String, Object?>? callTotals}) async {
     final trace = <Map<String, Object?>>[];
     final s = service;
     if (s != null && t.role == TurnRole.assistant && !t.isFailed) {
@@ -269,6 +328,7 @@ class RoomRouter {
       'error': t.error,
       'toolTrace': trace,
       'attachments': [for (final a in t.attachments) a.toJson()],
+      'callTotals': ?callTotals,
     };
   }
 
@@ -373,9 +433,32 @@ class RoomRouter {
       final s = service!;
       if (await s.room(roomId) == null) return _json(404, {'error': 'unknown room $roomId'});
       final turns = await s.turns(roomId, limit: _int(req.url.queryParameters['limit'], 50));
+      final byTurn = <int, List<RoomCallRecord>>{};
+      if (turns.any((t) => t.role == TurnRole.assistant)) {
+        for (final r in await s.store.listCallRecords(roomId: roomId)) {
+          final id = r.turnId;
+          if (id != null) byTurn.putIfAbsent(id, () => <RoomCallRecord>[]).add(r);
+        }
+      }
       final out = <Map<String, Object?>>[];
-      for (final t in turns) {
-        out.add(await _turnJson(t));
+      for (var i = 0; i < turns.length; i++) {
+        final t = turns[i];
+        Map<String, Object?>? totals;
+        if (t.role == TurnRole.assistant) {
+          int? userId;
+          for (var j = i - 1; j >= 0; j--) {
+            if (turns[j].role == TurnRole.user) {
+              userId = turns[j].id;
+              break;
+            }
+          }
+          userId ??= await _precedingUserId(t);
+          totals = answerCallTotalsJson([
+            ...?byTurn[t.id],
+            if (userId != null) ...?byTurn[userId],
+          ]);
+        }
+        out.add(await _turnJson(t, callTotals: totals));
       }
       return _safe(200, {'turns': out});
     });
@@ -444,9 +527,18 @@ class RoomRouter {
     final id = int.tryParse(turnId);
     if (id == null) return _json(404, {'error': 'unknown turn $turnId'});
     return _guard(() async {
-      final t = await service!.recall(id);
+      final s = service!;
+      final t = await s.recall(id);
       if (t == null) return _json(404, {'error': 'unknown turn $turnId'});
-      return _safe(200, {'turn': await _turnJson(t)});
+      Map<String, Object?>? totals;
+      if (t.role == TurnRole.assistant) {
+        final userId = await _precedingUserId(t);
+        totals = answerCallTotalsJson([
+          ...await s.store.listCallRecords(turnId: t.id),
+          if (userId != null) ...await s.store.listCallRecords(turnId: userId),
+        ]);
+      }
+      return _safe(200, {'turn': await _turnJson(t, callTotals: totals)});
     });
   }
 
@@ -536,6 +628,49 @@ class RoomRouter {
       ];
       return _safe(200, callUsageJson(records));
     });
+  }
+
+  Future<Response> _spendTotals(Request req) async {
+    final g = _gate(req);
+    if (g != null) return g;
+    final q = req.url.queryParameters;
+    final range = _spendRange(q);
+    if (range.error != null) return _json(400, {'error': range.error});
+    final group = (_str(q['group']) ?? 'day').toLowerCase();
+    if (SpendGroup.tryParse(group) == null) {
+      return _json(400, {'error': 'group must be day, week or month, got "$group"'});
+    }
+    return _guard(
+      () async => _safe(200, await _spend.totalsJson(from: range.from, to: range.to, group: group)),
+    );
+  }
+
+  Future<Response> _spendItems(Request req) async {
+    final g = _gate(req);
+    if (g != null) return g;
+    final q = req.url.queryParameters;
+    final range = _spendRange(q);
+    if (range.error != null) return _json(400, {'error': range.error});
+    var offset = 0;
+    final rawOffset = _str(q['offset']);
+    if (rawOffset != null) {
+      final p = int.tryParse(rawOffset);
+      if (p == null) return _json(400, {'error': 'offset must be an integer, got "$rawOffset"'});
+      offset = p < 0 ? 0 : p;
+    }
+    var limit = 50;
+    final rawLimit = _str(q['limit']);
+    if (rawLimit != null) {
+      final p = int.tryParse(rawLimit);
+      if (p == null) return _json(400, {'error': 'limit must be an integer, got "$rawLimit"'});
+      limit = p < 1 ? 1 : (p > 500 ? 500 : p);
+    }
+    return _guard(
+      () async => _safe(
+        200,
+        await _spend.itemsJson(from: range.from, to: range.to, offset: offset, limit: limit),
+      ),
+    );
   }
 
   Future<Response> _inbox(Request req) async {
