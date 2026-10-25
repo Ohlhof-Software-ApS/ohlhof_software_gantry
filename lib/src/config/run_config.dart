@@ -345,6 +345,9 @@ final class ReviewSpec extends StepSpec {
   /// Fix rounds a red review may offer (0 disables the fix option).
   final int fixRounds;
 
+  /// Estimated input budget of one review mapper call from the run file (null = not set; the machine value or the default applies).
+  final int? reviewBudgetTokens;
+
   /// Creates a review step.
   const ReviewSpec(
     super.index, {
@@ -352,6 +355,7 @@ final class ReviewSpec extends StepSpec {
     this.autoFix = false,
     this.failOn = kDefaultReviewFailOn,
     this.fixRounds = 1,
+    this.reviewBudgetTokens,
   });
 
   /// True when an open finding of [severity] makes the review red.
@@ -719,7 +723,7 @@ class RunConfig {
   }
 
   static ReviewSpec _review(int i, FieldReader r) {
-    r.warnUnknownKeys(const ['mode', 'autoFix', 'failOn', 'fixRounds']);
+    r.warnUnknownKeys(const ['mode', 'autoFix', 'failOn', 'fixRounds', 'reviewBudgetTokens']);
     var failOn = kDefaultReviewFailOn;
     if (r.has('failOn')) {
       final raw = r.stringList('failOn');
@@ -746,6 +750,7 @@ class RunConfig {
       autoFix: r.boolOr('autoFix', false),
       failOn: failOn,
       fixRounds: r.intOr('fixRounds', 1, min: 0),
+      reviewBudgetTokens: r.integer('reviewBudgetTokens', min: 1),
     );
   }
 

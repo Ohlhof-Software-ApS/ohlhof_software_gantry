@@ -172,7 +172,8 @@
           "items": {"enum": ["blocker", "major", "minor"]},
           "description": "Severities whose open findings make the review red (default [blocker, major])."
         },
-        "fixRounds": {"type": "integer", "minimum": 0, "description": "Fix rounds a red review may offer (default 1, 0 disables the fix option)."}
+        "fixRounds": {"type": "integer", "minimum": 0, "description": "Fix rounds a red review may offer (default 1, 0 disables the fix option)."},
+        "reviewBudgetTokens": {"type": "integer", "minimum": 1, "description": "Estimated input budget of one review mapper call (one touched unit); overrides machine.yaml limits.reviewBudgetTokens (default 700000). A touched unit above it escalates instead of being shrunk."}
       }
     },
     "report": {"type": ["object", "null"], "additionalProperties": false, "properties": {}}

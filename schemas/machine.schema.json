@@ -101,7 +101,9 @@
       "properties": {
         "maxConcurrentRuns": {"type": "integer", "minimum": 1},
         "maxRunWallTime": {"$ref": "#/$defs/duration"},
-        "commandTimeout": {"$ref": "#/$defs/duration"}
+        "commandTimeout": {"$ref": "#/$defs/duration"},
+        "charsPerToken": {"type": "number", "exclusiveMinimum": 0, "default": 2.2, "description": "Characters per token of request estimates (measured 10-23: 2,447,503 chars counted as 1,024,444 tokens)."},
+        "reviewBudgetTokens": {"type": "integer", "minimum": 1, "default": 700000, "description": "Estimated input budget of one review mapper call (one touched unit); the run file review.reviewBudgetTokens overrides it."}
       }
     },
     "mail": {
@@ -129,6 +131,7 @@
       "additionalProperties": false,
       "properties": {
         "maxOutputTokens": {"type": "integer", "minimum": 1, "description": "Output cap of the model including reasoning; budgets above it are clamped with a warning."},
+        "inputLimitTokens": {"type": "integer", "minimum": 1, "default": 1000000, "description": "Input limit of the route in tokens; a request estimated above it is refused before it is sent."},
         "budgets": {
           "type": "object",
           "description": "Per-role planned output tokens (reasoning included). Missing roles use the built-ins: investigate 16000, derive_skeleton 8000, derive_details 8000, implement 20000, triage 12000, review 12000.",

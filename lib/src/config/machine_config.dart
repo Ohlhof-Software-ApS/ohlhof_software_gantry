@@ -1,6 +1,7 @@
 import 'package:ohlhof_software_ai_core/providers.dart' show kProviderKinds;
 import 'package:ohlhof_software_ai_core/usage.dart';
 
+import '../context/token_estimate.dart';
 import 'model_profile.dart';
 import 'validation.dart';
 
@@ -159,22 +160,48 @@ class MachineLimits {
   /// Default timeout of one shell command.
   final Duration commandTimeout;
 
+  /// Characters per token of request estimates (default 2.2).
+  final double charsPerToken;
+
+  /// Estimated input budget of one review mapper call (default 700000; the run file overrides it).
+  final int reviewBudgetTokens;
+
   /// Creates limits.
   const MachineLimits({
     this.maxConcurrentRuns = 2,
     this.maxRunWallTime = const Duration(hours: 6),
     this.commandTimeout = const Duration(minutes: 20),
+    this.charsPerToken = kDefaultCharsPerToken,
+    this.reviewBudgetTokens = kDefaultReviewBudgetTokens,
   });
 
   /// Parses `limits` (defaults when [r] is null).
   static MachineLimits fromReader(FieldReader? r) {
     if (r == null) return const MachineLimits();
-    r.warnUnknownKeys(const ['maxConcurrentRuns', 'maxRunWallTime', 'commandTimeout']);
+    r.warnUnknownKeys(const [
+      'maxConcurrentRuns',
+      'maxRunWallTime',
+      'commandTimeout',
+      'charsPerToken',
+      'reviewBudgetTokens',
+    ]);
     return MachineLimits(
       maxConcurrentRuns: r.intOr('maxConcurrentRuns', 2, min: 1),
       maxRunWallTime: r.durationOr('maxRunWallTime', const Duration(hours: 6)),
       commandTimeout: r.durationOr('commandTimeout', const Duration(minutes: 20)),
+      charsPerToken: _charsPerToken(r),
+      reviewBudgetTokens: r.intOr('reviewBudgetTokens', kDefaultReviewBudgetTokens, min: 1),
     );
+  }
+
+  static double _charsPerToken(FieldReader r) {
+    final value = r.number('charsPerToken');
+    if (value == null) return kDefaultCharsPerToken;
+    if (!value.isFinite || value <= 0) {
+      r.error('charsPerToken', 'must be a positive number of characters per token, got $value');
+      return kDefaultCharsPerToken;
+    }
+    return value;
   }
 }
 
@@ -288,6 +315,9 @@ class MachineConfig {
     final provider = (idx < 0 ? r : r.substring(0, idx)).trim();
     return models[provider] ?? ModelProfile.builtIn;
   }
+
+  /// The input limit in tokens of [route] (`providerId:model`), resolved like [profileFor] (default 1000000).
+  int inputLimitFor(String route) => profileFor(route).effectiveInputLimitTokens;
 
   /// Parses `machine.yaml`; null when unusable (issues recorded).
   static MachineConfig? fromMap(Map<String, dynamic> map, String file, List<ValidationIssue> issues) {

@@ -1,5 +1,6 @@
 import 'package:ohlhof_software_ai_core/providers.dart' show OpenAiCompatibleProvider, StreamWatchdog;
 
+import '../context/token_estimate.dart';
 import 'validation.dart';
 
 /// Roles that have their own output budget (output tokens including reasoning).
@@ -89,7 +90,7 @@ class WatchdogProfile {
   }
 }
 
-/// The per-model settings of `machine.yaml` `models`: output fuse, per-role budgets, watchdog and extraBody.
+/// The per-model settings of `machine.yaml` `models`: output fuse, per-role budgets, watchdog, extraBody and input limit.
 class ModelProfile {
   /// Creates a profile; [key] is '' for the built-in profile.
   const ModelProfile({
@@ -98,6 +99,7 @@ class ModelProfile {
     this.budgets = const {},
     this.watchdog,
     this.extraBody = const {},
+    this.inputLimitTokens,
   });
 
   /// The profile used when neither the exact route nor the provider has one.
@@ -118,8 +120,14 @@ class ModelProfile {
   /// Extra request parameters by role or `default` (merged only by the openai_compatible provider).
   final Map<String, Map<String, Object?>> extraBody;
 
+  /// The input limit of the route in tokens (null = not set, the default applies).
+  final int? inputLimitTokens;
+
   /// True for the built-in profile.
   bool get isBuiltIn => key.isEmpty;
+
+  /// The input limit of the route: [inputLimitTokens] or the default of 1000000 tokens.
+  int get effectiveInputLimitTokens => inputLimitTokens ?? kDefaultInputLimitTokens;
 
   /// The output budget of [role]: the explicit entry, else the built-in default (an unknown role uses the implement default), never above [maxOutputTokens].
   int budgetFor(String role) {
@@ -151,8 +159,9 @@ class ModelProfile {
     final map = asStringMap(value, file, keyPath, issues, expected: 'a map {maxOutputTokens, budgets, watchdog, extraBody}');
     if (map == null) return null;
     final r = FieldReader(map, file, keyPath, issues);
-    r.warnUnknownKeys(const ['maxOutputTokens', 'budgets', 'watchdog', 'extraBody']);
+    r.warnUnknownKeys(const ['maxOutputTokens', 'budgets', 'watchdog', 'extraBody', 'inputLimitTokens']);
     final max = r.integer('maxOutputTokens', min: 1);
+    final inputLimit = r.integer('inputLimitTokens', min: 1);
 
     final budgets = <String, int>{};
     final br = r.child('budgets');
@@ -206,6 +215,7 @@ class ModelProfile {
       budgets: Map.unmodifiable(budgets),
       watchdog: watchdog,
       extraBody: Map.unmodifiable(extra),
+      inputLimitTokens: inputLimit,
     );
   }
 }
