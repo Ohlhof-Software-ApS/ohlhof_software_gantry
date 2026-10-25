@@ -420,3 +420,17 @@ cd ~/gantry-home/runs/<runId> && jq -r '.workPackages[] | "\(.index) \(.title)\n
 25. Recommendations can be locally clean yet defeat the run's purpose: state the purpose in the intent and check answers against unwritten values.
 26. Single-run variance is large (first review ±3 decisions per model; reviewer ±1): rank models with n≥2.
 27. Never pipe `validate` through `tail`; never regex model ids; no empty globs in zsh `&&` chains.
+
+## Review units and size limits (since 10-25)
+- workspace.yaml projects may declare `units: [{name, paths}]` (repo-relative globs).
+  Files in no declared unit belong to the implicit unit `rest`; overlaps are errors.
+- Review maps each touched unit with every file in full; other units and projects appear
+  as surface. A unit over reviewBudgetTokens (default 700000) escalates; nothing is shrunk.
+- Token estimates use 2.2 chars/token (calibrated 10-23: 1,030,187 estimated vs 1,024,444
+  counted). Real mapper input is ~13-17% below the estimate (surface compresses better).
+- Preflight refuses any call estimated over the route's input limit (default 1,000,000).
+- `gantry doctor --workspace <ws> --units` shows per-unit sizes (a floor: without surface,
+  diff and prompt).
+- `changedFiles` diffs the working tree against base and adds untracked files, so an
+  uncommitted pubspec.lock counts as touched. Gantry declares a `manifests` unit for it.
+- `gantry resume <runId>` re-reads workspace.yaml.
