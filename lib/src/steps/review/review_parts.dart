@@ -21,6 +21,19 @@ const List<String> kReviewTriggerKinds = ['reachable', 'hypothetical'];
 /// Statuses of a prior follow-up in a re-review.
 const List<String> kFollowUpStatuses = ['closed', 'open'];
 
+/// Prefix of a unit mapper assumption about code it only saw as surface (unverified, never a fact).
+const String kUnverifiedSurfacePrefix = '[unverified: surface only]';
+
+/// The unit mapper instruction: findings that depend on surface-only code are listed as unverified assumptions instead of guessed.
+const String kReviewSurfaceOnlyInstruction =
+    'Surface-only rule: the code of the units seen only as surface and of the other projects is visible to you only as '
+    'signatures in the SURFACE MAP. When a finding depends on code you only see as surface, do not guess and do not raise '
+    'it as a finding. Instead list it in assumptionsAboutOtherModules, prefixed with $kUnverifiedSurfacePrefix, naming the '
+    'unit or file you would need attached in full to verify it.';
+
+/// The heading of the reducer block that lists the units reviewed separately and how to judge their seams.
+const String kReviewUnitSeamsHeading = 'UNIT SEAMS';
+
 String _s(Object? v) => v == null || v is Map || v is List ? '' : '$v'.trim();
 
 List<String> _strings(Object? raw) => [
@@ -322,9 +335,9 @@ class ReviewDecisionContribution {
   }
 }
 
-/// The output of one review mapper (one project).
+/// The output of one review mapper (one project, or one unit of a project with declared units).
 class ReviewMapOutput {
-  /// Creates an output.
+  /// Creates an output; [unit] is '' for a project without declared units.
   const ReviewMapOutput({
     required this.project,
     this.findings = const [],
@@ -332,10 +345,11 @@ class ReviewMapOutput {
     this.summary = '',
     this.rejectedCount = 0,
     this.contributions = const [],
+    this.unit = '',
   });
 
-  /// Parses the mapper JSON for [project].
-  static ReviewMapOutput parse(Map<String, dynamic> json, {required String project}) {
+  /// Parses the mapper JSON for [project] (and [unit] when the mapper reviewed one unit).
+  static ReviewMapOutput parse(Map<String, dynamic> json, {required String project, String unit = ''}) {
     final raw = json['findings'];
     return ReviewMapOutput(
       project: project,
@@ -348,11 +362,15 @@ class ReviewMapOutput {
       assumptions: _strings(json['assumptionsAboutOtherModules']),
       summary: (json['summary'] ?? '').toString().trim(),
       contributions: ReviewDecisionContribution.parseList(json['decisionContributions']),
+      unit: unit,
     );
   }
 
   /// The reviewed project.
   final String project;
+
+  /// The reviewed unit, '' for a project without declared units.
+  final String unit;
 
   /// Findings (validated once [withFindings] was applied).
   final List<ReviewFinding> findings;
@@ -377,6 +395,7 @@ class ReviewMapOutput {
     summary: summary,
     rejectedCount: rejectedCount,
     contributions: contributions,
+    unit: unit,
   );
 
   /// A copy with the validated [kept] decision contributions.
@@ -387,11 +406,13 @@ class ReviewMapOutput {
     summary: summary,
     rejectedCount: rejectedCount,
     contributions: kept,
+    unit: unit,
   );
 
-  /// JSON representation.
+  /// JSON representation; `unit` only appears for a unit review.
   Map<String, Object?> toJson() => {
     'project': project,
+    if (unit.isNotEmpty) 'unit': unit,
     'findings': [for (final f in findings) f.toJson()],
     'assumptionsAboutOtherModules': assumptions,
     'decisionContributions': [for (final c in contributions) c.toJson()],
@@ -399,10 +420,10 @@ class ReviewMapOutput {
     'rejectedCount': rejectedCount,
   };
 
-  /// The block the reducer sees for this project.
+  /// The block the reducer sees for this project (or unit).
   String toMarkdown() {
     final sb = StringBuffer()
-      ..writeln('## Project: $project')
+      ..writeln(unit.isEmpty ? '## Project: $project' : '## Project: $project / unit $unit')
       ..writeln('Summary: ${summary.isEmpty ? '(none)' : summary}')
       ..writeln('Findings (citations validated by Gantry; $rejectedCount rejected and dropped):');
     if (findings.isEmpty) sb.writeln('- (none)');
@@ -894,7 +915,7 @@ ReviewVerdict computeReReviewVerdict({
   return ReviewVerdict(passed: reasons.isEmpty, reasons: List.unmodifiable(reasons));
 }
 
-/// Stage `review_map`: one project in full -> cited findings + assumptions.
+/// Stage `review_map`: one project (or one unit of it) in full -> cited findings + assumptions.
 class ReviewMapPart implements StructuredCallPart {
   /// Creates the part.
   const ReviewMapPart();
@@ -962,7 +983,10 @@ class ReviewMapPart implements StructuredCallPart {
   /// The mapper input; the project files and the surface travel separately,
   /// [decisions] become the binding-decisions block after the intent,
   /// [coverDecisions] the decisions the mapper reports contributions for and
-  /// [reReview] the re-review block after a fix round.
+  /// [reReview] the re-review block after a fix round. With [unit] set the
+  /// header names the unit, [unitsInFull] (default: the unit) and
+  /// [surfaceUnits] are stated and the surface-only instruction is added;
+  /// without it the text is exactly the project review text.
   static String buildInput({
     required String intent,
     required String project,
@@ -975,10 +999,39 @@ class ReviewMapPart implements StructuredCallPart {
     List<RunDecision> decisions = const [],
     List<RunDecision> coverDecisions = const [],
     ReReviewContext? reReview,
+    String? unit,
+    List<String> unitsInFull = const [],
+    List<String> surfaceUnits = const [],
   }) {
-    final sb = StringBuffer()
-      ..writeln('### REVIEW MAP — project $project ###')
-      ..writeln('You review ONLY this project. Every file of it is attached in full; other projects appear only in the SURFACE MAP.')
+    final sb = StringBuffer();
+    final unitName = unit?.trim() ?? '';
+    if (unitName.isEmpty) {
+      sb
+        ..writeln('### REVIEW MAP — project $project ###')
+        ..writeln('You review ONLY this project. Every file of it is attached in full; other projects appear only in the SURFACE MAP.');
+    } else {
+      final full = [
+        for (final u in unitsInFull.isEmpty ? [unitName] : unitsInFull)
+          if (u.trim().isNotEmpty) u.trim(),
+      ];
+      final surface = [
+        for (final u in surfaceUnits)
+          if (u.trim().isNotEmpty) u.trim(),
+      ];
+      sb
+        ..writeln('### REVIEW MAP — project $project, unit $unitName ###')
+        ..writeln('You review ONLY unit $unitName of project $project.')
+        ..writeln(
+          'Units attached in full: ${full.map((u) => 'unit $u').join(', ')}. Every file of these units is attached in full - '
+          '${full.map((u) => 'unit $u attached in full').join(', ')}.',
+        )
+        ..writeln(
+          'Units of this project seen only as surface (SURFACE MAP): ${surface.isEmpty ? 'none' : surface.join(', ')}. '
+          'Other projects appear only in the SURFACE MAP.',
+        )
+        ..writeln(kReviewSurfaceOnlyInstruction);
+    }
+    sb
       ..writeln('### END ###')
       ..writeln()
       ..writeln('### MY FOCUS FOR THIS REVIEW (highest priority) ###')
@@ -1372,7 +1425,8 @@ class ReviewReducePart implements StructuredCallPart {
 
   /// The reducer input (no code); [decisions] become the binding-decisions
   /// block right after the intent, [coverDecisions] the decisions the
-  /// coverage table must list and [reReview] the re-review block.
+  /// coverage table must list and [reReview] the re-review block. Maps with a
+  /// unit add the UNIT SEAMS block, judged like seams between projects.
   static String buildInput({
     required String intent,
     required List<ReviewMapOutput> maps,
@@ -1384,6 +1438,10 @@ class ReviewReducePart implements StructuredCallPart {
     List<RunDecision> coverDecisions = const [],
     ReReviewContext? reReview,
   }) {
+    final unitMaps = [
+      for (final m in maps)
+        if (m.unit.isNotEmpty) m,
+    ];
     final sb = StringBuffer()
       ..writeln('### REVIEW REDUCE ###')
       ..writeln('${maps.length} mapper output(s) follow; no code is attached - judge from their evidence.')
@@ -1408,9 +1466,42 @@ class ReviewReducePart implements StructuredCallPart {
       ..writeln()
       ..writeln('### WORKSPACE SEAMS ###')
       ..writeln(seams.trim().isEmpty ? '(none declared)' : seams.trim())
-      ..writeln('### END WORKSPACE SEAMS ###')
+      ..writeln('### END WORKSPACE SEAMS ###');
+    if (unitMaps.isNotEmpty) {
+      final byProject = <String, List<String>>{};
+      for (final m in unitMaps) {
+        final units = byProject.putIfAbsent(m.project, () => <String>[]);
+        if (!units.contains(m.unit)) units.add(m.unit);
+      }
+      sb
+        ..writeln()
+        ..writeln('### $kReviewUnitSeamsHeading ###');
+      for (final e in byProject.entries) {
+        sb.writeln('- ${e.key}: units reviewed separately: ${e.value.join(', ')}');
+      }
+      sb
+        ..writeln(
+          'Each unit mapper saw only its own unit in full; the other units of the project and the other projects '
+          'appeared to it only as surface.',
+        )
+        ..writeln(
+          'Judge the seams between units exactly like seams between projects: cross-check each unit mapper\'s '
+          'assumptions against the other units\' mappers.',
+        )
+        ..writeln('A contradiction is a seamConflict naming both units as project/unit.')
+        ..writeln(
+          'Assumptions prefixed $kUnverifiedSurfacePrefix about a unit no mapper reviewed in full are unverified. '
+          'List them in the verdict and do not treat them as facts.',
+        )
+        ..writeln('### END $kReviewUnitSeamsHeading ###');
+    }
+    sb
       ..writeln()
-      ..writeln('### MAPPER OUTPUTS (one per touched project) ###');
+      ..writeln(
+        unitMaps.isEmpty
+            ? '### MAPPER OUTPUTS (one per touched project) ###'
+            : '### MAPPER OUTPUTS (one per touched project and unit) ###',
+      );
     if (maps.isEmpty) sb.writeln('(no mapper output - the review cannot pass)');
     for (final m in maps) {
       sb
