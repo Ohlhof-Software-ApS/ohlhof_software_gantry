@@ -11,6 +11,7 @@ import 'package:ohlhof_software_ai_core/usage.dart' show CallUsage, PriceTable;
 import '../config/machine_config.dart';
 import '../config/model_profile.dart' show ModelProfile, kBudgetRoles;
 import '../config/run_config.dart';
+import '../context/token_estimate.dart';
 import '../events/redaction.dart';
 import '../events/run_event.dart';
 import '../events/run_folder.dart';
@@ -61,6 +62,9 @@ const String kFallbackTag = 'fallback';
 
 /// The summary that starts the call_failure question when every route of a WP's chain failed.
 const String kAllRoutesFailedSummary = 'all routes failed: likely a scoping problem (WP too large or under-specified)';
+
+/// The detailsCode of a call refused by the preflight because its estimated input exceeds the route limit.
+const String kRequestTooLargeCode = 'REQUEST_TOO_LARGE';
 
 /// [text] cut to [maxChars] with a truncation note.
 String capText(String text, int maxChars) =>
@@ -375,9 +379,9 @@ class FixedRoleResolver implements StageConfigResolver {
       inner.configFor(role, profileRole: profileRoleFor(stage), wp: wp, route: callRoute);
 }
 
-/// Size metadata of one request, recorded when the call fails.
+/// Size metadata of one request, recorded when the call fails (and estimated before every call).
 class CallRequestMeta {
-  /// Creates the metadata.
+  /// Creates the metadata; [estimatedInputTokens] and [inputLimitTokens] are only set by the preflight.
   const CallRequestMeta({
     required this.schemaName,
     required this.systemChars,
@@ -387,6 +391,8 @@ class CallRequestMeta {
     this.sectionCount = 0,
     this.sectionChars = 0,
     this.imageCount = 0,
+    this.estimatedInputTokens,
+    this.inputLimitTokens,
   });
 
   /// The metadata of a request built from these call arguments.
@@ -441,8 +447,34 @@ class CallRequestMeta {
   /// Context images.
   final int imageCount;
 
+  /// The preflight input token estimate carried into the record (null when not set).
+  final int? estimatedInputTokens;
+
+  /// The route input limit carried into the record (null when not set).
+  final int? inputLimitTokens;
+
   /// Chars of the user turn: input, files and sections.
   int get userChars => inputChars + fileChars + sectionChars;
+
+  /// Chars of the whole request: system instructions plus the user turn.
+  int get totalChars => systemChars + userChars;
+
+  /// Estimated input tokens of the whole request at [charsPerToken] (rounded up).
+  int inputTokensEstimate(double charsPerToken) => estimateTokensForChars(totalChars, charsPerToken: charsPerToken);
+
+  /// A copy carrying the preflight [estimate] and, when known, the route [limit].
+  CallRequestMeta withEstimate(int estimate, {int? limit}) => CallRequestMeta(
+    schemaName: schemaName,
+    systemChars: systemChars,
+    inputChars: inputChars,
+    fileCount: fileCount,
+    fileChars: fileChars,
+    sectionCount: sectionCount,
+    sectionChars: sectionChars,
+    imageCount: imageCount,
+    estimatedInputTokens: estimate,
+    inputLimitTokens: limit ?? inputLimitTokens,
+  );
 
   /// Rough token estimate of [chars] (chars / 4, rounded up).
   static int estimateTokens(int chars) => (chars + 3) ~/ 4;
@@ -461,7 +493,29 @@ class CallRequestMeta {
     'sectionChars': sectionChars,
     'imageCount': imageCount,
     'maxOutputTokens': maxOutputTokens,
+    if (estimatedInputTokens != null) 'inputTokensEstimate': estimatedInputTokens,
+    if (inputLimitTokens != null) 'inputLimitTokens': inputLimitTokens,
   };
+}
+
+/// Thrown (and recorded) by the preflight when a request's estimated input exceeds the input limit of its route; the provider receives nothing.
+class RequestTooLargeException extends AiApiException {
+  /// Creates the refusal with message `request too large: estimate > limit`.
+  RequestTooLargeException({required this.estimateTokens, required this.limitTokens})
+    : super(
+        0,
+        'request too large: $estimateTokens > $limitTokens',
+        failureCategory: AiFailureCategory.unknownFailure,
+        retryable: false,
+        phase: 'preflight',
+        detailsCode: kRequestTooLargeCode,
+      );
+
+  /// The estimated input tokens of the refused request.
+  final int estimateTokens;
+
+  /// The input limit of the route in tokens.
+  final int limitTokens;
 }
 
 /// What the sink recorded about the last failed call.
@@ -587,7 +641,8 @@ String? rawResponseTailOf(Object error, {int maxChars = kFailedRawTailChars}) {
 /// `stage` and - for an implement-stage call inside a work package - the `wp`
 /// number), `calls/seq_step_role.json` records (and `_FAILED.json` records for
 /// failed calls), cost accounting (also for failed calls whose usage the
-/// provider reported) and cost_update events.
+/// provider reported) and cost_update events. Successful records and events
+/// carry the request input token estimate next to the provider's input tokens.
 class EventCallLogSink extends CallLogSink {
   /// Creates a sink.
   EventCallLogSink({
@@ -599,6 +654,7 @@ class EventCallLogSink extends CallLogSink {
     required this.role,
     this.onCostUpdate,
     Set<String>? unpricedModels,
+    this.charsPerToken = kDefaultCharsPerToken,
   }) : redactor = redactor ?? folder.redactor,
        _unpriced = unpricedModels ?? <String>{};
 
@@ -622,6 +678,9 @@ class EventCallLogSink extends CallLogSink {
 
   /// Called after every cost_update with the call's cost.
   final void Function(double callCostUsd)? onCostUpdate;
+
+  /// Characters per token of the request estimates in the records (the call_failure runner sets the machine value).
+  double charsPerToken;
 
   final Set<String> _unpriced;
 
@@ -652,6 +711,14 @@ class EventCallLogSink extends CallLogSink {
 
   String _callFile({String suffix = ''}) =>
       'calls/${folder.nextSeq.toString().padLeft(4, '0')}_${_safe(step)}_${_safe(role)}$suffix.json';
+
+  int _estimateOf(StructuredRequest request) => CallRequestMeta.of(
+    part: request.part,
+    input: request.input,
+    files: request.files,
+    contextSections: request.contextSections,
+    images: request.images,
+  ).inputTokensEstimate(charsPerToken);
 
   void _warnUnpriced(CallUsage usage, double? costUsd) {
     if (costUsd == null && (usage.inputTokens > 0 || usage.billableOutputTokens > 0) && _unpriced.add(usage.model)) {
@@ -704,8 +771,9 @@ class EventCallLogSink extends CallLogSink {
     final usage = r.result.usage;
     final costUsd = priceTable.costUsd(usage);
     _warnUnpriced(usage, costUsd);
+    final estimate = _estimateOf(r.request);
     final file = _callFile();
-    folder.writeJson(file, redactor.redactJson(_record(r, costUsd)));
+    folder.writeJson(file, redactor.redactJson(_record(r, costUsd, estimate)));
     final wp = wpOfCall(r.stage, r.tags);
     folder.append(RunEventType.callFinished, {
       'role': role,
@@ -718,6 +786,7 @@ class EventCallLogSink extends CallLogSink {
       'fallback': _fallback(r.tags),
       'attempts': r.attempts,
       'inputTokens': usage.inputTokens,
+      'inputTokensEstimate': estimate,
       'outputTokens': usage.outputTokens,
       'thoughtsTokens': usage.thoughtsTokens,
       'durationMs': usage.durationMs,
@@ -774,6 +843,7 @@ class EventCallLogSink extends CallLogSink {
       error: error,
     );
     final wp = wpOfCall(stage, tags);
+    final estimate = pending?.estimatedInputTokens;
     folder.append(RunEventType.callFinished, {
       'error': capText('$error', 2000),
       'role': role,
@@ -789,6 +859,7 @@ class EventCallLogSink extends CallLogSink {
       'detailsCode': described['detailsCode'],
       'finishReason': described['finishReason'],
       'inputTokens': usage?.inputTokens,
+      'inputTokensEstimate': ?estimate,
       'outputTokens': usage?.outputTokens,
       'thoughtsTokens': usage?.thoughtsTokens,
       'costUsd': costUsd,
@@ -797,7 +868,7 @@ class EventCallLogSink extends CallLogSink {
     if (usage != null) _addCost(costUsd ?? 0);
   }
 
-  Map<String, Object?> _record(CallRecord r, double? costUsd) {
+  Map<String, Object?> _record(CallRecord r, double? costUsd, int estimate) {
     final request = r.request;
     final extra = r.config.extraBody;
     return {
@@ -823,6 +894,7 @@ class EventCallLogSink extends CallLogSink {
       ],
       'response': {'raw': capText(r.result.rawResponse, kCallRecordCapChars)},
       'usage': r.result.usage.toJson(),
+      'inputTokensEstimate': estimate,
       'costUsd': costUsd,
     };
   }
@@ -844,7 +916,10 @@ enum CallFailureChoice {
 }
 
 /// A StageRunner that walks the fallback chain of its role and turns a
-/// finally failed call into a call_failure escalation. Inside a work package
+/// finally failed call into a call_failure escalation. Before every provider
+/// call the request is estimated with the machine chars-per-token ratio; a
+/// request above the input limit of its route is refused (FAILED record,
+/// nothing sent) and handled like any other failure. Inside a work package
 /// an implement call that failed with a chain cause moves that WP to the next
 /// chain route (sticky, persisted) and throws RescueRequested; outside a work
 /// package a failed call is retried once on the next chain route (that call
@@ -867,7 +942,9 @@ class CallFailureStageRunner extends StageRunner {
          resolver: FixedRoleResolver(runResolver, role),
          sink: callSink,
          providers: withRouteProviderAliases(providers, runResolver.machine),
-       );
+       ) {
+    callSink.charsPerToken = runResolver.machine.limits.charsPerToken;
+  }
 
   /// The run resolver (shared by all runners; holds the overrides and the chains).
   final RunStageResolver runResolver;
@@ -1012,6 +1089,26 @@ class CallFailureStageRunner extends StageRunner {
     );
   }
 
+  /// Refuses the attempt on [route] before any provider call when the estimated input of [meta] exceeds the route
+  /// input limit: writes the FAILED record (estimate and limit included) and throws the refusal.
+  Future<void> _preflight(String stage, CallRequestMeta meta, RouteSpec? route, Map<String, Object?> tags) async {
+    if (route == null) return;
+    final machine = runResolver.machine;
+    final estimate = meta.inputTokensEstimate(machine.limits.charsPerToken);
+    final limit = machine.inputLimitFor(route.label);
+    if (estimate <= limit) return;
+    final refusal = RequestTooLargeException(estimateTokens: estimate, limitTokens: limit);
+    StageConfig? config;
+    try {
+      config = await _fixed.resolve(stage);
+    } catch (_) {
+      config = null;
+    }
+    callSink.prepareRequest(meta.withEstimate(estimate, limit: limit));
+    callSink.onFailed(stage, config, refusal, 0, tags);
+    throw refusal;
+  }
+
   @override
   Future<StructuredResult> execute({
     required String stage,
@@ -1047,6 +1144,7 @@ class CallFailureStageRunner extends StageRunner {
             : (fallbackRoute != null && callRoute?.label == fallbackRoute.label);
         final callTags = onFallback ? <String, Object?>{...tags, kFallbackTag: true} : tags;
         try {
+          await _preflight(stage, meta, callRoute ?? runResolver.routeFor(role, wp: wp), callTags);
           return await super.execute(
             stage: stage,
             part: part,
