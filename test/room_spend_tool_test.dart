@@ -100,8 +100,25 @@ void main() {
     }
   });
 
-  Map<String, dynamic> jsonPart(String text) =>
-      (jsonDecode(text.substring(text.indexOf('{'))) as Map).cast<String, dynamic>();
+  Map<String, dynamic> overallOf(String text) {
+    final line = text.split('\n').firstWhere((l) => l.startsWith('overall: '));
+    return (jsonDecode(line.substring('overall: '.length)) as Map).cast<String, dynamic>();
+  }
+
+  List<dynamic> periodsOf(String text) => [
+    for (final l in text.split('\n'))
+      if (l.startsWith('{')) jsonDecode(l),
+  ];
+
+  Map<String, dynamic> expectedOverall(Map<String, Object?> expected) => (jsonDecode(
+    jsonEncode({
+      'group': expected['group'],
+      'from': expected['from'],
+      'to': expected['to'],
+      'total': expected['total'],
+    }),
+  ) as Map)
+      .cast<String, dynamic>();
 
   test('read_spend returns the same totals as the spend service', () async {
     final tools = RoomTools(roots: PathRoots([tmp.path]), spend: roomSpendReader(spend), maxChars: 1000000);
@@ -109,8 +126,54 @@ void main() {
     expect(r.denied, isFalse, reason: r.text);
     expect(r.text, startsWith('spend totals from 2026-01-01 to 2026-01-31 grouped by day'));
     final expected = await spend.totalsJson(from: DateTime(2026, 1, 1), to: DateTime(2026, 2, 1), group: 'day');
-    expect(jsonPart(r.text), equals(jsonDecode(jsonEncode(expected))));
+    expect(overallOf(r.text), equals(expectedOverall(expected)));
+    expect(periodsOf(r.text), equals(jsonDecode(jsonEncode(expected['periods']))));
     expect((expected['total'] as Map)['total'], isNotNull);
+    expect(r.text.indexOf('overall: '), lessThan(r.text.indexOf('{"period"')));
+  });
+
+  test('read_spend keeps the exact overall total first within the default cap for a month by day', () async {
+    const models = ['claude-sonnet-4', 'gpt-5', 'gemini-2.5-pro'];
+    const rooms = ['general', 'ws-alpha', 'ws-beta', 'ws-gamma'];
+    var sum = 0.25 + 0.5 + 1.0;
+    for (var d = 1; d <= 31; d++) {
+      for (var m = 0; m < models.length; m++) {
+        for (var w = 0; w < rooms.length; w++) {
+          final cost = 0.001 * d + 0.0001 * m + 0.00001 * w;
+          sum += cost;
+          await store.saveCallRecord(
+            RoomCallRecord(
+              roomId: rooms[w],
+              voice: 'lead',
+              model: models[m],
+              inputTokens: 100 * d,
+              outputTokens: 10 * d,
+              costUsd: cost,
+              durationMs: 100,
+              created: DateTime(2026, 1, d, 12),
+            ),
+          );
+        }
+      }
+    }
+    final tools = RoomTools(roots: PathRoots([tmp.path]), spend: roomSpendReader(spend));
+    expect(tools.maxChars, kRoomToolOutputCap);
+    final r = await tools.dispatch({'tool': 'read_spend', 'from': '2026-01-01', 'to': '2026-01-31'});
+    expect(r.denied, isFalse, reason: r.text);
+    expect(r.text.length, lessThanOrEqualTo(kRoomToolOutputCap));
+    expect(r.text, startsWith('spend totals from 2026-01-01 to 2026-01-31 grouped by day'));
+    expect(r.truncated, isTrue);
+
+    final expected = await spend.totalsJson(from: DateTime(2026, 1, 1), to: DateTime(2026, 2, 1), group: 'day');
+    final overall = overallOf(r.text);
+    expect(overall, equals(expectedOverall(expected)));
+    final cost = ((overall['total'] as Map)['total'] as Map)['costUsd'] as num;
+    expect(cost, closeTo(sum, 1e-9));
+    expect(((overall['total'] as Map)['byModel'] as Map).keys, containsAll(models));
+
+    final noArgs = await tools.dispatch({'tool': 'read_spend'});
+    expect(noArgs.denied, isFalse, reason: noArgs.text);
+    expect(noArgs.text, contains('overall: '));
   });
 
   test('read_spend denies an invalid group, a bad date and a missing reader', () async {
@@ -167,7 +230,8 @@ void main() {
     expect(provider.requests.length, 2);
     final second = provider.requests[1].input;
     expect(second, contains('spend totals from 2026-01-01 to 2026-01-31 grouped by month'));
-    expect(second, contains('"costUsd": 1.75'));
+    expect(second, contains('overall: '));
+    expect(second, contains('"costUsd":1.75'));
 
     final turns = await store.listTurns('general');
     final answer = turns.lastWhere((t) => t.role == TurnRole.assistant);

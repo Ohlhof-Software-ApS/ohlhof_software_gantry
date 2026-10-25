@@ -55,6 +55,9 @@ const List<String> kRoomDeniedArgPrefixes = [
 /// The spend groups read_spend accepts.
 const Set<String> kRoomSpendGroups = {'day', 'week', 'month'};
 
+/// The note read_spend adds when only the period totals fit the tool cap.
+const String kRoomSpendTruncatedNote = 'periods truncated; narrow from/to for detail';
+
 /// Reads the `/room/spend` totals JSON for the inclusive local day range [from] to [to] (`yyyy-mm-dd`) grouped by [group].
 typedef SpendTotalsReader = Future<Map<String, Object?>> Function({
   required String from,
@@ -357,7 +360,49 @@ class RoomTools {
     return '${d.year.toString().padLeft(4, '0')}-${two(d.month)}-${two(d.day)}';
   }
 
-  /// Spend totals of room voices and Gantry runs from [from] to [to] (`yyyy-mm-dd`, inclusive, server local time; defaults: first day of this month, today) grouped by [group] (day, week or month; default day); read-only, never throws.
+  /// The read_spend text of [totals] below [head]: the overall total line first, then one compact JSON line per period, degraded (per-period byModel and byWorkspace dropped, then only period totals with [kRoomSpendTruncatedNote]) until it fits [maxChars]; `degraded` is true when detail was dropped.
+  static ({String text, bool degraded}) spendText(String head, Map<String, Object?> totals, {int maxChars = kRoomToolOutputCap}) {
+    final overall = jsonEncode({
+      'group': totals['group'],
+      'from': totals['from'],
+      'to': totals['to'],
+      'total': totals['total'],
+    });
+    final raw = totals['periods'];
+    final periods = <Map<dynamic, dynamic>>[
+      if (raw is List)
+        for (final p in raw)
+          if (p is Map) p,
+    ];
+    String render(List<Map<dynamic, dynamic>> list, String detail, {String note = ''}) {
+      final sb = StringBuffer()
+        ..writeln(head)
+        ..writeln('overall: $overall')
+        ..writeln('periods: ${list.length} ($detail)');
+      if (note.isNotEmpty) sb.writeln(note);
+      for (final p in list) {
+        sb.writeln(jsonEncode(p));
+      }
+      return sb.toString();
+    }
+
+    final full = render(periods, 'full detail');
+    if (full.length <= maxChars) return (text: full, degraded: false);
+    final slim = render([
+      for (final p in periods) {'period': p['period'], 'total': p['total'], 'bySource': p['bySource']},
+    ], 'total and bySource per period');
+    if (slim.length <= maxChars) return (text: slim, degraded: true);
+    final bare = render(
+      [
+        for (final p in periods) {'period': p['period'], 'total': p['total']},
+      ],
+      'total per period',
+      note: kRoomSpendTruncatedNote,
+    );
+    return (text: bare, degraded: true);
+  }
+
+  /// Spend totals of room voices and Gantry runs from [from] to [to] (`yyyy-mm-dd`, inclusive, server local time; defaults: first day of this month, today) grouped by [group] (day, week or month; default day), overall total first; read-only, never throws.
   Future<RoomToolResult> readSpend({String from = '', String to = '', String group = ''}) async {
     const tool = 'read_spend';
     final reader = spend;
@@ -375,10 +420,13 @@ class RoomTools {
     if (f.compareTo(t) > 0) return RoomToolResult.denied(tool, 'from $f is after to $t');
     try {
       final totals = await reader(from: f, to: t, group: g);
-      final text =
-          'spend totals from $f to $t grouped by $g (USD; computed costs are marked)\n'
-          '${const JsonEncoder.withIndent('  ').convert(totals)}';
-      return RoomToolResult.capped(tool, text, maxChars: maxChars);
+      final head = 'spend totals from $f to $t grouped by $g (USD; computed costs are marked)';
+      final r = spendText(head, totals, maxChars: maxChars);
+      return RoomToolResult(
+        tool: tool,
+        text: capOutput(r.text, maxChars: maxChars),
+        truncated: r.degraded || r.text.length > maxChars,
+      );
     } catch (e) {
       return RoomToolResult.denied(tool, 'spend totals failed: $e');
     }
