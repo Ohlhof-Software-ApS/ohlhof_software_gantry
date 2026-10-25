@@ -5,10 +5,14 @@ import 'package:ohlhof_software_ai_core/workspace.dart' show ShellRunner;
 
 import '../config/builtin_stacks.dart';
 import '../config/machine_config.dart';
+import '../config/review_units.dart';
 import '../config/stack_profile.dart';
 import '../config/validation.dart';
 import '../config/workspace_config.dart';
 import '../config/yaml_loader.dart';
+import '../context/snapshot_reader.dart';
+import '../context/surface_map.dart';
+import '../context/token_estimate.dart';
 import '../gates/diagnostics.dart';
 import '../runners/runner.dart' show RunnerStatus;
 import '../sandbox/git_client.dart';
@@ -112,6 +116,9 @@ const Set<String> kDoctorSkippedGateLevels = {'integration'};
 
 /// Max failing test names listed in one doctor row.
 const int kDoctorMaxListedFailures = 20;
+
+/// Max rest-unit paths listed in one doctor --units row.
+const int kDoctorMaxListedRestFiles = 50;
 
 /// Structural checks of a pubspec.yaml (YAML syntax errors with line info).
 List<ManifestProblem> checkPubspec(String content) {
@@ -220,6 +227,59 @@ List<String> doctorGateLevels(StackProfile stack) {
   return [...known, ...rest];
 }
 
+/// The doctor --units rows of one project: per review unit (declared order, `rest` last) the file count, the
+/// estimated tokens of its files in full at [charsPerToken] and the [budgetTokens] flag, then the rest files when
+/// units are declared and one FAIL row per overlap; uses the shared membership function only.
+List<DoctorRow> doctorUnitRows({
+  required String check,
+  required ProjectSpec project,
+  required List<SourceFile> files,
+  required double charsPerToken,
+  required int budgetTokens,
+}) {
+  final byRel = <String, SourceFile>{for (final f in files) normalizeRelPath(f.relPath): f};
+  final membership = computeUnitMembership(project, byRel.keys);
+  final ratio = effectiveCharsPerToken(charsPerToken);
+  final rows = <DoctorRow>[];
+  for (final unit in membership.unitNames) {
+    final paths = membership.filesOf(unit);
+    final label = '$check/$unit';
+    if (paths.isEmpty && membership.declared) {
+      if (unit != kRestUnitName) {
+        rows.add(DoctorRow(DoctorLevel.info, label, '0 files (no file matches its paths)'));
+      }
+      continue;
+    }
+    var tokens = 0;
+    for (final p in paths) {
+      final f = byRel[normalizeRelPath(p)];
+      if (f == null) continue;
+      tokens += estimateTokensForChars(f.content.length + f.path.length, charsPerToken: ratio);
+    }
+    final over = tokens > budgetTokens;
+    rows.add(
+      DoctorRow(
+        over ? DoctorLevel.warn : DoctorLevel.ok,
+        label,
+        '${paths.length} files in full, ~$tokens tokens at $ratio chars/token, budget $budgetTokens: '
+        '${over ? 'EXCEEDS reviewBudgetTokens' : 'within budget'}',
+      ),
+    );
+  }
+  if (membership.declared) {
+    final rest = [...membership.filesOf(kRestUnitName)]..sort();
+    if (rest.isNotEmpty) {
+      final shown = rest.take(kDoctorMaxListedRestFiles).join(', ');
+      final more = rest.length - kDoctorMaxListedRestFiles;
+      rows.add(DoctorRow(DoctorLevel.info, '$check/rest files', more > 0 ? '$shown ... +$more more' : shown));
+    }
+  }
+  for (final o in membership.overlaps) {
+    rows.add(DoctorRow(DoctorLevel.fail, '$check/units', '${o.path} matched by units ${o.first} and ${o.second}'));
+  }
+  return rows;
+}
+
 /// A project whose manifest is valid and whose throwaway worktree exists.
 class _PreparedProject {
   const _PreparedProject({
@@ -317,8 +377,10 @@ class Doctor {
 
   /// Runs all checks; [workspace] limits to one workspace, [gates] also
   /// runs every gate level except integration in a throwaway worktree
-  /// (red unit gates are WARN with the failing test names, env is FAIL).
-  Future<DoctorReport> run({String? workspace, bool gates = false}) async {
+  /// (red unit gates are WARN with the failing test names, env is FAIL),
+  /// [units] adds the review unit rows per project (files, estimated tokens,
+  /// budget flag, rest files, overlaps).
+  Future<DoctorReport> run({String? workspace, bool gates = false, bool units = false}) async {
     final rows = <DoctorRow>[];
     void add(DoctorLevel level, String check, String detail) => rows.add(DoctorRow(level, check, detail));
     for (final i in stackIssues) {
@@ -326,7 +388,7 @@ class Doctor {
     }
     await _globalChecks(add);
     for (final file in _workspaceFiles(workspace, add)) {
-      await _checkWorkspace(file, gates, add);
+      await _checkWorkspace(file, gates, units, add);
     }
     return DoctorReport(rows);
   }
@@ -435,7 +497,7 @@ class Doctor {
     return out;
   }
 
-  Future<void> _checkWorkspace(String file, bool gates, _Add add) async {
+  Future<void> _checkWorkspace(String file, bool gates, bool units, _Add add) async {
     final issues = <ValidationIssue>[];
     final map = loadConfigMap(file, issues);
     final ws = map == null ? null : WorkspaceConfig.fromMap(map, file, issues);
@@ -456,6 +518,11 @@ class Doctor {
         final ready = await _prepareProject(ws, p, tmp.path, add);
         if (ready != null) prepared.add(ready);
       }
+      if (units) {
+        for (final r in prepared) {
+          _unitRows(ws, r, add);
+        }
+      }
       for (final r in prepared) {
         await _checkToolchainAndGate(r, gates, add);
       }
@@ -468,6 +535,38 @@ class Doctor {
       } catch (_) {
         // Temp leftovers are harmless.
       }
+    }
+  }
+
+  /// Reads the snapshot files of the prepared project the review would see and adds its unit rows.
+  void _unitRows(WorkspaceConfig ws, _PreparedProject r, _Add add) {
+    final name = r.project.name;
+    try {
+      final single = WorkspaceConfig(
+        file: ws.file,
+        name: ws.name,
+        projects: [r.project],
+        edges: ws.edges,
+        seams: ws.seams,
+        knowledge: ws.knowledge,
+        manualFiles: ws.manualFiles,
+      );
+      final reader = SnapshotReader(workspace: single, stacks: stacks, projectRoot: (_) => r.worktree);
+      final files = [
+        for (final f in reader.read().files)
+          if (f.project == name) f,
+      ];
+      for (final row in doctorUnitRows(
+        check: r.check,
+        project: r.project,
+        files: files,
+        charsPerToken: machine.limits.charsPerToken,
+        budgetTokens: machine.limits.reviewBudgetTokens,
+      )) {
+        add(row.level, row.check, row.detail);
+      }
+    } catch (error) {
+      add(DoctorLevel.warn, '${r.check}/units', 'review units could not be read: $error');
     }
   }
 

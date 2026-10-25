@@ -739,7 +739,7 @@ class ValidateCommand extends GantryCommand {
   }
 }
 
-/// `gantry doctor [--workspace w] [--gates]`.
+/// `gantry doctor [--workspace w] [--gates] [--units]`.
 class DoctorCommand extends GantryCommand {
   /// Creates the command.
   DoctorCommand(super.cli) {
@@ -751,6 +751,11 @@ class DoctorCommand extends GantryCommand {
         help:
             'Also run every gate level of each stack except integration (static, unit, build) in a throwaway '
             'worktree; a red unit gate is a WARN listing the failing tests, an environment failure is a FAIL.',
+      )
+      ..addFlag(
+        'units',
+        negatable: false,
+        help: 'List review units per project: files, estimated tokens, budget, rest files, overlaps.',
       );
   }
 
@@ -767,6 +772,7 @@ class DoctorCommand extends GantryCommand {
     final report = await doctor.run(
       workspace: argResults!['workspace'] as String?,
       gates: argResults!['gates'] as bool,
+      units: argResults!['units'] as bool,
     );
     out.writeln(report.format());
     return report.hasFail ? 1 : 0;
