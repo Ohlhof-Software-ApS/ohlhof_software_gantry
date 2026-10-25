@@ -44,6 +44,19 @@
           "required": ["appId", "workflow"],
           "additionalProperties": false,
           "properties": {"appId": {"type": "string", "minLength": 1}, "workflow": {"type": "string", "minLength": 1}}
+        },
+        "units": {
+          "type": "array",
+          "description": "Review units: globs relative to the repo root; unmatched files form the implicit unit rest.",
+          "items": {
+            "type": "object",
+            "required": ["name", "paths"],
+            "additionalProperties": false,
+            "properties": {
+              "name": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$"},
+              "paths": {"type": "array", "minItems": 1, "items": {"type": "string", "minLength": 1}}
+            }
+          }
         }
       }
     },

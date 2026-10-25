@@ -14,6 +14,7 @@ export 'src/config/config_bundle.dart';
 export 'src/config/machine_config.dart';
 export 'src/config/model_profile.dart';
 export 'src/config/plan_config.dart';
+export 'src/config/review_units.dart';
 export 'src/config/run_config.dart';
 export 'src/config/stack_profile.dart';
 export 'src/config/validation.dart';

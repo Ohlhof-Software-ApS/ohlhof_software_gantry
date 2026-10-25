@@ -1,3 +1,4 @@
+import 'review_units.dart';
 import 'validation.dart';
 
 /// Kinds of a workspace edge.
@@ -42,6 +43,9 @@ class ProjectSpec {
   /// Key path of this project in the workspace file (`projects[0]`).
   final String keyPath;
 
+  /// Declared review units (empty = one implicit unit covering the project).
+  final List<ReviewUnitSpec> units;
+
   /// Creates a project spec.
   const ProjectSpec({
     required this.name,
@@ -52,6 +56,7 @@ class ProjectSpec {
     this.runners = const {},
     this.codemagic,
     this.keyPath = '',
+    this.units = const [],
   });
 
   /// The runner id for gate [level].
@@ -59,6 +64,9 @@ class ProjectSpec {
 
   /// True when [repo] is an absolute local path.
   bool get isLocalRepo => repo.startsWith('/');
+
+  /// True when the project declares review units.
+  bool get hasUnits => units.isNotEmpty;
 
   /// True when the project-relative [relPath] lies inside a write scope.
   bool isWritable(String relPath) => writeScopes.any((s) => relPath == s || relPath.startsWith('$s/'));
@@ -101,7 +109,7 @@ class ProjectSpec {
 
   /// Parses one `projects[i]` item; null when unusable (issues recorded).
   static ProjectSpec? fromReader(FieldReader r) {
-    r.warnUnknownKeys(const ['name', 'repo', 'branch', 'stack', 'scopes', 'runners', 'codemagic']);
+    r.warnUnknownKeys(const ['name', 'repo', 'branch', 'stack', 'scopes', 'runners', 'codemagic', 'units']);
     final name = r.str('name', required: true);
     final validName = name != null && kSimpleNamePattern.hasMatch(name);
     if (name != null && !validName) {
@@ -153,6 +161,13 @@ class ProjectSpec {
       if (appId != null && workflow != null) codemagic = CodemagicSpec(appId: appId, workflow: workflow);
     }
 
+    final units = ReviewUnitSpec.parseList(
+      r.data['units'],
+      file: r.file,
+      keyPath: r.path('units'),
+      issues: r.issues,
+    );
+
     if (!validName || repo == null || stack == null) return null;
     return ProjectSpec(
       name: name,
@@ -163,6 +178,7 @@ class ProjectSpec {
       runners: Map.unmodifiable(runners),
       codemagic: codemagic,
       keyPath: r.pathPrefix,
+      units: List.unmodifiable(units),
     );
   }
 }
