@@ -410,6 +410,7 @@ Future<StartedServer> startGantryServer(
         providers: providers,
         debugLog: debugLog,
         log: log,
+        queue: queue,
       );
       service = built.service;
       spend = built.spend;
@@ -527,6 +528,7 @@ void _checkVoiceDocsWithoutStore({
   Map<String, StructuredProvider>? providers,
   required RoomDebugLog debugLog,
   void Function(String message)? log,
+  required RunQueue queue,
 }) {
   final voices = VoiceConfig.load(configRoot);
   final settings = voices.settings;
@@ -552,12 +554,13 @@ void _checkVoiceDocsWithoutStore({
       roomVoiceInvoke(caller, debugLog: debugLog, prices: prices, store: store, redactor: redactor),
       invokeForRoom: roomVoiceInvokeFor(caller, debugLog: debugLog, prices: prices, store: store, redactor: redactor),
     ),
-    recallTools: RecallTools(store, roots),
+    recallTools: RecallTools(store, roots, maxChars: settings.toolResultChars),
     tools: RoomTools(
       roots: roots,
       runs: RunReaders(home: home),
       environment: environment,
       spend: roomSpendReader(spend),
+      maxChars: settings.toolResultChars,
     ),
     inbox: EscalationInbox(home: home, store: store),
     actions: RoomActions(
@@ -571,6 +574,8 @@ void _checkVoiceDocsWithoutStore({
       readRoots: roots,
       denyPatterns: denyPatterns,
       redactor: redactor,
+      queue: queue,
+      actionOutputChars: settings.actionOutputChars,
     ),
     debugLog: debugLog,
     prices: prices,

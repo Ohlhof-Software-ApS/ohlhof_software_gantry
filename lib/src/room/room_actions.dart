@@ -17,6 +17,7 @@ import 'room_file_writer.dart';
 import 'room_models.dart';
 import 'room_redactor.dart';
 import 'room_store.dart';
+import 'room_tools.dart' show capHeadTail;
 
 /// The refusal reason of a write_file proposal whose content holds the value of a redacted secret.
 const String kRoomWriteSecretRefusal =
@@ -184,7 +185,7 @@ const List<String> kRoomActionKinds = [
   ActionKind.command,
 ];
 
-/// Max chars of command output kept with an executed action.
+/// Legacy output cap (4000 chars); only the default of `RoomActions.actionOutputChars` when no room.yaml value is wired in.
 const int kActionOutputTailChars = 4000;
 
 /// A string schema property with a description and an optional enum; renders the same in every dialect.
@@ -303,7 +304,7 @@ class RoomActionException implements Exception {
 
 /// Approval-gated Gantry actions: voices propose, only [approve] executes.
 class RoomActions {
-  /// Creates the action service; [environment] is passed explicitly to every process, `repoResolver` replaces the workspace.yaml lookup of merge (tests); write roots, read roots, deny patterns and the redactor default to the decision defaults.
+  /// Creates the action service; [environment] is passed explicitly to every process, `repoResolver` replaces the workspace.yaml lookup of merge (tests); write roots, read roots, deny patterns and the redactor default to the decision defaults; [queue] receives approved run actions, [actionOutputChars] caps stored output (head plus tail).
   RoomActions({
     required this.store,
     required String home,
@@ -320,6 +321,8 @@ class RoomActions {
     RoomRedactor? redactor,
     DateTime Function()? now,
     this._repoResolver,
+    this.queue,
+    this.actionOutputChars = kActionOutputTailChars,
   }) : home = _trim(home),
        configRoot = _trim(configRoot),
        environment = Map.unmodifiable(environment ?? Platform.environment),
@@ -368,6 +371,12 @@ class RoomActions {
 
   /// Redacts secret values before output or errors are stored; write_file content holding a secret is refused instead.
   final RoomRedactor redactor;
+
+  /// The server run queue that approved run actions are enqueued into; null keeps the old foreground `gantry run` path (tests only).
+  final RunQueue? queue;
+
+  /// Max chars of action output kept with an executed action (head plus tail, see room.yaml actionOutputChars).
+  final int actionOutputChars;
 
   final DateTime Function() _now;
 
@@ -457,6 +466,7 @@ class RoomActions {
     redact: redactor.redact,
     shell: shell,
     timeout: commandTimeout,
+    tailChars: actionOutputChars,
   );
 
   /// The developer repo path of [project] ('' = the only project) of run [runId], read from the run's workspace.yaml (config root first, then the frozen copy in the run folder); throws [RoomActionException] (400) naming the runId.
@@ -731,7 +741,7 @@ class RoomActions {
     return found;
   }
 
-  /// Approves a proposed action and executes it; a dangerous command needs [confirm], failures are recorded as data.
+  /// Approves a proposed action and executes it (a run with a queue is only enqueued); a dangerous command needs [confirm], failures are recorded as data.
   Future<RoomAction> approve(String actionId, {bool confirm = false}) async {
     final loaded = await _load(actionId);
     final current = _json(loaded);
@@ -751,6 +761,9 @@ class RoomActions {
     if (kind == ActionKind.command) return _executeCommand(approved, loaded);
 
     final params = _paramsOf(approved['params'] ?? current['params']);
+    final q = queue;
+    if (kind == ActionKind.run && q != null) return _enqueueRun(approved, params, q);
+
     var argv = _argvOf(approved['argv'] ?? current['argv']);
     if (argv.isEmpty) argv = argvFor(kind, params);
 
@@ -758,6 +771,7 @@ class RoomActions {
     if (kind == 'merge') {
       outcome = await _merge(argv, params['repoPath'] ?? '');
     } else {
+      // Kind run without a queue keeps the foreground gantry run path (tests only).
       final r = await shell.runProcess(
         argv.first,
         argv.sublist(1),
@@ -766,13 +780,45 @@ class RoomActions {
         includeParentEnvironment: false,
         timeout: timeout,
       );
-      outcome = (exitCode: r.exitCode, tail: r.tail(chars: kActionOutputTailChars));
+      outcome = (exitCode: r.exitCode, tail: r.output);
     }
     approved
       ..['status'] = ActionStatus.executed
       ..['executedAt'] = _iso()
       ..['exitCode'] = outcome.exitCode
       ..['outputTail'] = _cap(redactor.redact(outcome.tail));
+    return store.saveAction(RoomAction.fromJson(approved));
+  }
+
+  Future<RoomAction> _enqueueRun(Map<String, Object?> approved, Map<String, String> params, RunQueue q) async {
+    final runFile = params['runFile'] ?? '';
+    void failed(String error) {
+      approved
+        ..['status'] = ActionStatus.failed
+        ..['executedAt'] = _iso()
+        ..['exitCode'] = -1
+        ..['error'] = redactor.redact(error);
+    }
+
+    try {
+      final runId = await q.enqueue(
+        configRoot: configRoot,
+        runFileRel: runFile,
+        machineFile: machineFile,
+        acceptCommands: false,
+      );
+      approved
+        ..['status'] = ActionStatus.executed
+        ..['executedAt'] = _iso()
+        ..['exitCode'] = 0
+        ..['outputTail'] = _cap(redactor.redact('queued run $runId'));
+    } on ConfigException catch (e) {
+      failed('run file invalid:\n${e.issues.map((i) => i.toLabeledString()).join('\n')}');
+    } on QueueException catch (e) {
+      failed('enqueue refused (${e.statusCode}): ${e.message}');
+    } catch (e) {
+      failed('enqueue failed: $e');
+    }
     return store.saveAction(RoomAction.fromJson(approved));
   }
 
@@ -787,7 +833,7 @@ class RoomActions {
         ..['status'] = ActionStatus.executed
         ..['executedAt'] = _iso()
         ..['exitCode'] = 0
-        ..['outputTail'] = _capHead(redactor.redact('wrote ${r.path} (${r.byteCount} bytes)\n$diff'));
+        ..['outputTail'] = _cap(redactor.redact('wrote ${r.path} (${r.byteCount} bytes)\n$diff'));
     } catch (e) {
       final message = e is RoomToolDenied ? e.reason : '$e';
       approved
@@ -824,11 +870,7 @@ class RoomActions {
     return store.saveAction(RoomAction.fromJson(approved));
   }
 
-  static String _cap(String text) =>
-      text.length <= kActionOutputTailChars ? text : text.substring(text.length - kActionOutputTailChars);
-
-  static String _capHead(String text) =>
-      text.length <= kActionOutputTailChars ? text : text.substring(0, kActionOutputTailChars);
+  String _cap(String text) => capHeadTail(text, maxChars: actionOutputChars);
 
   static String _resolved(String path) {
     final n = PathRoots.normalize(path);
@@ -881,7 +923,7 @@ class RoomActions {
       includeParentEnvironment: false,
       timeout: timeout,
     );
-    return (exitCode: r.exitCode, tail: r.tail(chars: kActionOutputTailChars));
+    return (exitCode: r.exitCode, tail: r.output);
   }
 
   /// Rejects a proposed action for good; it never executes.
