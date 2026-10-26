@@ -9,7 +9,7 @@ import 'room_tools.dart';
 /// Maximum number of lines `open` returns for a line reference.
 const int kOpenMaxLines = 200;
 
-/// Output cap of the recall tools (the room tool cap).
+/// Default output cap of the recall tools when no configured `toolResultChars` is passed.
 const int kToolOutputCap = kRoomToolOutputCap;
 
 /// The result of a recall or open call.
@@ -53,7 +53,7 @@ ArtefactRefParts? parseArtefactRef(String raw) {
 
 /// The lead's memory sharpening tools: recall a verbatim turn, open bounded file content inside the roots.
 class RecallTools {
-  /// Creates the tools.
+  /// Creates the tools; [maxChars] is the configured `toolResultChars` when wired by the server.
   RecallTools(this.store, this.roots, {this.maxChars = kToolOutputCap});
 
   /// The room store.
@@ -62,7 +62,7 @@ class RecallTools {
   /// The roots every opened path must resolve inside.
   final PathRoots roots;
 
-  /// Output cap in characters.
+  /// Output cap in characters (head plus tail with a removed-characters marker).
   final int maxChars;
 
   /// The verbatim turn [turnId] with a role/voice/model/created header; never throws.
@@ -74,7 +74,7 @@ class RecallTools {
       return RecallResult(
         ok: true,
         label: verbatimLabel(t.id),
-        text: capOutput('$header\n${t.content}', maxChars: maxChars),
+        text: capToolResult('$header\n${t.content}', maxChars: maxChars),
       );
     } catch (error) {
       return RecallResult.failure(verbatimLabel(turnId), 'recall failed: $error');
@@ -121,7 +121,7 @@ class RecallTools {
     return RecallResult(
       ok: true,
       label: artefactLabel(resolved, first),
-      text: capOutput(selected.join('\n'), maxChars: maxChars),
+      text: capToolResult(selected.join('\n'), maxChars: maxChars),
     );
   }
 }

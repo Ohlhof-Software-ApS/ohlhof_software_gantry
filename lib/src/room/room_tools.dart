@@ -1,13 +1,17 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math' show max;
 
 import 'package:ohlhof_software_ai_core/workspace.dart' show ShellRunner;
 
 import 'path_roots.dart';
 import 'run_readers.dart';
 
-/// Default cap of every room tool output in characters.
+/// Default cap of every room tool output in characters (used when no configured cap is passed).
 const int kRoomToolOutputCap = 8000;
+
+/// Default cap of read-tool results returned to voices from room/room.yaml (equal to `kDefaultToolResultChars`).
+const int kRoomToolResultCap = 40000;
 
 /// The marker that ends an output cut by the room tool cap.
 const String kRoomTruncationMarker = '[... output truncated by the room tool cap ...]';
@@ -18,6 +22,34 @@ String capOutput(String text, {int maxChars = kRoomToolOutputCap}) {
   var keep = maxChars - kRoomTruncationMarker.length - 1;
   if (keep < 0) keep = 0;
   return '${text.substring(0, keep)}\n$kRoomTruncationMarker';
+}
+
+/// The marker placed between head and tail when [removed] characters were cut from the middle.
+String headTailMarker(int removed) => '\n[... $removed characters removed ...]\n';
+
+/// [text] unchanged when it fits [maxChars], else its head, `headTailMarker` and its tail, never longer than [maxChars].
+String capHeadTail(String text, {int maxChars = kRoomToolResultCap}) {
+  if (text.length <= maxChars) return text;
+  var markerLength = 0;
+  for (var i = 0; i < 6; i++) {
+    final next = headTailMarker(text.length - maxChars + markerLength).length;
+    if (next == markerLength) break;
+    markerLength = next;
+  }
+  final keep = maxChars - markerLength;
+  if (keep < 2) return text.substring(0, max(0, maxChars));
+  final head = (keep + 1) ~/ 2;
+  final tail = keep ~/ 2;
+  final removed = text.length - head - tail;
+  return '${text.substring(0, head)}${headTailMarker(removed)}${text.substring(text.length - tail)}';
+}
+
+/// A voice-facing tool result cut to [maxChars]: unchanged when it fits, else head, `headTailMarker`, tail and a final `kRoomTruncationMarker` line (never longer than [maxChars]).
+String capToolResult(String text, {int maxChars = kRoomToolOutputCap}) {
+  if (text.length <= maxChars) return text;
+  final budget = maxChars - kRoomTruncationMarker.length - 1;
+  if (budget < 2) return capOutput(text, maxChars: maxChars);
+  return '${capHeadTail(text, maxChars: budget)}\n$kRoomTruncationMarker';
 }
 
 /// The tools the room voices may request.
@@ -80,9 +112,9 @@ class RoomToolResult {
   factory RoomToolResult.denied(String tool, String reason) =>
       RoomToolResult(tool: tool, text: 'denied: $reason', denied: true);
 
-  /// A result whose [text] is capped at [maxChars] ([truncated] set when it was cut).
+  /// A result whose [text] is cut to its head and tail at [maxChars] via `capToolResult` ([truncated] set when it was cut).
   factory RoomToolResult.capped(String tool, String text, {int maxChars = kRoomToolOutputCap}) =>
-      RoomToolResult(tool: tool, text: capOutput(text, maxChars: maxChars), truncated: text.length > maxChars);
+      RoomToolResult(tool: tool, text: capToolResult(text, maxChars: maxChars), truncated: text.length > maxChars);
 
   /// The tool name.
   final String tool;
@@ -102,7 +134,7 @@ class RoomToolResult {
 
 /// Read-only lookup tools for room voices: list, read, grep, git log/show/diff, run-folder readers and spend totals.
 class RoomTools {
-  /// Creates the tools; the child environment keeps only PATH and HOME of [environment] (default: the process environment).
+  /// Creates the tools; the child environment keeps only PATH and HOME of [environment] (default: the process environment); [maxChars] is the configured `toolResultChars` when wired by the server.
   RoomTools({
     required this.roots,
     this.runs,
@@ -122,7 +154,7 @@ class RoomTools {
   /// Runs the allowlisted git commands (argv, no shell).
   final ShellRunner shell;
 
-  /// Output cap in characters.
+  /// Output cap in characters (head plus tail with a removed-characters marker).
   final int maxChars;
 
   /// Timeout of one git command.
@@ -424,7 +456,7 @@ class RoomTools {
       final r = spendText(head, totals, maxChars: maxChars);
       return RoomToolResult(
         tool: tool,
-        text: capOutput(r.text, maxChars: maxChars),
+        text: capToolResult(r.text, maxChars: maxChars),
         truncated: r.degraded || r.text.length > maxChars,
       );
     } catch (e) {
@@ -506,16 +538,23 @@ class RoomTools {
           final readers = runs;
           if (readers == null) return RoomToolResult.denied(tool, 'run-folder readers are not configured');
           final runId = s('runId').trim();
+          final RoomToolResult r;
           switch (tool) {
             case 'run_status':
-              return await readers.status(runId);
+              r = await readers.status(runId);
             case 'run_escalations':
-              return await readers.escalations(runId);
+              r = await readers.escalations(runId);
             case 'run_review':
-              return await readers.review(runId);
+              r = await readers.review(runId);
             default:
-              return await readers.report(runId);
+              r = await readers.report(runId);
           }
+          if (r.denied || r.text.length <= maxChars) return r;
+          return RoomToolResult(
+            tool: r.tool,
+            text: capToolResult(r.text, maxChars: maxChars),
+            truncated: true,
+          );
         default:
           return RoomToolResult.denied(
             tool.isEmpty ? 'unknown' : tool,

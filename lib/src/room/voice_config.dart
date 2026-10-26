@@ -17,6 +17,15 @@ const int kDefaultCommandTimeoutSeconds = 300;
 /// Default summed cost in USD of one answer above which its tool rounds stop.
 const double kDefaultAnswerCostCapUsd = 10;
 
+/// Default max chars of one action output returned to voices.
+const int kDefaultActionOutputChars = 40000;
+
+/// Default max chars of one read-tool result returned to voices.
+const int kDefaultToolResultChars = 40000;
+
+/// Default max proposals of one action kind in a single voice answer.
+const int kDefaultMaxProposalsPerKind = 8;
+
 /// Default write root folder names below the config root.
 const List<String> kDefaultWriteRootDirs = ['workspaces', 'room', 'stacks', 'tmp'];
 
@@ -45,7 +54,7 @@ String _absPath(String raw) {
   return p;
 }
 
-/// The room settings of `<config-root>/room/room.yaml`: write roots, deny patterns, docs budget, full context budget, command timeout, image capability overrides, the answer cost cap (`answerCostCap`) and the daily cost cap (`dailyCostCap`).
+/// The room settings of `<config-root>/room/room.yaml`: write roots, deny patterns, docs budget, full context budget, command timeout, image capability overrides, the answer cost cap (`answerCostCap`), the daily cost cap (`dailyCostCap`), the output caps (`actionOutputChars`, `toolResultChars`) and the proposal limit (`maxProposalsPerKind`).
 class RoomSettings {
   /// Creates settings; every value defaults to the decision defaults except [writeRoots].
   const RoomSettings({
@@ -57,6 +66,9 @@ class RoomSettings {
     this.imageInput = const {},
     this.answerCostCapUsd = kDefaultAnswerCostCapUsd,
     this.dailyCostCapUsd,
+    this.actionOutputChars = kDefaultActionOutputChars,
+    this.toolResultChars = kDefaultToolResultChars,
+    this.maxProposalsPerKind = kDefaultMaxProposalsPerKind,
   });
 
   /// The decision defaults for [configRoot]: write roots `configRoot/` plus each of `kDefaultWriteRootDirs`.
@@ -91,12 +103,52 @@ class RoomSettings {
   /// Room voice spend in USD per server-local day at which new voice calls are refused; null means unset.
   final double? dailyCostCapUsd;
 
+  /// Max chars of one action output returned to voices.
+  final int actionOutputChars;
+
+  /// Max chars of one read-tool result returned to voices.
+  final int toolResultChars;
+
+  /// Max proposals of one action kind in a single answer.
+  final int maxProposalsPerKind;
+
   /// The settings file of [configRoot].
   static String filePath(String configRoot) => '${_absPath(configRoot)}/room/room.yaml';
 
   static double? _cap(Object? raw) {
     if (raw is num && raw.isFinite && raw > 0) return raw.toDouble();
     return null;
+  }
+
+  static int? _intAtLeast(Object? raw, int min) {
+    if (raw is int) return raw >= min ? raw : null;
+    if (raw is num && raw.isFinite && raw == raw.roundToDouble()) {
+      final v = raw.toInt();
+      return v >= min ? v : null;
+    }
+    return null;
+  }
+
+  static int _parseInt(
+    Map<String, dynamic> map,
+    String key,
+    int min,
+    int fallback,
+    String path,
+    List<ValidationIssue> issues,
+  ) {
+    final raw = map[key];
+    if (raw == null) return fallback;
+    final parsed = _intAtLeast(raw, min);
+    if (parsed != null) return parsed;
+    issues.add(
+      ValidationIssue.warning(
+        path,
+        key,
+        'must be an integer of at least $min, got ${describeType(raw)} - using $fallback',
+      ),
+    );
+    return fallback;
   }
 
   /// Loads `room/room.yaml` of [configRoot]; never throws, a missing file gives the defaults, problems land in [issues].
@@ -251,6 +303,10 @@ class RoomSettings {
         }
       }
 
+      final actionChars = _parseInt(map, 'actionOutputChars', 1, kDefaultActionOutputChars, path, issues);
+      final toolChars = _parseInt(map, 'toolResultChars', 1, kDefaultToolResultChars, path, issues);
+      final maxProposals = _parseInt(map, 'maxProposalsPerKind', 1, kDefaultMaxProposalsPerKind, path, issues);
+
       return RoomSettings(
         writeRoots: writeRoots,
         denyPatterns: denyPatterns,
@@ -260,6 +316,9 @@ class RoomSettings {
         imageInput: Map.unmodifiable(imageInput),
         answerCostCapUsd: answerCap,
         dailyCostCapUsd: dailyCap,
+        actionOutputChars: actionChars,
+        toolResultChars: toolChars,
+        maxProposalsPerKind: maxProposals,
       );
     } catch (e) {
       issues.add(ValidationIssue.warning(path, '', 'room settings could not be read ($e) - using the defaults'));
