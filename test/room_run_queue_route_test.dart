@@ -54,7 +54,8 @@ void main() {
     }
     write('machine/machine.yaml', '''
 gantry: 0
-home: $home
+name: test-machine
+home: "$home"
 providers:
   fake:
     kind: anthropic
@@ -64,20 +65,23 @@ toolchains:
 ''');
     write('workspaces/ws/workspace.yaml', '''
 gantry: 0
-name: ws
+workspace: ws
 projects:
   - name: app
-    repo: $repo
+    repo: "$repo"
     stack: dart
-    writeScopes: [lib, test]
+    scopes:
+      write: [lib, test]
 ''');
     write('workspaces/ws/runs/smoke.run.yaml', '''
 gantry: 0
-name: smoke
+run: smoke
 workspace: ws
 intent: Queue test run.
+routing:
+  default: "fake:claude-test"
 steps:
-  - report: {}
+  - report
 ''');
     write('workspaces/ws/runs/broken.run.yaml', '''
 gantry: 0
