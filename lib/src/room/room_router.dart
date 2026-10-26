@@ -694,9 +694,15 @@ class RoomRouter {
     final body = await _body(req);
     if (body == null) return _json(400, {'error': 'body must be a JSON object'});
     return _guard(() async {
-      final draft = await service!.draftEscalation(escId, roomId: _str(body['room']) ?? kGeneralRoomId);
-      if (draft == null) return _json(404, {'error': 'unknown escalation $escId'});
-      return _safe(200, {'escalationId': escId, 'draft': draft});
+      final d = await service!.draftEscalationParts(escId, roomId: _str(body['room']) ?? kGeneralRoomId);
+      if (d == null) return _json(404, {'error': 'unknown escalation $escId'});
+      return _safe(200, {
+        'escalationId': escId,
+        'draft': d.answerText,
+        'answerText': d.answerText,
+        'option': d.option,
+        'reasoning': d.reasoning,
+      });
     });
   }
 

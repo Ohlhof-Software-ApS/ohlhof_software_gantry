@@ -63,6 +63,12 @@ const String kRoomManualTasksInstruction =
     'These manual tasks from finished runs are still open. Raise them with Frank (run id, what to do) in your answer '
     'until he marks them done or dismisses them in the Inbox; never claim one is done yourself.';
 
+/// The instruction paragraph of the escalation draft call naming the structured draft fields.
+const String kRoomDraftFieldsInstruction =
+    'Fill the structured fields: answerText = exactly the text passed to gantry answer, with nothing else in it '
+    '(no preamble, no reasoning, no markdown headings); option = one of the escalation option ids, or empty; '
+    'reasoning = your markdown explanation; answer = the same as answerText.';
+
 /// The lead context block of [open] manual tasks: '' when empty, else heading, instruction and one line per task.
 String roomManualTasksBlock(List<RoomManualTask> open) {
   if (open.isEmpty) return '';
@@ -1130,18 +1136,24 @@ class RoomService {
   /// The waiting escalations.
   Future<List<InboxItem>> inboxItems() => inbox.waiting();
 
-  /// A lead draft for [escId] (stored in the decision record), or null for an unknown escalation; the voice call is stored as a call record with turn id null and is refused with `RoomDailyCapReached` when the daily cap is reached.
-  Future<String?> draftEscalation(String escId, {String roomId = kGeneralRoomId}) async {
+  /// A lead draft text for [escId] (stored in the decision record), or null for an unknown escalation; the voice call is stored as a call record with turn id null and is refused with `RoomDailyCapReached` when the daily cap is reached.
+  Future<String?> draftEscalation(String escId, {String roomId = kGeneralRoomId}) async =>
+      (await draftEscalationParts(escId, roomId: roomId))?.answerText;
+
+  /// A structured lead draft for [escId]: answerText (stored as draftAnswer), option and reasoning (stored as a lead turn in [roomId] when non-empty); null for an unknown escalation.
+  Future<EscalationDraft?> draftEscalationParts(String escId, {String roomId = kGeneralRoomId}) async {
     if (await inbox.find(escId) == null) return null;
     final spec = voices.voice('lead');
-    return inbox.draft(escId, (item) async {
+    final draft = await inbox.draftStructured(escId, (item) async {
       final assembly = await _assemble(roomId, spec, item.escalation.question);
       final input = StringBuffer()
         ..writeln('Draft Frank\'s answer to this Gantry escalation. Name the option you recommend and why; Frank decides.')
         ..writeln()
         ..writeln(const JsonEncoder.withIndent('  ').convert(item.toJson()))
         ..writeln()
-        ..writeln(roomProvenanceBlock(_rules));
+        ..writeln(roomProvenanceBlock(_rules))
+        ..writeln()
+        ..writeln(kRoomDraftFieldsInstruction);
       final recorded = <_PendingCall>[];
       final Map<String, dynamic> json;
       try {
@@ -1151,14 +1163,47 @@ class RoomService {
           input.toString(),
           await _liveSections(roomId, spec, assembly),
           tools: false,
+          draftFields: true,
           roomId: roomId,
           onCall: recorded.add,
         );
       } finally {
         await _saveCalls(roomId, null, recorded);
       }
-      return redactor.redact('${json['answer'] ?? ''}'.trim());
+      final parsed = EscalationDraft.fromModel(
+        json,
+        optionIds: [for (final o in item.escalation.options) o.id],
+      );
+      return EscalationDraft(
+        answerText: redactor.redact(parsed.answerText),
+        option: parsed.option,
+        reasoning: redactor.redact(parsed.reasoning),
+      );
     });
+    if (draft.reasoning.isNotEmpty) await _storeDraftReasoning(roomId, draft.reasoning, spec.route?.model ?? '');
+    return draft;
+  }
+
+  Future<void> _storeDraftReasoning(String roomId, String reasoning, String model) async {
+    try {
+      if (await store.room(roomId) == null) {
+        if (roomId == kGeneralRoomId) {
+          await store.ensureRoom();
+        } else if (roomId.startsWith('ws-') && roomId.length > 3) {
+          await store.ensureRoom(workspace: roomId.substring(3));
+        }
+      }
+      await store.appendTurn(
+        roomId: roomId,
+        role: TurnRole.assistant,
+        voice: 'lead',
+        model: model,
+        content: reasoning,
+        created: _now(),
+      );
+    } catch (e) {
+      debugLog.add(redactor.redact('room: storing the draft reasoning in room $roomId failed: $e'));
+    }
   }
 
   /// Only creates a PROPOSED answer action for Frank's text and option (nothing runs, no handled row); null for an unknown escalation.
@@ -1263,7 +1308,7 @@ class RoomService {
     return base;
   }
 
-  VoiceAnswerPart _part(String system, {required bool tools}) => VoiceAnswerPart(
+  VoiceAnswerPart _part(String system, {required bool tools, bool draftFields = false}) => VoiceAnswerPart(
     instructions: system,
     extraProperties: [
       if (tools)
@@ -1273,6 +1318,11 @@ class RoomService {
           objectProperties: {'tool': StringProperty('tool'), 'arg': StringProperty('arg')},
         ),
       roomProposalProperty(),
+      if (draftFields) ...[
+        StringProperty('answerText'),
+        StringProperty('option'),
+        StringProperty('reasoning'),
+      ],
     ],
   );
 
@@ -1282,6 +1332,7 @@ class RoomService {
     String input,
     List<String> sections, {
     required bool tools,
+    bool draftFields = false,
     List<ContextImage> images = const [],
     String roomId = '',
     void Function(_PendingCall call)? onCall,
@@ -1290,7 +1341,7 @@ class RoomService {
     return _callVoice(
       caller: caller,
       spec: spec,
-      part: _part(system, tools: tools),
+      part: _part(system, tools: tools, draftFields: draftFields),
       input: input,
       sections: [serverClockSection(_now()), ...sections],
       debugLog: debugLog,

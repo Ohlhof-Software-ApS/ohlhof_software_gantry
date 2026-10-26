@@ -34,6 +34,37 @@ class InboxItem {
 /// Drafts an answer to an inbox item (wired to the lead voice later).
 typedef EscalationDrafter = Future<String> Function(InboxItem item);
 
+/// A structured lead draft of an escalation answer: the exact answer text, an optional option id and the markdown reasoning.
+class EscalationDraft {
+  /// Creates a draft.
+  const EscalationDraft({required this.answerText, this.option, this.reasoning = ''});
+
+  /// Parses a model answer tolerantly: `answerText` (else `answer`), a known `option` (else null) and `reasoning`; never throws.
+  factory EscalationDraft.fromModel(Map<String, dynamic> json, {List<String> optionIds = const []}) {
+    String s(Object? v) => v is String ? v.trim() : '';
+    var answer = s(json['answerText']);
+    if (answer.isEmpty) answer = s(json['answer']);
+    String? option = s(json['option']);
+    if (option.isEmpty || (optionIds.isNotEmpty && !optionIds.contains(option))) option = null;
+    return EscalationDraft(answerText: answer, option: option, reasoning: s(json['reasoning']));
+  }
+
+  /// Exactly the text for `gantry answer` (no preamble, no reasoning).
+  final String answerText;
+
+  /// The recommended option id, or null.
+  final String? option;
+
+  /// The markdown explanation ('' when none).
+  final String reasoning;
+
+  /// JSON representation: answerText, option and reasoning.
+  Map<String, Object?> toJson() => {'answerText': answerText, 'option': option, 'reasoning': reasoning};
+}
+
+/// Drafts a structured answer to an inbox item.
+typedef StructuredEscalationDrafter = Future<EscalationDraft> Function(InboxItem item);
+
 /// Read-only escalation inbox over the run folders plus the escalation_decisions dataset.
 class EscalationInbox {
   /// Creates the inbox below [home].
@@ -83,12 +114,7 @@ class EscalationInbox {
     return EscalationDecision(escalationId: escalationId, runId: runId, created: at, updated: at);
   }
 
-  /// Drafts an answer through [drafter], stores it in the decision record and returns it.
-  Future<String> draft(String escalationId, EscalationDrafter drafter) async {
-    final id = escalationId.trim();
-    final item = await find(id);
-    if (item == null) throw RoomActionException(404, 'unknown escalation $id');
-    final text = await drafter(item);
+  Future<void> _saveDraft(String id, InboxItem item, String text) async {
     final record = await _record(id, item.runId);
     await store.saveEscalationDecision(
       record.copyWith(
@@ -98,7 +124,26 @@ class EscalationInbox {
         draftAnswer: text,
       ),
     );
+  }
+
+  /// Drafts an answer through [drafter], stores it in the decision record and returns it.
+  Future<String> draft(String escalationId, EscalationDrafter drafter) async {
+    final id = escalationId.trim();
+    final item = await find(id);
+    if (item == null) throw RoomActionException(404, 'unknown escalation $id');
+    final text = await drafter(item);
+    await _saveDraft(id, item, text);
     return text;
+  }
+
+  /// Drafts a structured answer through [drafter], stores only its answerText as draftAnswer and returns the draft.
+  Future<EscalationDraft> draftStructured(String escalationId, StructuredEscalationDrafter drafter) async {
+    final id = escalationId.trim();
+    final item = await find(id);
+    if (item == null) throw RoomActionException(404, 'unknown escalation $id');
+    final d = await drafter(item);
+    await _saveDraft(id, item, d.answerText);
+    return d;
   }
 
   /// Records Frank's final text and option (keeping an existing draft).
