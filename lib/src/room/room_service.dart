@@ -31,7 +31,7 @@ const int kRoomMaxToolRounds = 4;
 /// Maximum number of tool requests executed per round.
 const int kRoomMaxToolRequestsPerRound = 6;
 
-/// Refused (validation) proposals per action kind in one answer after which a further refusal is marked as the end of corrections; new valid proposals of that kind are still proposed up to the proposal limit.
+/// Refusals of the same proposal signature (kind plus its target) in one turn after which a re-proposal of it is refused without validation; new, different proposals of the kind are never affected.
 const int kRoomMaxProposeAttemptsPerKind = 2;
 
 /// Max chars of the error stored with a failed user turn.
@@ -808,6 +808,19 @@ class RoomService {
     return '${p.kind}|${[for (final k in keys) '$k=${p.params[k]}'].join('&')}';
   }
 
+  static String _refusalSignature(_Proposal p) {
+    String v(String key) => _oneLine(p.params[key] ?? '');
+    final target = switch (p.kind) {
+      ActionKind.command => v('command'),
+      ActionKind.writeFile => v('path'),
+      ActionKind.validate || ActionKind.run => v('runFile'),
+      ActionKind.cancel || ActionKind.merge => v('runId'),
+      ActionKind.answer => v('escalationId'),
+      _ => _proposalKey(p),
+    };
+    return '${p.kind}|$target';
+  }
+
   _ToolCall _redacted(_ToolCall c) => _ToolCall(
     tool: c.tool,
     arg: redactor.redact(c.arg),
@@ -925,7 +938,7 @@ class RoomService {
       final tasksBlock = voice == 'lead' ? await _manualTasksBlock() : '';
       final calls = <_ToolCall>[];
       final proposedByKind = <String, int>{};
-      final refusedByKind = <String, int>{};
+      final refusedBySignature = <String, int>{};
       final seen = <String>{};
       final outcomes = <_Outcome>[];
       final answerCap = voices.settings.answerCostCapUsd;
@@ -966,7 +979,7 @@ class RoomService {
           });
         }
         for (final p in proposals) {
-          final r = await _propose(p, voice, roomId, proposedByKind, refusedByKind);
+          final r = await _propose(p, voice, roomId, proposedByKind, refusedBySignature);
           final call = _redacted(r.call);
           calls.add(call);
           if (r.actionId != null) proposedIds.add(r.actionId!);
@@ -1093,7 +1106,7 @@ class RoomService {
     String voice,
     String roomId,
     Map<String, int> proposedByKind,
-    Map<String, int> refusedByKind,
+    Map<String, int> refusedBySignature,
   ) async {
     final kind = p.kind;
     final kindLabel = kind.isEmpty ? '(no kind)' : kind;
@@ -1108,6 +1121,11 @@ class RoomService {
     final limit = maxProposalsPerKind;
     if ((proposedByKind[kind] ?? 0) >= limit) {
       return refuse('at most $limit proposals of kind $kindLabel per answer');
+    }
+    final signature = _refusalSignature(p);
+    final priorRefusals = refusedBySignature[signature] ?? 0;
+    if (priorRefusals >= kRoomMaxProposeAttemptsPerKind) {
+      return refuse('it repeats a refused $kindLabel proposal; no further correction allowed in this turn');
     }
     try {
       final action = await actions.propose(kind: kind, params: p.params, proposedBy: voice, roomId: roomId);
@@ -1125,8 +1143,8 @@ class RoomService {
         warning: null,
       );
     } catch (e) {
-      final refused = (refusedByKind[kind] ?? 0) + 1;
-      refusedByKind[kind] = refused;
+      final refused = priorRefusals + 1;
+      refusedBySignature[signature] = refused;
       final reason = e is RoomActionException ? e.message : 'propose failed: $e';
       return refuse(
         refused >= kRoomMaxProposeAttemptsPerKind ? '$reason; no further correction allowed in this turn' : reason,
@@ -1141,12 +1159,13 @@ class RoomService {
   Future<String?> draftEscalation(String escId, {String roomId = kGeneralRoomId}) async =>
       (await draftEscalationParts(escId, roomId: roomId))?.answerText;
 
-  /// A structured lead draft for [escId]: answerText (stored as draftAnswer), option and reasoning (stored as a lead turn in [roomId] when non-empty); null for an unknown escalation.
+  /// A structured lead draft for [escId]: answerText (stored as draftAnswer), option and reasoning (stored as a lead turn in [roomId] when non-empty); the lead call gets the open manual tasks block like every lead call; null for an unknown escalation.
   Future<EscalationDraft?> draftEscalationParts(String escId, {String roomId = kGeneralRoomId}) async {
     if (await inbox.find(escId) == null) return null;
     final spec = voices.voice('lead');
     final draft = await inbox.draftStructured(escId, (item) async {
       final assembly = await _assemble(roomId, spec, item.escalation.question);
+      final tasksBlock = await _manualTasksBlock();
       final input = StringBuffer()
         ..writeln('Draft Frank\'s answer to this Gantry escalation. Name the option you recommend and why; Frank decides.')
         ..writeln()
@@ -1162,7 +1181,10 @@ class RoomService {
           spec,
           _systemFor(spec),
           input.toString(),
-          await _liveSections(roomId, spec, assembly),
+          [
+            ...await _liveSections(roomId, spec, assembly),
+            if (tasksBlock.isNotEmpty) redactor.redact(tasksBlock),
+          ],
           tools: false,
           draftFields: true,
           roomId: roomId,

@@ -80,7 +80,7 @@ void main() {
     expect(warnings(r.events).where((w) => w.contains('refused')), isEmpty);
   });
 
-  test('the correction limit counts only refused proposals of a kind', () async {
+  test('two refused commands never block a new valid command of the same kind', () async {
     final r = await runTurn([
       {'kind': 'command', 'command': 'echo a', 'cwd': 'relative/a'},
       {'kind': 'command', 'command': 'echo b', 'cwd': 'relative/b'},
@@ -91,8 +91,21 @@ void main() {
     expect(r.actions.map((a) => a.params['command']).toSet(), {'echo c', 'echo d'});
     final refused = warnings(r.events).where((w) => w.contains('refused')).toList();
     expect(refused, hasLength(2));
+    expect(refused.any((w) => w.contains('no further correction allowed')), isFalse);
+  });
+
+  test('re-proposing a refused command beyond the correction limit is still refused', () async {
+    final r = await runTurn([
+      {'kind': 'command', 'command': 'echo a', 'cwd': 'relative/a'},
+      {'kind': 'command', 'command': 'echo a', 'cwd': 'relative/b'},
+      {'kind': 'command', 'command': 'echo a', 'cwd': root},
+    ]);
+    expect(r.actions, isEmpty);
+    final refused = warnings(r.events).where((w) => w.contains('refused')).toList();
+    expect(refused, hasLength(3));
     expect(refused.first, isNot(contains('no further correction allowed')));
-    expect(refused.last, contains('no further correction allowed'));
+    expect(refused[1], contains('no further correction allowed'));
+    expect(refused.last, contains('repeats a refused command proposal'));
   });
 
   test('maxProposalsPerKind from room.yaml caps new proposals of one kind', () async {

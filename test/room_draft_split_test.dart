@@ -11,6 +11,7 @@ import 'package:ohlhof_software_gantry/src/room/memory_room_store.dart';
 import 'package:ohlhof_software_gantry/src/room/path_roots.dart';
 import 'package:ohlhof_software_gantry/src/room/recall_tools.dart';
 import 'package:ohlhof_software_gantry/src/room/room_actions.dart';
+import 'package:ohlhof_software_gantry/src/room/room_manual_tasks.dart';
 import 'package:ohlhof_software_gantry/src/room/room_models.dart';
 import 'package:ohlhof_software_gantry/src/room/room_router.dart';
 import 'package:ohlhof_software_gantry/src/room/room_rules.dart';
@@ -172,5 +173,29 @@ void main() {
     expect(await fx.store.listTurns(kGeneralRoomId), isEmpty);
     expect((await fx.store.escalationDecision(fx.escId))!.draftAnswer, 'X');
     expect(await fx.service.draftEscalationParts('nope.e1'), isNull);
+  });
+
+  test('the draft request carries the open manual tasks block when tasks are open', () async {
+    final fx = await _setup(tmp, [
+      {'answer': 'X', 'answerText': 'X', 'option': '', 'reasoning': '', 'proposedActions': <Object?>[]},
+    ]);
+    final at = DateTime.utc(2026, 1, 2);
+    await fx.store.upsertManualTask(
+      RoomManualTask(runId: 'run-7', text: 'Set ROOM_DB_URL on the Hetzner server', created: at, updated: at),
+    );
+    await fx.service.draftEscalationParts(fx.escId);
+    final sections = fx.provider.requests.single.contextSections.join('\n');
+    expect(sections, contains(kRoomManualTasksHeading));
+    expect(sections, contains(kRoomManualTasksInstruction));
+    expect(sections, contains('Set ROOM_DB_URL on the Hetzner server'));
+  });
+
+  test('the draft request has no manual tasks block when no task is open', () async {
+    final fx = await _setup(tmp, [
+      {'answer': 'X', 'answerText': 'X', 'option': '', 'reasoning': '', 'proposedActions': <Object?>[]},
+    ]);
+    await fx.service.draftEscalationParts(fx.escId);
+    final sections = fx.provider.requests.single.contextSections.join('\n');
+    expect(sections, isNot(contains(kRoomManualTasksHeading)));
   });
 }
