@@ -5,6 +5,7 @@ import 'package:postgres/postgres.dart';
 
 import 'memory_room_store.dart';
 import 'room_call_record.dart';
+import 'room_manual_tasks.dart';
 import 'room_migrations.dart';
 import 'room_models.dart';
 import 'room_store.dart';
@@ -272,12 +273,28 @@ class PostgresRoomStore implements RoomStore {
     created: _time(m['created']) ?? _epoch,
   );
 
+  static RoomManualTask _manualTaskFromRow(Map<String, dynamic> m) {
+    final state = '${m['state'] ?? ManualTaskState.open}'.trim();
+    return RoomManualTask(
+      id: _int(m['id']),
+      runId: '${m['run_id'] ?? ''}',
+      kind: '${m['kind'] ?? kRoomManualTaskKind}',
+      target: '${m['target'] ?? ''}',
+      text: '${m['text'] ?? ''}',
+      state: state.isEmpty ? ManualTaskState.open : state,
+      created: _time(m['created']) ?? _epoch,
+      updated: _time(m['updated']) ?? _epoch,
+    );
+  }
+
   static const String _turnColumns = 'id, room_id, role, voice, model, content, created, state, error';
 
   static const String _journalColumns = "id, room_id, to_char(day, 'YYYY-MM-DD') as day, content, created";
 
   static const String _callColumns =
       'id, room_id, turn_id, voice, route, model, input_tokens, output_tokens, cost_usd, duration_ms, error, created';
+
+  static const String _manualTaskColumns = 'id, run_id, kind, target, text, state, created, updated';
 
   @override
   Future<Room> ensureRoom({String? workspace}) async {
@@ -839,6 +856,59 @@ class PostgresRoomStore implements RoomStore {
       {'t': olderThan.toUtc().toIso8601String()},
     );
     return rows.length;
+  }
+
+  @override
+  Future<RoomManualTask> upsertManualTask(RoomManualTask task) async {
+    final created = _unset(task.created) ? _now() : task.created.toUtc();
+    final updated = _unset(task.updated) ? created : task.updated.toUtc();
+    final key = <String, Object?>{
+      'run': task.runId,
+      'kind': task.kind,
+      'target': task.target,
+      'text': task.text.trim(),
+    };
+    await _query(
+      'insert into room_manual_tasks (run_id, kind, target, text, state, created, updated) '
+      'values (@run, @kind, @target, @text, @state, cast(@created as timestamptz), cast(@updated as timestamptz)) '
+      'on conflict (run_id, kind, target, text) do nothing',
+      {
+        ...key,
+        'state': task.state,
+        'created': created.toIso8601String(),
+        'updated': updated.toIso8601String(),
+      },
+    );
+    final rows = await _query(
+      'select $_manualTaskColumns from room_manual_tasks '
+      'where run_id = @run and kind = @kind and target = @target and text = @text',
+      key,
+    );
+    return _manualTaskFromRow(rows.single);
+  }
+
+  @override
+  Future<List<RoomManualTask>> listManualTasks({String? state}) async {
+    final rows = state == null
+        ? await _query('select $_manualTaskColumns from room_manual_tasks order by id')
+        : await _query(
+            'select $_manualTaskColumns from room_manual_tasks where state = @state order by id',
+            {'state': state},
+          );
+    return [for (final r in rows) _manualTaskFromRow(r)];
+  }
+
+  @override
+  Future<RoomManualTask> setManualTaskState(int id, String state) async {
+    if (!ManualTaskState.all.contains(state)) {
+      throw ArgumentError.value(state, 'state', 'unknown manual task state');
+    }
+    final rows = await _query(
+      'update room_manual_tasks set state = @s, updated = now() where id = @id returning $_manualTaskColumns',
+      {'s': state, 'id': id},
+    );
+    if (rows.isEmpty) throw RoomStoreException('unknown manual task $id');
+    return _manualTaskFromRow(rows.single);
   }
 
   @override

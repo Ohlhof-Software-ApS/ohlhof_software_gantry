@@ -1,6 +1,7 @@
 import 'dart:convert';
 
 import 'room_call_record.dart';
+import 'room_manual_tasks.dart';
 import 'room_models.dart';
 import 'room_store.dart';
 
@@ -23,6 +24,7 @@ class MemoryRoomStore implements RoomStore {
   final Map<String, EscalationDecision> _decisions = {};
   final Map<int, TurnAttachmentData> _attachmentData = {};
   final List<RoomCallRecord> _calls = [];
+  final List<RoomManualTask> _manualTasks = [];
   int _nextTurn = 1;
   int _nextSummary = 1;
   int _nextJournal = 1;
@@ -31,6 +33,7 @@ class MemoryRoomStore implements RoomStore {
   int _nextDecision = 1;
   int _nextAttachment = 1;
   int _nextCall = 1;
+  int _nextManualTask = 1;
 
   /// The shared search tokenizer of both room stores: lowercased distinct tokens of [text] in order, split on every run of non-letter, non-digit characters.
   static List<String> tokenize(String text) {
@@ -427,6 +430,47 @@ class MemoryRoomStore implements RoomStore {
     final before = _calls.length;
     _calls.removeWhere((r) => r.created.isBefore(olderThan));
     return before - _calls.length;
+  }
+
+  @override
+  Future<RoomManualTask> upsertManualTask(RoomManualTask task) async {
+    final key = task.key;
+    for (final t in _manualTasks) {
+      if (t.key == key) return t;
+    }
+    final now = _now();
+    final created = _isEpoch(task.created) ? now : task.created.toUtc();
+    final updated = _isEpoch(task.updated) ? created : task.updated.toUtc();
+    final stored = RoomManualTask(
+      id: _nextManualTask++,
+      runId: task.runId,
+      kind: task.kind,
+      target: task.target,
+      text: task.text.trim(),
+      state: task.state,
+      created: created,
+      updated: updated,
+    );
+    _manualTasks.add(stored);
+    return stored;
+  }
+
+  @override
+  Future<List<RoomManualTask>> listManualTasks({String? state}) async => [
+    for (final t in _manualTasks)
+      if (state == null || t.state == state) t,
+  ]..sort((a, b) => a.id.compareTo(b.id));
+
+  @override
+  Future<RoomManualTask> setManualTaskState(int id, String state) async {
+    if (!ManualTaskState.all.contains(state)) {
+      throw ArgumentError.value(state, 'state', 'unknown manual task state');
+    }
+    final idx = _manualTasks.indexWhere((t) => t.id == id);
+    if (idx < 0) throw RoomStoreException('unknown manual task $id');
+    final updated = _manualTasks[idx].copyWith(state: state, updated: _now());
+    _manualTasks[idx] = updated;
+    return updated;
   }
 
   @override

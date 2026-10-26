@@ -173,10 +173,32 @@ create table if not exists room_calls (
   ],
 );
 
-/// Every room migration in version order: the released `kRoomMigrations` followed by the appended later versions.
-const List<RoomMigration> kAllRoomMigrations = [...kRoomMigrations, kRoomCallRecordsMigration];
+/// Migration 5: the additive `room_manual_tasks` table of manual tasks collected from finished runs.
+const RoomMigration kRoomManualTasksMigration = RoomMigration(
+  version: 5,
+  name: 'manual tasks',
+  statements: [
+    "create table if not exists room_manual_tasks (id bigserial primary key, run_id text not null, "
+        "kind text not null default 'other', target text not null default '', text text not null, "
+        "state text not null default 'open', created timestamptz not null default now(), "
+        'updated timestamptz not null default now(), unique (run_id, kind, target, text))',
+    'create index if not exists room_manual_tasks_state_idx on room_manual_tasks (state, id)',
+  ],
+);
 
-/// Creates the version table when missing and applies every pending migration of `kAllRoomMigrations` in version
+/// The released room migrations up to version 4: `kRoomMigrations` followed by `kRoomCallRecordsMigration` (kept stable).
+const List<RoomMigration> kAllRoomMigrations = [
+  ...kRoomMigrations,
+  kRoomCallRecordsMigration,
+];
+
+/// Every room migration the server applies, in version order: `kAllRoomMigrations` followed by the appended later versions.
+const List<RoomMigration> kCurrentRoomMigrations = [
+  ...kAllRoomMigrations,
+  kRoomManualTasksMigration,
+];
+
+/// Creates the version table when missing and applies every pending migration of `kCurrentRoomMigrations` in version
 /// order, each in its own transaction; returns the versions applied by this call (empty when the schema is current).
 Future<List<int>> applyRoomMigrations(Connection conn) async {
   await conn.execute(
@@ -190,7 +212,7 @@ Future<List<int>> applyRoomMigrations(Connection conn) async {
     for (final r in rows)
       if (r[0] is num) (r[0] as num).toInt(),
   };
-  final pending = [...kAllRoomMigrations]..sort((a, b) => a.version.compareTo(b.version));
+  final pending = [...kCurrentRoomMigrations]..sort((a, b) => a.version.compareTo(b.version));
   final now = <int>[];
   for (final m in pending) {
     if (applied.contains(m.version)) continue;

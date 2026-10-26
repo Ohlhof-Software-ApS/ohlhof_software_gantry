@@ -1,4 +1,5 @@
 import 'room_call_record.dart';
+import 'room_manual_tasks.dart';
 import 'room_models.dart';
 
 /// Persistence contract of the commando room. PostgreSQL is the production
@@ -109,6 +110,15 @@ abstract interface class RoomStore {
 
   /// Deletes call records created strictly before [olderThan] and returns how many were deleted.
   Future<int> pruneCallRecords({required DateTime olderThan});
+
+  /// Inserts [task] when no stored task has the same run id, kind, target and trimmed text (assigning id and times), else returns the stored task unchanged.
+  Future<RoomManualTask> upsertManualTask(RoomManualTask task);
+
+  /// Manual tasks ascending by id, filtered by [state] when given.
+  Future<List<RoomManualTask>> listManualTasks({String? state});
+
+  /// Sets the state of manual task [id] (updated becomes now); an unknown state throws ArgumentError, an unknown id `RoomStoreException`.
+  Future<RoomManualTask> setManualTaskState(int id, String state);
 
   /// Releases resources.
   Future<void> close();
