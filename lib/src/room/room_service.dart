@@ -18,6 +18,7 @@ import 'room_debug_log.dart';
 import 'room_docs.dart';
 import 'room_models.dart';
 import 'room_redactor.dart';
+import 'room_rules.dart';
 import 'room_store.dart';
 import 'room_tools.dart';
 import 'voice_caller.dart';
@@ -89,6 +90,17 @@ const String kRoomForcedFinalLine =
     'Tools are closed now. Answer now with what you have; any toolRequests are ignored. Proposals in this round are '
     'still processed but cannot be corrected any more - do not claim their outcome, the server appends the real '
     'outcome to your answer. Say clearly what you could not verify.';
+
+/// The provenance block of a voice call input: the provenance rules file text, else `kRoomProvenanceRule`.
+String roomProvenanceBlock(RoomRules rules) => rules.provenanceOr(kRoomProvenanceRule);
+
+/// The Tools block of a voice call input: the `## Tools` heading, then for [forced] `kRoomForcedFinalLine` plus the action help, else the open tool help; the tools rules file replaces the help part of both variants.
+String roomToolsBlock({required bool forced, RoomRules rules = const RoomRules.none()}) {
+  final body = forced
+      ? '$kRoomForcedFinalLine\n${rules.toolsOr(roomActionHelpText())}'
+      : rules.toolsOr(kRoomToolHelp);
+  return '## Tools\n$body';
+}
 
 /// The note appended to an answer whose tool rounds were stopped early by the answer cost cap of [capUsd].
 String roomAnswerCapNote(double capUsd) =>
@@ -413,7 +425,7 @@ typedef _ProposeResult = ({_ToolCall call, int? actionId, String reason, String?
 
 /// Orchestrates the commando room: turns with layered memory and a bounded tool loop, search, voice state, inbox and approval-gated actions, guarded by the answer and daily cost caps of `room.yaml`. Knows nothing about HTTP.
 class RoomService {
-  /// Creates the service; every collaborator is injected ([debugLog] defaults to a stdout ring buffer, [prices] to the core defaults, [redactor] to a no-op, [imageCapable] to the provider-based default rule); `actionOutputChars`, `toolResultChars` and `maxProposalsPerKind` override the room.yaml settings when given.
+  /// Creates the service; every collaborator is injected ([debugLog] defaults to a stdout ring buffer, [prices] to the core defaults, [redactor] to a no-op, [imageCapable] to the provider-based default rule); `actionOutputChars`, `toolResultChars` and `maxProposalsPerKind` override the room.yaml settings when given; [rules] fixes the prompt rules (null = read `room/rules` of the config root per call).
   RoomService({
     required this.store,
     required this.voices,
@@ -432,6 +444,7 @@ class RoomService {
     this._actionOutputChars,
     this._toolResultChars,
     this._maxProposalsPerKind,
+    this.rules,
   }) : _now = now ?? _utcNow,
        debugLog = debugLog ?? RoomDebugLog(),
        prices = prices ?? PriceTable.defaults(),
@@ -476,6 +489,9 @@ class RoomService {
   /// Decides whether the route of a voice accepts image input (null = the default rule of `routeSupportsImages`).
   final bool Function(VoiceSpec spec)? imageCapable;
 
+  /// Fixed prompt rules (tests); null loads `room/rules` of the config root on every call.
+  final RoomRules? rules;
+
   final DateTime Function() _now;
 
   final int? _actionOutputChars;
@@ -493,6 +509,8 @@ class RoomService {
   static final RegExp _dayPattern = RegExp(r'^\d{4}-\d{2}-\d{2}$');
 
   static final RegExp _turnLabelPattern = RegExp(r'^\[(?:verbatim|condensed) t(\d+)\]$');
+
+  RoomRules get _rules => rules ?? RoomRules.load(voices.configRoot);
 
   /// Max chars of the action output fed back to voices (head plus tail): the constructor override, else room.yaml `actionOutputChars`.
   int get actionOutputChars => _actionOutputChars ?? voices.settings.actionOutputChars;
@@ -1058,7 +1076,7 @@ class RoomService {
         ..writeln()
         ..writeln(const JsonEncoder.withIndent('  ').convert(item.toJson()))
         ..writeln()
-        ..writeln(kRoomProvenanceRule);
+        ..writeln(roomProvenanceBlock(_rules));
       final recorded = <_PendingCall>[];
       final Map<String, dynamic> json;
       try {
@@ -1176,7 +1194,7 @@ class RoomService {
 
   String _systemFor(VoiceSpec spec) {
     final base = voices.systemPromptFor(spec.id);
-    if (spec.id == 'lead') return leadSystemPrompt(base);
+    if (spec.id == 'lead') return leadSystemPrompt(base, memoryInstructions: _rules.memory);
     return base;
   }
 
@@ -1226,6 +1244,7 @@ class RoomService {
     List<String> pending = const [],
     String imageNote = '',
   }) {
+    final rules = _rules;
     final sb = StringBuffer();
     if (pending.isNotEmpty) {
       sb.writeln('## Tool results of approved actions');
@@ -1242,10 +1261,9 @@ class RoomService {
     if (imageNote.isNotEmpty) sb.writeln(imageNote);
     sb
       ..writeln()
-      ..writeln(kRoomProvenanceRule)
+      ..writeln(roomProvenanceBlock(rules))
       ..writeln()
-      ..writeln('## Tools')
-      ..writeln(forced ? '$kRoomForcedFinalLine\n${roomActionHelpText()}' : kRoomToolHelp);
+      ..writeln(roomToolsBlock(forced: forced, rules: rules));
     if (calls.isNotEmpty) {
       sb
         ..writeln()

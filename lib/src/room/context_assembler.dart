@@ -148,11 +148,12 @@ Every claim keeps its provenance label.''';
 const String kRunFolderUtcNote =
     'Run ids (yyyy-mm-dd_hhmm prefix) and every timestamp in run folders are UTC; convert with the server time given in your context.';
 
-/// [base] with [kLeadMemoryInstructions] and then [kRunFolderUtcNote] appended (each only when missing).
-String leadSystemPrompt(String base) {
+/// [base] with the memory block ([memoryInstructions] when given, else [kLeadMemoryInstructions]) and then [kRunFolderUtcNote] appended (each only when missing).
+String leadSystemPrompt(String base, {String? memoryInstructions}) {
+  final memory = memoryInstructions ?? kLeadMemoryInstructions;
   final parts = <String>[
     if (base.trim().isNotEmpty) base.trimRight(),
-    if (!base.contains(kLeadMemoryInstructions)) kLeadMemoryInstructions,
+    if (!base.contains(memory)) memory,
     if (!base.contains(kRunFolderUtcNote)) kRunFolderUtcNote,
   ];
   return parts.join('\n\n');
