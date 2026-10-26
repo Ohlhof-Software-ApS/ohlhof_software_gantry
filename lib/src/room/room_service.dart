@@ -29,7 +29,7 @@ const int kRoomMaxToolRounds = 4;
 /// Maximum number of tool requests executed per round.
 const int kRoomMaxToolRequestsPerRound = 6;
 
-/// Maximum propose attempts per action kind in one turn (the first try plus one correction).
+/// Maximum refused (validation) proposals per action kind in one answer (the first try plus one correction); further proposals of that kind are refused unvalidated.
 const int kRoomMaxProposeAttemptsPerKind = 2;
 
 /// Max chars of the error stored with a failed user turn.
@@ -63,10 +63,10 @@ Items labelled [condensed tN] or [journal YYYY-MM-DD] are summaries, not the ori
 Before you assert a specific (a number, a path, a quote, the wording of a decision) that you only know from a summary, fetch it first: recall(turnId) returns the verbatim turn, open(artefactRef) returns bounded file content. Keep the provenance label with every claim.''';
 
 const String _kProposalFeedback =
-    'Each proposal is answered under "Tool results" as "proposed action #id" or "refused" with the reason; you may '
-    'correct a refused proposal once (at most 2 attempts per kind in one turn). Your answer must name exactly the '
-    'actions that were proposed (with their #id) and those that were refused - never claim a proposal that is not '
-    'listed as proposed.';
+    'Each proposal is answered under "Tool results" as "proposed action #id" or "refused" with the reason. You may '
+    'propose up to maxProposalsPerKind actions of one kind per answer (room/room.yaml, default 8), and you may correct '
+    'a refused proposal once. Your answer must name exactly the actions that were proposed (with their #id) and those '
+    'that were refused - never claim a proposal that is not listed as proposed.';
 
 /// The tool help shown while tools are open (the action part is generated from the action definitions).
 final String kRoomToolHelp = '''
@@ -409,9 +409,11 @@ typedef _Outcome = ({int? id, String kind, String reason});
 
 typedef _Assembly = ({AssembledContext ctx, List<Turn> included});
 
+typedef _ProposeResult = ({_ToolCall call, int? actionId, String reason, String? warning});
+
 /// Orchestrates the commando room: turns with layered memory and a bounded tool loop, search, voice state, inbox and approval-gated actions, guarded by the answer and daily cost caps of `room.yaml`. Knows nothing about HTTP.
 class RoomService {
-  /// Creates the service; every collaborator is injected ([debugLog] defaults to a stdout ring buffer, [prices] to the core defaults, [redactor] to a no-op, [imageCapable] to the provider-based default rule).
+  /// Creates the service; every collaborator is injected ([debugLog] defaults to a stdout ring buffer, [prices] to the core defaults, [redactor] to a no-op, [imageCapable] to the provider-based default rule); `actionOutputChars`, `toolResultChars` and `maxProposalsPerKind` override the room.yaml settings when given.
   RoomService({
     required this.store,
     required this.voices,
@@ -427,6 +429,9 @@ class RoomService {
     PriceTable? prices,
     RoomRedactor? redactor,
     this.imageCapable,
+    this._actionOutputChars,
+    this._toolResultChars,
+    this._maxProposalsPerKind,
   }) : _now = now ?? _utcNow,
        debugLog = debugLog ?? RoomDebugLog(),
        prices = prices ?? PriceTable.defaults(),
@@ -473,6 +478,12 @@ class RoomService {
 
   final DateTime Function() _now;
 
+  final int? _actionOutputChars;
+
+  final int? _toolResultChars;
+
+  final int? _maxProposalsPerKind;
+
   final Map<String, Map<String, List<String>>> _pendingToolResults = {};
 
   final Map<int, String> _proposers = {};
@@ -482,6 +493,15 @@ class RoomService {
   static final RegExp _dayPattern = RegExp(r'^\d{4}-\d{2}-\d{2}$');
 
   static final RegExp _turnLabelPattern = RegExp(r'^\[(?:verbatim|condensed) t(\d+)\]$');
+
+  /// Max chars of the action output fed back to voices (head plus tail): the constructor override, else room.yaml `actionOutputChars`.
+  int get actionOutputChars => _actionOutputChars ?? voices.settings.actionOutputChars;
+
+  /// Max chars of one read-tool result fed back to voices (head plus tail): the constructor override, else room.yaml `toolResultChars`.
+  int get toolResultChars => _toolResultChars ?? voices.settings.toolResultChars;
+
+  /// Max accepted proposals of one action kind per answer: the constructor override, else room.yaml `maxProposalsPerKind`.
+  int get maxProposalsPerKind => _maxProposalsPerKind ?? voices.settings.maxProposalsPerKind;
 
   /// True when the route of [spec] accepts images: the injected rule, else provider kind anthropic, else a provider with id claude.
   bool routeSupportsImages(VoiceSpec spec) {
@@ -818,7 +838,8 @@ class RoomService {
       });
       final system = _systemFor(spec);
       final calls = <_ToolCall>[];
-      final attemptsByKind = <String, int>{};
+      final proposedByKind = <String, int>{};
+      final refusedByKind = <String, int>{};
       final seen = <String>{};
       final outcomes = <_Outcome>[];
       final answerCap = voices.settings.answerCostCapUsd;
@@ -856,7 +877,7 @@ class RoomService {
           });
         }
         for (final p in proposals) {
-          final r = await _propose(p, voice, roomId, attemptsByKind);
+          final r = await _propose(p, voice, roomId, proposedByKind, refusedByKind);
           final call = _redacted(r.call);
           calls.add(call);
           if (r.actionId != null) proposedIds.add(r.actionId!);
@@ -978,29 +999,34 @@ class RoomService {
     yield RoomTurnEvent('done', {'turnId': doneId});
   }
 
-  Future<({_ToolCall call, int? actionId, String reason, String? warning})> _propose(
+  Future<_ProposeResult> _propose(
     _Proposal p,
     String voice,
     String roomId,
-    Map<String, int> attemptsByKind,
+    Map<String, int> proposedByKind,
+    Map<String, int> refusedByKind,
   ) async {
     final kind = p.kind;
+    final kindLabel = kind.isEmpty ? '(no kind)' : kind;
     final args = jsonEncode({'kind': kind, 'params': p.params});
-    final label = '[propose ${kind.isEmpty ? '(no kind)' : kind}]';
-    final attempts = (attemptsByKind[kind] ?? 0) + 1;
-    if (attempts > kRoomMaxProposeAttemptsPerKind) {
-      const reason = 'no further correction allowed in this turn';
-      return (
-        call: _ToolCall(tool: 'propose', arg: args, label: label, text: 'refused ($kind): $reason'),
-        actionId: null,
-        reason: reason,
-        warning: 'proposed action $kind refused: $reason',
-      );
+    final label = '[propose $kindLabel]';
+    _ProposeResult refuse(String reason) => (
+      call: _ToolCall(tool: 'propose', arg: args, label: label, text: 'refused ($kind): $reason'),
+      actionId: null,
+      reason: reason,
+      warning: 'proposed action $kind refused: $reason',
+    );
+    if ((refusedByKind[kind] ?? 0) >= kRoomMaxProposeAttemptsPerKind) {
+      return refuse('no further correction allowed in this turn');
     }
-    attemptsByKind[kind] = attempts;
+    final limit = maxProposalsPerKind;
+    if ((proposedByKind[kind] ?? 0) >= limit) {
+      return refuse('at most $limit proposals of kind $kindLabel per answer');
+    }
     try {
       final action = await actions.propose(kind: kind, params: p.params, proposedBy: voice, roomId: roomId);
       _proposers[action.id] = voice;
+      proposedByKind[kind] = (proposedByKind[kind] ?? 0) + 1;
       return (
         call: _ToolCall(
           tool: 'propose',
@@ -1013,13 +1039,8 @@ class RoomService {
         warning: null,
       );
     } catch (e) {
-      final reason = e is RoomActionException ? e.message : 'propose failed: $e';
-      return (
-        call: _ToolCall(tool: 'propose', arg: args, label: label, text: 'refused ($kind): $reason'),
-        actionId: null,
-        reason: reason,
-        warning: 'proposed action $kind refused: $reason',
-      );
+      refusedByKind[kind] = (refusedByKind[kind] ?? 0) + 1;
+      return refuse(e is RoomActionException ? e.message : 'propose failed: $e');
     }
   }
 
@@ -1081,7 +1102,7 @@ class RoomService {
   Future<List<RoomAction>> listActions({String? roomId, String? status}) =>
       store.listActions(roomId: roomId, status: status);
 
-  /// Approves and executes the proposed action [id] (the only path that executes anything; a dangerous command needs [confirm]); an answer action executed with exit code 0 records its escalation as handled, an executed or failed command or write_file is stored as a tool turn and fed back to the proposing voice.
+  /// Approves and executes the proposed action [id] (the only path that executes anything; a dangerous command needs [confirm]); an answer action executed with exit code 0 records its escalation as handled, and every executed or failed action of any kind is stored as a tool turn and fed back to the proposing voice.
   Future<RoomAction> approveAction(String id, {bool confirm = false}) async {
     final action = await actions.approve(id, confirm: confirm);
     if (_isExecutedAnswer(action)) await _recordHandled(action);
@@ -1098,23 +1119,31 @@ class RoomService {
   String _toolResultText(RoomAction a) {
     final tail = a.outputTail.trim();
     final error = a.error.trim();
-    final body = StringBuffer();
-    if (tail.isNotEmpty) body.write(a.outputTail);
-    if (error.isNotEmpty) {
-      if (body.isNotEmpty) body.write('\n');
-      body.write('error: ${a.error}');
-    }
     final String head;
-    if (a.kind == ActionKind.command) {
-      head = 'tool result (command #${a.id}, exit ${a.exitCode ?? '-'}):';
+    final String body;
+    if (a.kind == ActionKind.command || a.kind == ActionKind.writeFile) {
+      final sb = StringBuffer();
+      if (tail.isNotEmpty) sb.write(a.outputTail);
+      if (error.isNotEmpty) {
+        if (sb.isNotEmpty) sb.write('\n');
+        sb.write('error: ${a.error}');
+      }
+      body = sb.toString();
+      if (a.kind == ActionKind.command) {
+        head = 'tool result (command #${a.id}, exit ${a.exitCode ?? '-'}):';
+      } else {
+        head = 'tool result (write_file #${a.id}, ${a.status}, ${a.params['path'] ?? ''}):';
+      }
     } else {
-      head = 'tool result (write_file #${a.id}, ${a.status}, ${a.params['path'] ?? ''}):';
+      final exit = a.exitCode == null ? '' : ', exit ${a.exitCode}';
+      head = 'tool result (${a.kind} #${a.id}, ${a.status}$exit):';
+      body = tail.isNotEmpty ? a.outputTail : (error.isNotEmpty ? 'error: ${a.error}' : '(no output)');
     }
-    return redactor.redact(body.isEmpty ? head : '$head\n$body');
+    final capped = body.isEmpty ? '' : capHeadTail(body, maxChars: actionOutputChars);
+    return redactor.redact(capped.isEmpty ? head : '$head\n$capped');
   }
 
   Future<void> _feedBack(RoomAction action) async {
-    if (action.kind != ActionKind.command && action.kind != ActionKind.writeFile) return;
     if (action.status != ActionStatus.executed && action.status != ActionStatus.failed) return;
     final text = _toolResultText(action);
     final voice = _proposers.remove(action.id) ?? 'lead';
@@ -1259,7 +1288,7 @@ class RoomService {
   static String _refLabel(String ref) => '[artefact $ref]';
 
   _ToolCall _fromResult(String tool, String arg, String label, RoomToolResult r) =>
-      _ToolCall(tool: tool, arg: arg, label: label, text: r.text, truncated: r.truncated);
+      _capped(tool, arg, label, r.text, truncated: r.truncated);
 
   static String _prettyRequest(String raw) {
     try {
@@ -1269,9 +1298,15 @@ class RoomService {
     }
   }
 
-  _ToolCall _capped(String tool, String arg, String label, String text) {
-    final capped = capOutput(text);
-    return _ToolCall(tool: tool, arg: arg, label: label, text: capped, truncated: capped.length != text.length);
+  _ToolCall _capped(String tool, String arg, String label, String text, {bool truncated = false}) {
+    final capped = capToolResult(text, maxChars: toolResultChars);
+    return _ToolCall(
+      tool: tool,
+      arg: arg,
+      label: label,
+      text: capped,
+      truncated: truncated || capped.length != text.length,
+    );
   }
 
   Future<_ToolCall> _readCall(String roomId, String arg) async {
@@ -1356,20 +1391,20 @@ class RoomService {
             return _ToolCall(tool: tool, arg: arg, label: '[recall $arg]', text: 'error: recall needs a turn id');
           }
           final r = await recallTools.recall(id);
-          return _ToolCall(
-            tool: tool,
-            arg: arg,
-            label: r.label,
-            text: r.ok ? r.text : 'error: ${r.error}',
+          return _capped(
+            tool,
+            arg,
+            r.label,
+            r.ok ? r.text : 'error: ${r.error}',
             truncated: r.text.contains(kRoomTruncationMarker),
           );
         case 'open':
           final r = await recallTools.open(arg);
-          return _ToolCall(
-            tool: tool,
-            arg: arg,
-            label: r.label,
-            text: r.ok ? r.text : 'error: ${r.error}',
+          return _capped(
+            tool,
+            arg,
+            r.label,
+            r.ok ? r.text : 'error: ${r.error}',
             truncated: r.text.contains(kRoomTruncationMarker),
           );
         case 'read_call':
