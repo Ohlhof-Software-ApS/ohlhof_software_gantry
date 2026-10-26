@@ -16,6 +16,7 @@ import 'room_actions.dart';
 import 'room_call_record.dart';
 import 'room_debug_log.dart';
 import 'room_docs.dart';
+import 'room_manual_tasks.dart';
 import 'room_models.dart';
 import 'room_redactor.dart';
 import 'room_rules.dart';
@@ -53,6 +54,34 @@ const String kRoomActionSummaryPrefix = '[server] actions: ';
 
 /// Max debug-log lines one read_log tool call returns.
 const int kRoomReadLogMaxLines = 100;
+
+/// The heading of the context block listing the open manual tasks of finished runs (lead calls only).
+const String kRoomManualTasksHeading = '## Open manual tasks from runs';
+
+/// The instruction of the open manual tasks block: raise them until Frank resolves or dismisses them.
+const String kRoomManualTasksInstruction =
+    'These manual tasks from finished runs are still open. Raise them with Frank (run id, what to do) in your answer '
+    'until he marks them done or dismisses them in the Inbox; never claim one is done yourself.';
+
+/// The lead context block of [open] manual tasks: '' when empty, else heading, instruction and one line per task.
+String roomManualTasksBlock(List<RoomManualTask> open) {
+  if (open.isEmpty) return '';
+  final sb = StringBuffer()
+    ..writeln(kRoomManualTasksHeading)
+    ..writeln(kRoomManualTasksInstruction);
+  for (var i = 0; i < open.length; i++) {
+    final t = open[i];
+    final target = t.target.trim();
+    final head = target.isEmpty ? '- [${t.runId}] ${t.kind}' : '- [${t.runId}] ${t.kind} $target';
+    final line = '$head: ${t.text.trim()} (#${t.id})';
+    if (i == open.length - 1) {
+      sb.write(line);
+    } else {
+      sb.writeln(line);
+    }
+  }
+  return sb.toString();
+}
 
 /// The input line telling a voice that [count] images were attached but cannot be read on its route.
 String roomImagesUnreadableLine(int count) => '[$count image(s) from Frank: $kRoomImagesUnreadableNote]';
@@ -610,6 +639,38 @@ class RoomService {
   /// True when [id] is a configured voice.
   bool isKnownVoice(String id) => voices.has(id);
 
+  /// Collects the manual tasks of finished runs below the Gantry home into the store (collector errors are logged, never thrown) and returns every stored task.
+  Future<List<RoomManualTask>> syncManualTasks() async {
+    try {
+      await collectManualTasks(store, home: actions.home);
+    } catch (e) {
+      debugLog.add(redactor.redact('room: collecting manual tasks failed: $e'));
+    }
+    return store.listManualTasks();
+  }
+
+  /// The stored manual tasks in state open.
+  Future<List<RoomManualTask>> openManualTasks() => store.listManualTasks(state: ManualTaskState.open);
+
+  /// Sets the state of manual task [id]; null for an unknown id, an unknown state throws ArgumentError.
+  Future<RoomManualTask?> setManualTaskState(int id, String state) async {
+    try {
+      return await store.setManualTaskState(id, state);
+    } on RoomStoreException {
+      return null;
+    }
+  }
+
+  Future<String> _manualTasksBlock() async {
+    try {
+      await syncManualTasks();
+      return roomManualTasksBlock(await openManualTasks());
+    } catch (e) {
+      debugLog.add(redactor.redact('room: reading the open manual tasks failed: $e'));
+      return '';
+    }
+  }
+
   /// Per voice: turns since it last spoke, whether the nudge threshold is exceeded, its availability and its missing or unreadable docs.
   Future<List<Map<String, Object?>>> voiceState(String roomId) async {
     final all = await store.listTurns(roomId);
@@ -855,6 +916,7 @@ class RoomService {
         'memoryTokens': ctx.memoryTokens,
       });
       final system = _systemFor(spec);
+      final tasksBlock = voice == 'lead' ? await _manualTasksBlock() : '';
       final calls = <_ToolCall>[];
       final proposedByKind = <String, int>{};
       final refusedByKind = <String, int>{};
@@ -866,7 +928,10 @@ class RoomService {
       Map<String, dynamic> json;
       while (true) {
         final forced = round >= kRoomMaxToolRounds || capReached;
-        final sections = await _liveSections(roomId, spec, assembly);
+        final sections = [
+          ...await _liveSections(roomId, spec, assembly),
+          if (tasksBlock.isNotEmpty) redactor.redact(tasksBlock),
+        ];
         json = await _invoke(
           spec,
           system,

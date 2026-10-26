@@ -11,6 +11,7 @@ import 'path_roots.dart';
 import 'room_actions.dart';
 import 'room_call_record.dart';
 import 'room_debug_log.dart';
+import 'room_manual_tasks.dart';
 import 'room_models.dart';
 import 'room_redactor.dart';
 import 'room_service.dart';
@@ -224,6 +225,8 @@ class RoomRouter {
     ..get('/room/inbox', _inbox)
     ..post('/room/inbox/<escId>/draft', _draft)
     ..post('/room/inbox/<escId>/answer', _answer)
+    ..get('/room/manual-tasks', _manualTasks)
+    ..post('/room/manual-tasks/<id>/state', _manualTaskState)
     ..get('/room/actions', _listActions)
     ..post('/room/actions/<id>/approve', _approve)
     ..post('/room/actions/<id>/reject', _reject)
@@ -714,6 +717,44 @@ class RoomRouter {
       );
       if (action == null) return _json(404, {'error': 'unknown escalation $escId'});
       return _safe(200, {'action': action.toJson()});
+    });
+  }
+
+  static String _statesText() => ManualTaskState.all.join(', ');
+
+  Future<Response> _manualTasks(Request req) async {
+    final g = _gate(req);
+    if (g != null) return g;
+    final state = _str(req.url.queryParameters['state']);
+    if (state != null && !ManualTaskState.all.contains(state)) {
+      return _json(400, {'error': 'state must be one of ${_statesText()}, got "$state"'});
+    }
+    return _guard(() async {
+      final all = await service!.syncManualTasks();
+      return _safe(200, {
+        'tasks': [
+          for (final t in all)
+            if (state == null || t.state == state) t.toJson(),
+        ],
+      });
+    });
+  }
+
+  Future<Response> _manualTaskState(Request req, String id) async {
+    final g = _gate(req);
+    if (g != null) return g;
+    final n = int.tryParse(id);
+    if (n == null) return _json(400, {'error': 'manual task id must be an integer, got "$id"'});
+    final body = await _body(req);
+    if (body == null) return _json(400, {'error': 'body must be a JSON object, e.g. {"state": "done"}'});
+    final state = _str(body['state']);
+    if (state == null || !ManualTaskState.all.contains(state)) {
+      return _json(400, {'error': 'state must be one of ${_statesText()}, got "${state ?? ''}"'});
+    }
+    return _guard(() async {
+      final task = await service!.setManualTaskState(n, state);
+      if (task == null) return _json(404, {'error': 'unknown manual task $id; list them via GET /room/manual-tasks'});
+      return _safe(200, {'task': task.toJson()});
     });
   }
 
