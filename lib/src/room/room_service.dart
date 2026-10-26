@@ -31,7 +31,7 @@ const int kRoomMaxToolRounds = 4;
 /// Maximum number of tool requests executed per round.
 const int kRoomMaxToolRequestsPerRound = 6;
 
-/// Maximum refused (validation) proposals per action kind in one answer (the first try plus one correction); further proposals of that kind are refused unvalidated.
+/// Refused (validation) proposals per action kind in one answer after which a further refusal is marked as the end of corrections; new valid proposals of that kind are still proposed up to the proposal limit.
 const int kRoomMaxProposeAttemptsPerKind = 2;
 
 /// Max chars of the error stored with a failed user turn.
@@ -1105,9 +1105,6 @@ class RoomService {
       reason: reason,
       warning: 'proposed action $kind refused: $reason',
     );
-    if ((refusedByKind[kind] ?? 0) >= kRoomMaxProposeAttemptsPerKind) {
-      return refuse('no further correction allowed in this turn');
-    }
     final limit = maxProposalsPerKind;
     if ((proposedByKind[kind] ?? 0) >= limit) {
       return refuse('at most $limit proposals of kind $kindLabel per answer');
@@ -1128,8 +1125,12 @@ class RoomService {
         warning: null,
       );
     } catch (e) {
-      refusedByKind[kind] = (refusedByKind[kind] ?? 0) + 1;
-      return refuse(e is RoomActionException ? e.message : 'propose failed: $e');
+      final refused = (refusedByKind[kind] ?? 0) + 1;
+      refusedByKind[kind] = refused;
+      final reason = e is RoomActionException ? e.message : 'propose failed: $e';
+      return refuse(
+        refused >= kRoomMaxProposeAttemptsPerKind ? '$reason; no further correction allowed in this turn' : reason,
+      );
     }
   }
 
@@ -1594,9 +1595,9 @@ class RoomService {
             case 'run_escalations':
               r = await runs.escalations(arg);
             case 'run_review':
-              r = await runs.review(arg);
+              r = await runs.review(arg, maxChars: toolResultChars);
             default:
-              r = await runs.report(arg);
+              r = await runs.report(arg, maxChars: toolResultChars);
           }
           return _fromResult(tool, arg, _refLabel('$tool $arg'.trim()), r);
         default:

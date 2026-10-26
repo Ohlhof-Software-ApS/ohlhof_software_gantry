@@ -467,6 +467,7 @@ class RoomActions {
     shell: shell,
     timeout: commandTimeout,
     tailChars: actionOutputChars,
+    keepHead: true,
   );
 
   /// The developer repo path of [project] ('' = the only project) of run [runId], read from the run's workspace.yaml (config root first, then the frozen copy in the run folder); throws [RoomActionException] (400) naming the runId.

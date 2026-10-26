@@ -1,10 +1,5 @@
-@TestOn('mac-os || linux')
-library;
-
 import 'dart:io';
 
-import 'package:ohlhof_software_ai_core/workspace.dart';
-import 'package:ohlhof_software_gantry/src/config/run_config.dart';
 import 'package:ohlhof_software_gantry/src/room/context_assembler.dart';
 import 'package:ohlhof_software_gantry/src/room/escalation_inbox.dart';
 import 'package:ohlhof_software_gantry/src/room/memory_room_store.dart';
@@ -21,47 +16,37 @@ import 'package:test/test.dart';
 
 import 'support/fake_provider.dart';
 
-class _Shell extends ShellRunner {
-  _Shell() : super();
-
-  @override
-  Future<ShellResult> runProcess(
-    String executable,
-    List<String> args, {
-    required String workingDirectory,
-    Map<String, String> environment = const {},
-    bool includeParentEnvironment = false,
-    Duration timeout = ShellRunner.defaultTimeout,
-    CancelSignal? cancel,
-    void Function(String chunk)? onOutput,
-  }) async =>
-      const ShellResult(exitCode: 0, output: 'ok', timedOut: false, cancelled: false, durationMs: 1);
-}
-
 void main() {
   late Directory tmp;
   late String root;
-  late String home;
-  late String cfg;
-  late MemoryRoomStore store;
-  late FakeProvider provider;
-  late RoomService service;
 
-  Future<void> build(List<Map<String, Object?>> proposals, {int? maxProposals}) async {
-    store = MemoryRoomStore();
-    provider = FakeProvider('fake', [
-      <String, Object?>{'answer': 'proposing', 'proposedActions': proposals},
-      <String, Object?>{'answer': 'done'},
+  setUp(() {
+    tmp = Directory.systemTemp.createTempSync('gantry_proposal_limit_');
+    root = tmp.resolveSymbolicLinksSync();
+  });
+
+  tearDown(() => tmp.deleteSync(recursive: true));
+
+  Future<({List<RoomTurnEvent> events, List<RoomAction> actions})> runTurn(
+    List<Map<String, String>> proposals, {
+    String roomYaml = '',
+  }) async {
+    Directory('$root/room').createSync(recursive: true);
+    File('$root/room/voices.yaml').writeAsStringSync('defaultRoute: claude:claude-test\n');
+    if (roomYaml.isNotEmpty) File('$root/room/room.yaml').writeAsStringSync(roomYaml);
+    final store = MemoryRoomStore();
+    await store.ensureRoom();
+    final voices = VoiceConfig.load(root);
+    final provider = FakeProvider('claude', [
+      {'answer': '', 'toolRequests': <Object>[], 'proposedActions': proposals},
+      {'answer': 'done', 'toolRequests': <Object>[], 'proposedActions': <Object>[]},
     ]);
-    final voices = VoiceConfig.defaults(
-      cfg,
-      defaultRoute: const RouteSpec(role: 'room', providerId: 'fake', model: 'fake-model'),
-    );
     final roots = PathRoots([root]);
-    service = RoomService(
+    final home = '$root/home';
+    final service = RoomService(
       store: store,
       voices: voices,
-      caller: VoiceCaller(config: voices, providers: {'fake': provider}, roots: roots),
+      caller: VoiceCaller(config: voices, providers: {'claude': provider}),
       assembler: ContextAssembler(store),
       recallTools: RecallTools(store, roots),
       tools: RoomTools(roots: roots),
@@ -69,66 +54,52 @@ void main() {
       actions: RoomActions(
         store: store,
         home: home,
-        configRoot: cfg,
-        gantryBin: '/opt/gantry/bin/gantry',
-        shell: _Shell(),
-        environment: {'PATH': '/usr/bin:/bin', 'HOME': home},
+        configRoot: root,
+        gantryBin: 'gantry',
+        environment: const {'PATH': '/usr/bin:/bin'},
+        readRoots: roots,
       ),
       debugLog: RoomDebugLog(sink: (_) {}),
-      maxProposalsPerKind: maxProposals,
     );
-    await store.ensureRoom();
+    final events = await service.postTurn(roomId: kGeneralRoomId, prompt: 'go').toList();
+    return (events: events, actions: await store.listActions());
   }
 
-  Map<String, Object?> command(String line) => {'kind': 'command', 'command': line, 'cwd': root};
-
-  Future<List<RoomAction>> proposed(String kind) async => [
-    for (final a in await store.listActions(status: ActionStatus.proposed))
-      if (a.kind == kind) a,
+  List<String> warnings(List<RoomTurnEvent> events) => [
+    for (final e in events)
+      if (e.name == 'warning') '${e.data['message']}',
   ];
 
-  setUp(() {
-    tmp = Directory.systemTemp.createTempSync('gantry_room_proposal_limit_');
-    root = tmp.resolveSymbolicLinksSync();
-    home = '$root/home';
-    cfg = '$root/config';
-    Directory(home).createSync(recursive: true);
-    Directory(cfg).createSync(recursive: true);
-  });
-
-  tearDown(() => tmp.deleteSync(recursive: true));
-
   test('an answer with five command proposals gets all five proposed', () async {
-    await build([for (var i = 1; i <= 5; i++) command('echo $i')]);
-    await service.postTurn(roomId: kGeneralRoomId, prompt: 'run five checks').toList();
-    expect(await proposed(ActionKind.command), hasLength(5));
-    expect(provider.requests.last.input, isNot(contains('refused (command)')));
-  });
-
-  test('a configured maxProposalsPerKind refuses the proposal above the limit', () async {
-    await build([command('echo 1'), command('echo 2'), command('echo 3')], maxProposals: 2);
-    await service.postTurn(roomId: kGeneralRoomId, prompt: 'run three checks').toList();
-    expect(await proposed(ActionKind.command), hasLength(2));
-    expect(
-      provider.requests.last.input,
-      contains('refused (command): at most 2 proposals of kind command per answer'),
-    );
+    final r = await runTurn([
+      for (var i = 1; i <= 5; i++) {'kind': 'command', 'command': 'echo $i', 'cwd': root},
+    ]);
+    expect(r.actions, hasLength(5));
+    expect(r.actions.every((a) => a.status == ActionStatus.proposed), isTrue);
+    expect(r.actions.every((a) => a.kind == ActionKind.command), isTrue);
+    expect(warnings(r.events).where((w) => w.contains('refused')), isEmpty);
   });
 
   test('the correction limit counts only refused proposals of a kind', () async {
-    await build([
-      {'kind': 'write_file', 'path': 'notes/a.md', 'content': 'x'},
-      {'kind': 'write_file', 'path': 'notes/b.md', 'content': 'x'},
-      {'kind': 'write_file', 'path': 'notes/c.md', 'content': 'x'},
-      command('echo a'),
-      command('echo b'),
-      command('echo c'),
+    final r = await runTurn([
+      {'kind': 'command', 'command': 'echo a', 'cwd': 'relative/a'},
+      {'kind': 'command', 'command': 'echo b', 'cwd': 'relative/b'},
+      {'kind': 'command', 'command': 'echo c', 'cwd': root},
+      {'kind': 'command', 'command': 'echo d', 'cwd': root},
     ]);
-    await service.postTurn(roomId: kGeneralRoomId, prompt: 'write notes').toList();
-    final input = provider.requests.last.input;
-    expect('refused (write_file):'.allMatches(input).length, 3);
-    expect('refused (write_file): no further correction allowed in this turn'.allMatches(input).length, 1);
-    expect(await proposed(ActionKind.writeFile), isEmpty);
-    expect(await proposed(ActionKind.command), hasLength(3));
+    expect(r.actions, hasLength(2));
+    expect(r.actions.map((a) => a.params['command']).toSet(), {'echo c', 'echo d'});
+    final refused = warnings(r.events).where((w) => w.contains('refused')).toList();
+    expect(refused, hasLength(2));
+    expect(refused.first, isNot(contains('no further correction allowed')));
+    expect(refused.last, contains('no further correction allowed'));
+  });
+
+  test('maxProposalsPerKind from room.yaml caps new proposals of one kind', () async {
+    final r = await runTurn([
+      for (var i = 1; i <= 4; i++) {'kind': 'command', 'command': 'echo $i', 'cwd': root},
+    ], roomYaml: 'maxProposalsPerKind: 3\n');
+    expect(r.actions, hasLength(3));
+    expect(warnings(r.events).any((w) => w.contains('at most 3 proposals of kind command')), isTrue);
   });
 }

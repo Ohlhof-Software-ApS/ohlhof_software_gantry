@@ -86,8 +86,8 @@ class RunReaders {
     return RoomToolResult.capped('run_escalations', sb.toString());
   }
 
-  /// The review.md of the review step, the recorded review (pretty JSON) and any `review-*.md` files of the run folder.
-  Future<RoomToolResult> review(String runId) async {
+  /// The review.md of the review step, the recorded review (pretty JSON) and any `review-*.md` files of the run folder, cut to head plus tail at [maxChars] (the room passes room.yaml `toolResultChars`).
+  Future<RoomToolResult> review(String runId, {int maxChars = kRoomToolOutputCap}) async {
     final error = checkRunId(runId);
     if (error != null) return RoomToolResult.denied('run_review', error);
     final folder = await RunFolder.open(home, runId);
@@ -115,17 +115,21 @@ class RunReaders {
         ..writeln('## ${f.uri.pathSegments.last}')
         ..writeln(f.readAsStringSync());
     }
-    if (sb.isEmpty) return RoomToolResult.capped('run_review', 'no review yet for $runId');
-    return RoomToolResult.capped('run_review', sb.toString());
+    if (sb.isEmpty) return RoomToolResult.capped('run_review', 'no review yet for $runId', maxChars: maxChars);
+    return RoomToolResult.capped('run_review', sb.toString(), maxChars: maxChars);
   }
 
-  /// The content of REPORT.md, or `no report yet`.
-  Future<RoomToolResult> report(String runId) async {
+  /// The content of REPORT.md, or `no report yet`, cut to head plus tail at [maxChars] (the room passes room.yaml `toolResultChars`).
+  Future<RoomToolResult> report(String runId, {int maxChars = kRoomToolOutputCap}) async {
     final error = checkRunId(runId);
     if (error != null) return RoomToolResult.denied('run_report', error);
     final folder = await RunFolder.open(home, runId);
     final file = File(folder.reportPath);
-    return RoomToolResult.capped('run_report', file.existsSync() ? file.readAsStringSync() : 'no report yet');
+    return RoomToolResult.capped(
+      'run_report',
+      file.existsSync() ? file.readAsStringSync() : 'no report yet',
+      maxChars: maxChars,
+    );
   }
 
   /// The escalations of [runId] (empty for invalid or unknown runs).

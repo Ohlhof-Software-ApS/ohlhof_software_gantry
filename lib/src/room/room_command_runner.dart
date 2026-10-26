@@ -4,6 +4,7 @@ import 'package:ohlhof_software_ai_core/workspace.dart' show ShellResult, ShellR
 
 import 'path_roots.dart';
 import 'room_file_writer.dart' show isAbsoluteRoomPath, kRoomAmbiguousLocation;
+import 'room_tools.dart' show capHeadTail;
 
 /// Default timeout of one command action.
 const Duration kRoomCommandDefaultTimeout = Duration(seconds: 300);
@@ -68,7 +69,7 @@ class RoomCommandResult {
 
 /// Runs approved command actions through the user's shell with a timeout and a redacted, bounded output tail.
 class RoomCommandRunner {
-  /// Creates the runner; [environment] defaults to the full server environment (`GANTRY_SERVER_TOKEN` is always removed), [redact] to identity.
+  /// Creates the runner; [environment] defaults to the full server environment (`GANTRY_SERVER_TOKEN` is always removed), [redact] to identity; [keepHead] cuts long output to head plus tail instead of the tail only.
   RoomCommandRunner({
     required this.readRoots,
     List<String> denyPatterns = kDefaultCommandDenyPatterns,
@@ -78,6 +79,7 @@ class RoomCommandRunner {
     this.timeout = kRoomCommandDefaultTimeout,
     this.tailChars = kRoomCommandTailChars,
     this._shellPath,
+    this.keepHead = false,
   }) : denyPatterns = List.unmodifiable(denyPatterns),
        environment = Map.unmodifiable(_childEnv(environment ?? Platform.environment)),
        _redact = redact ?? _identity,
@@ -100,6 +102,9 @@ class RoomCommandRunner {
 
   /// Max chars of the output tail.
   final int tailChars;
+
+  /// True when output above [tailChars] keeps its head and tail with a removed-count marker (room actions); false keeps the tail only.
+  final bool keepHead;
 
   final String Function(String text) _redact;
   final String? _shellPath;
@@ -155,12 +160,13 @@ class RoomCommandRunner {
 
   String _tailOf(String text) {
     if (text.length <= tailChars) return text;
+    if (keepHead) return capHeadTail(text, maxChars: tailChars);
     return '$kRoomCommandTruncatedMarker\n${text.substring(text.length - tailChars)}';
   }
 
   String _timeoutLabel() => timeout.inSeconds >= 1 ? '${timeout.inSeconds}s' : '${timeout.inMilliseconds}ms';
 
-  /// Runs [commandLine] via `shell -c` in [workingDirectory]; the output is redacted before it is cut to the tail.
+  /// Runs [commandLine] via `shell -c` in [workingDirectory]; the output is redacted before it is cut (tail only, or head plus tail with [keepHead]).
   Future<RoomCommandResult> run(String commandLine, {required String workingDirectory}) async {
     final line = normalizeCommandLine(commandLine);
     final cwd = resolveWorkingDirectory(workingDirectory);
