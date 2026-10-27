@@ -1,4 +1,4 @@
-import 'package:ohlhof_software_gantry/gantry.dart';
+import 'package:gantry_platform_base/gantry_platform_base.dart';
 import 'package:test/test.dart';
 
 ProjectSpec _project(List<ReviewUnitSpec> units) =>
