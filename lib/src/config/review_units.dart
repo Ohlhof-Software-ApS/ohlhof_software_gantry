@@ -1,5 +1,5 @@
 import '../context/surface_map.dart' show firstPathSegment, normalizeRelPath;
-import '../runners/local_runner.dart' show globToRegExp;
+import 'glob.dart' show globToRegExp;
 import 'validation.dart';
 import 'workspace_config.dart';
 
