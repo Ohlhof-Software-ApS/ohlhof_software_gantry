@@ -1,6 +1,9 @@
 import 'dart:io';
 
-import 'package:ohlhof_software_gantry/gantry.dart';
+import 'package:gantry_platform_base/gantry_platform_base.dart';
+import 'package:gantry_platform_kernel/gantry_platform_kernel.dart';
+import 'package:gantry_platform_upper/gantry_platform_upper.dart';
+import 'package:gantry_steps/gantry_steps.dart';
 import 'package:test/test.dart';
 
 const _analyzeMixed = '''
