@@ -1,6 +1,6 @@
 import 'dart:io';
 
-import 'package:ohlhof_software_gantry/src/config/run_config.dart';
+import 'package:gantry_platform_base/gantry_platform_base.dart';
 import 'package:ohlhof_software_gantry/src/room/path_roots.dart';
 import 'package:ohlhof_software_gantry/src/room/room_docs.dart';
 import 'package:ohlhof_software_gantry/src/room/voice_caller.dart';
