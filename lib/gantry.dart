@@ -26,23 +26,19 @@ export 'package:gantry_platform_upper/gantry_platform_upper.dart'
         isTestPath,
         pairTestsWithSources,
         proposeWpSplit;
+export 'package:gantry_steps/gantry_steps.dart';
 
 export 'src/cli/cli.dart';
 export 'src/cli/doctor.dart';
 export 'src/server/run_queue.dart';
 export 'src/server/supervisor.dart';
-export 'src/steps/capture_step.dart';
-export 'src/steps/gate_step.dart';
-export 'src/steps/implement/implement_parts.dart';
 export 'src/steps/implement/implement_step.dart';
-export 'src/steps/implement/manual_tasks.dart';
 export 'src/steps/implement/wp_executor.dart';
 export 'src/steps/investigate/dossier.dart';
 export 'src/steps/investigate/investigate_part.dart';
 export 'src/steps/investigate/investigate_step.dart';
 export 'src/steps/investigate/investigate_tools.dart';
 export 'src/steps/report_step.dart';
-export 'src/steps/review/citation_validator.dart';
 export 'src/steps/review/review_parts.dart';
 export 'src/steps/review/review_step.dart';
 export 'src/steps/step_registry.dart';
