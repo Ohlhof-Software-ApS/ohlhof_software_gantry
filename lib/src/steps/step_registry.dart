@@ -1,5 +1,6 @@
 import '../config/run_config.dart';
 import '../engine/step_context.dart';
+import '../engine/step_factory.dart';
 import 'capture_step.dart';
 import 'gate_step.dart';
 import 'implement/implement_step.dart';
@@ -45,13 +46,14 @@ class MinimalReportStep implements RunStep {
   }
 }
 
-/// Maps step specs to implementations. Hub file: later work packages
-/// replace single branches of [create].
-class StepRegistry {
+/// Maps step specs to implementations; the default step factory the shell injects into the engine. Hub file: later
+/// work packages replace single branches of [create].
+class StepRegistry implements StepFactory {
   /// Creates the registry.
   const StepRegistry();
 
   /// The implementation of [spec].
+  @override
   RunStep create(StepSpec spec) => switch (spec) {
     InvestigateSpec s => InvestigateStep(s),
     CaptureSpec s => CaptureStep(s),

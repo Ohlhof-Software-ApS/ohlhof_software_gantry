@@ -36,6 +36,7 @@ export 'src/engine/merge_hook.dart';
 export 'src/engine/run_engine.dart';
 export 'src/engine/run_state.dart';
 export 'src/engine/step_context.dart';
+export 'src/engine/step_factory.dart';
 export 'src/engine/stop_rules.dart';
 export 'src/events/redaction.dart';
 export 'src/events/run_event.dart';

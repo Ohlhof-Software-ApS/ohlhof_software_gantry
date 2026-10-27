@@ -10,13 +10,13 @@ import '../events/redaction.dart';
 import '../events/run_event.dart';
 import '../events/run_folder.dart';
 import '../notify/run_notifier.dart';
-import '../steps/review/review_step.dart' show ReviewStep;
-import '../steps/step_registry.dart';
 import 'ai_wiring.dart';
+import 'artifact_keys.dart';
 import 'cancel_token.dart';
 import 'escalation.dart';
 import 'run_state.dart';
 import 'step_context.dart';
+import 'step_factory.dart';
 import 'stop_rules.dart';
 
 /// The cost estimate of a run and how it was computed.
@@ -110,7 +110,7 @@ const Set<String> _kRedIgnoredAfterAcceptedReview = {'implement', 'gate', 'triag
   }
   final red = results.where((r) => r.status == StepStatus.red.name).toList();
   final gatesRed = blackboard['finalGatesRed'] == true;
-  if (red.isNotEmpty && !gatesRed && blackboard[ReviewStep.needsChangesKey] != true) {
+  if (red.isNotEmpty && !gatesRed && blackboard[kReviewNeedsChangesKey] != true) {
     StepResult? review;
     for (final r in results) {
       if (r.type != 'review') continue;
@@ -125,7 +125,7 @@ const Set<String> _kRedIgnoredAfterAcceptedReview = {'implement', 'gate', 'triag
   }
   if (red.isNotEmpty || gatesRed) {
     final reviewOnly =
-        !gatesRed && blackboard[ReviewStep.needsChangesKey] == true && red.every((r) => r.type == 'review');
+        !gatesRed && blackboard[kReviewNeedsChangesKey] == true && red.every((r) => r.type == 'review');
     if (reviewOnly) {
       return (status: RunStatus.needsChanges, reason: 'review findings left open by human choice (stop)');
     }
@@ -154,11 +154,12 @@ class RunEngine {
     required this.retrySleep,
   });
 
-  /// Creates an engine. Without [providers] they are built from the machine
-  /// and [env] (default: the process environment); tests inject fakes.
+  /// Creates an engine with the step factory [registry] the shell injects (the default only prepares run folders
+  /// and fails every step). Without [providers] they are built from the machine and [env] (default: the process
+  /// environment); tests inject fakes.
   factory RunEngine({
     required ConfigBundle bundle,
-    StepRegistry registry = const StepRegistry(),
+    StepFactory registry = const UnregisteredStepFactory(),
     ServiceRegistry? services,
     RunNotifier? notifier,
     List<RunHook> hooks = const [],
@@ -193,7 +194,7 @@ class RunEngine {
   final ConfigBundle bundle;
 
   /// Step type -> implementation.
-  final StepRegistry registry;
+  final StepFactory registry;
 
   /// Services for steps.
   final ServiceRegistry services;

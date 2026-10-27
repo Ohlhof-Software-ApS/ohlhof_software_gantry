@@ -151,6 +151,17 @@ class _TestRegistry extends StepRegistry {
   RunStep create(StepSpec spec) => steps[spec.type] ?? super.create(spec);
 }
 
+/// A step factory that implements the platform interface directly (no StepRegistry) and records every step it ran.
+class _DirectFactory implements StepFactory {
+  final List<String> ran = [];
+
+  @override
+  RunStep create(StepSpec spec) => _FnStep(spec.type, (_) async {
+    ran.add(spec.type);
+    return const StepOutcome.succeeded(note: 'direct factory');
+  });
+}
+
 class _RecordingNotifier implements RunNotifier {
   final List<String> kinds = [];
 
@@ -312,6 +323,26 @@ void main() {
     expect(folder.readArtifacts()['dossier'], 'ok');
     expect(File(folder.reportPath).readAsStringSync(), contains('Status: succeeded'));
     expect(notifier.kinds, ['done']);
+  });
+
+  test('the engine runs steps from a factory that implements StepFactory directly', () async {
+    final bundle = await fx.load();
+    final factory = _DirectFactory();
+    expect(factory, isNot(isA<StepRegistry>()));
+    final engine = RunEngine(
+      bundle: bundle,
+      registry: factory,
+      providers: {'claude': FakeProvider('claude', const [])},
+      env: _env,
+      escalationPollInterval: const Duration(milliseconds: 20),
+      cancelPollInterval: const Duration(milliseconds: 20),
+      retrySleep: (_) async {},
+    );
+    final folder = await engine.prepare(fx.home);
+    expect(await engine.execute(folder), RunStatus.succeeded);
+    expect(factory.ran, ['investigate', 'triage', 'report']);
+    final state = folder.readState()!;
+    expect(state.stepResults.map((r) => r.note), ['direct factory', 'direct factory', 'direct factory']);
   });
 
   test('a models profile sends its maxOutputTokens and extraBody with the request', () async {

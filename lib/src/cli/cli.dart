@@ -13,11 +13,13 @@ import '../config/run_config.dart';
 import '../config/validation.dart';
 import '../config/yaml_loader.dart';
 import '../engine/ai_wiring.dart' show RunStageResolver;
+import '../engine/artifact_keys.dart' show kRejectedCitationsKey, kReviewKey, kReviewNeedsChangesKey;
 import '../engine/escalation.dart';
 import '../engine/merge_hook.dart';
 import '../engine/run_engine.dart';
 import '../engine/run_state.dart';
 import '../engine/step_context.dart';
+import '../engine/step_factory.dart';
 import '../events/run_event.dart' show RunEventType;
 import '../events/run_folder.dart';
 import '../gates/gate_runner.dart';
@@ -32,7 +34,6 @@ import '../sandbox/toolchain_resolver.dart';
 import '../sandbox/workspace_sandbox.dart';
 import '../server/run_queue.dart' show processAlive;
 import '../steps/implement/wp_executor.dart';
-import '../steps/review/citation_validator.dart' show kRejectedCitationsKey;
 import '../steps/review/review_step.dart' show ReviewStep;
 import '../steps/step_registry.dart';
 import 'doctor.dart';
@@ -84,8 +85,9 @@ class BuiltEngine {
 }
 
 /// The single place the engine is assembled; later work packages extend it
-/// additively (more steps, hooks, notifier). Without [notifier] the SMTP
-/// notifier is used when the machine mail host env is set, else NoOp.
+/// additively (more steps, hooks, notifier). The default step factory (the
+/// const StepRegistry) is created here, in the shell. Without [notifier] the
+/// SMTP notifier is used when the machine mail host env is set, else NoOp.
 BuiltEngine buildEngine({
   required ConfigBundle bundle,
   required String home,
@@ -93,7 +95,7 @@ BuiltEngine buildEngine({
   ShellRunner shell = const ShellRunner(),
   Map<String, String>? environment,
   Map<String, StructuredProvider>? providers,
-  StepRegistry registry = const StepRegistry(),
+  StepFactory registry = const StepRegistry(),
   RunNotifier? notifier,
   bool listenSigint = false,
 }) {
@@ -196,7 +198,7 @@ int _intOf(Object? v) => v is num ? v.toInt() : 0;
 Map<String, String> _storedPreFixCommits(RunFolder run, Map<String, Object?> original) {
   final direct = _strings(original[ReviewStep.preFixCommitsKey]);
   if (direct.isNotEmpty) return direct;
-  final record = original[ReviewStep.reviewKey];
+  final record = original[kReviewKey];
   if (record is Map) {
     final fromRecord = _strings(record['preFixCommits']);
     if (fromRecord.isNotEmpty) return fromRecord;
@@ -321,8 +323,8 @@ Future<ReviewOnlyResult> runReviewOnly({
     scratchHome.createSync(recursive: true);
 
     final seed = Map<String, Object?>.of(original)
-      ..remove(ReviewStep.reviewKey)
-      ..remove(ReviewStep.needsChangesKey)
+      ..remove(kReviewKey)
+      ..remove(kReviewNeedsChangesKey)
       ..remove(kRejectedCitationsKey)
       ..['touchedProjects'] = reviewed;
     final step = _ReviewOnlyStep(
