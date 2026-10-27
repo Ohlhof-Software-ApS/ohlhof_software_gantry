@@ -1,6 +1,6 @@
 import 'dart:io';
 
-import 'package:ohlhof_software_gantry/gantry.dart';
+import 'package:gantry_platform_upper/gantry_platform_upper.dart';
 import 'package:test/test.dart';
 
 const _project = 'ohlhof_software_gantry_web';
