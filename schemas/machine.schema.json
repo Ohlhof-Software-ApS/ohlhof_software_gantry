@@ -103,7 +103,8 @@
         "maxRunWallTime": {"$ref": "#/$defs/duration"},
         "commandTimeout": {"$ref": "#/$defs/duration"},
         "charsPerToken": {"type": "number", "exclusiveMinimum": 0, "default": 2.2, "description": "Characters per token of request estimates (measured 10-23: 2,447,503 chars counted as 1,024,444 tokens)."},
-        "reviewBudgetTokens": {"type": "integer", "minimum": 1, "default": 700000, "description": "Estimated input budget of one review mapper call (one touched unit); the run file review.reviewBudgetTokens overrides it."}
+        "reviewBudgetTokens": {"type": "integer", "minimum": 1, "default": 700000, "description": "Estimated input budget of one review mapper call (one touched unit); the run file review.reviewBudgetTokens overrides it."},
+        "reviewWarnTokens": {"type": "integer", "minimum": 1, "description": "Estimated input tokens of one review mapper call above which doctor --units and the review step warn (default 500000)."}
       }
     },
     "mail": {

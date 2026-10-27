@@ -27,7 +27,17 @@ int _expected(Iterable<SourceFile> files, double ratio) => files.fold<int>(
 
 int _tokensOf(DoctorRow row) => int.parse(RegExp(r'~(\d+) tokens').firstMatch(row.detail)!.group(1)!);
 
+int _reviewInputOf(DoctorRow row) =>
+    int.parse(RegExp(r'review input ~(\d+) tokens').firstMatch(row.detail)!.group(1)!);
+
+String _prefixOf(DoctorRow row) {
+  final i = row.detail.indexOf('; review input');
+  return i < 0 ? row.detail : row.detail.substring(0, i);
+}
+
 DoctorRow _row(List<DoctorRow> rows, String check) => rows.firstWhere((r) => r.check == check);
+
+const _unitChecks = ['w/app/core', 'w/app/cli', 'w/app/rest'];
 
 Future<void> _git(List<String> args, String cwd) async {
   final r = await Process.run('git', [
@@ -128,6 +138,67 @@ void main() {
       expect(fail.single.detail, contains('lib/cli/a.dart'));
       expect(fail.single.detail, contains('core'));
       expect(fail.single.detail, contains('cli'));
+    });
+  });
+
+  group('doctorUnitRows review input estimate', () {
+    List<DoctorRow> rowsWith({int budgetTokens = 1000, int? warn}) => warn == null
+        ? doctorUnitRows(check: 'w/app', project: _project, files: _files, charsPerToken: 2.2, budgetTokens: budgetTokens)
+        : doctorUnitRows(
+            check: 'w/app',
+            project: _project,
+            files: _files,
+            charsPerToken: 2.2,
+            budgetTokens: budgetTokens,
+            reviewWarnTokens: warn,
+          );
+
+    test('a small warn limit appends the estimate after the existing columns and warns', () {
+      final defaults = rowsWith();
+      final rows = rowsWith(warn: 1);
+      for (final check in _unitChecks) {
+        final row = _row(rows, check);
+        expect(row.detail, contains('review input ~'), reason: check);
+        expect(row.detail, contains('WARN > 1'), reason: check);
+        expect(row.level, DoctorLevel.warn, reason: check);
+        expect(_prefixOf(row), _prefixOf(_row(defaults, check)), reason: check);
+        expect(row.detail.indexOf('within budget'), lessThan(row.detail.indexOf('; review input')));
+      }
+    });
+
+    test('a large warn limit keeps the estimate without WARN and the default levels', () {
+      final defaults = rowsWith();
+      final rows = rowsWith(warn: 100000000);
+      for (final check in _unitChecks) {
+        final row = _row(rows, check);
+        expect(row.detail, contains('review input ~'), reason: check);
+        expect(row.detail, isNot(contains('WARN >')), reason: check);
+        expect(row.level, _row(defaults, check).level, reason: check);
+        expect(row.level, DoctorLevel.ok, reason: check);
+      }
+    });
+
+    test('the estimate of a unit includes the surface of the other units', () {
+      final rows = rowsWith();
+      final core = _row(rows, 'w/app/core');
+      final coreChars = _files.take(2).fold<int>(0, (s, f) => s + f.content.length);
+      expect(
+        _reviewInputOf(core),
+        greaterThan(estimateTokensForChars(coreChars, charsPerToken: 2.2) + kReviewPromptAllowanceTokens),
+      );
+      expect(core.detail, contains('prompt $kReviewPromptAllowanceTokens'));
+    });
+
+    test('the budget check is unchanged whatever the warn limit is', () {
+      final base = doctorUnitRows(check: 'w/app', project: _project, files: _files, charsPerToken: 2.2, budgetTokens: 1);
+      for (final warn in [1, 100000000]) {
+        final rows = rowsWith(budgetTokens: 1, warn: warn);
+        final core = _row(rows, 'w/app/core');
+        expect(core.level, _row(base, 'w/app/core').level);
+        expect(core.level, DoctorLevel.warn);
+        expect(core.detail, contains('EXCEEDS reviewBudgetTokens'));
+        expect(_prefixOf(core), _prefixOf(_row(base, 'w/app/core')));
+      }
     });
   });
 

@@ -166,6 +166,9 @@ class MachineLimits {
   /// Estimated input budget of one review mapper call (default 700000; the run file overrides it).
   final int reviewBudgetTokens;
 
+  /// Estimated input of one review mapper call above which doctor and the review step warn (default 500000).
+  final int reviewWarnTokens;
+
   /// Creates limits.
   const MachineLimits({
     this.maxConcurrentRuns = 2,
@@ -173,6 +176,7 @@ class MachineLimits {
     this.commandTimeout = const Duration(minutes: 20),
     this.charsPerToken = kDefaultCharsPerToken,
     this.reviewBudgetTokens = kDefaultReviewBudgetTokens,
+    this.reviewWarnTokens = kDefaultReviewWarnTokens,
   });
 
   /// Parses `limits` (defaults when [r] is null).
@@ -184,6 +188,7 @@ class MachineLimits {
       'commandTimeout',
       'charsPerToken',
       'reviewBudgetTokens',
+      'reviewWarnTokens',
     ]);
     return MachineLimits(
       maxConcurrentRuns: r.intOr('maxConcurrentRuns', 2, min: 1),
@@ -191,6 +196,7 @@ class MachineLimits {
       commandTimeout: r.durationOr('commandTimeout', const Duration(minutes: 20)),
       charsPerToken: _charsPerToken(r),
       reviewBudgetTokens: r.intOr('reviewBudgetTokens', kDefaultReviewBudgetTokens, min: 1),
+      reviewWarnTokens: r.intOr('reviewWarnTokens', kDefaultReviewWarnTokens, min: 1),
     );
   }
 

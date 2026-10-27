@@ -108,6 +108,50 @@ void main() {
     });
   });
 
+  group('review warn limit', () {
+    test('defaults to 500000 without a value', () {
+      expect(kDefaultReviewWarnTokens, 500000);
+      expect(const MachineLimits().reviewWarnTokens, 500000);
+      expect(MachineLimits.fromReader(null).reviewWarnTokens, 500000);
+      final issues = <ValidationIssue>[];
+      final machine = MachineConfig.fromMap(_machine(), 'machine.yaml', issues)!;
+      expect(machine.limits.reviewWarnTokens, 500000);
+      expect(issues, isEmpty);
+    });
+
+    test('a configured limits.reviewWarnTokens is parsed without warnings', () {
+      final issues = <ValidationIssue>[];
+      final machine = MachineConfig.fromMap(_machine(limits: {'reviewWarnTokens': 120000}), 'machine.yaml', issues)!;
+      expect(machine.limits.reviewWarnTokens, 120000);
+      expect(machine.limits.reviewBudgetTokens, 700000);
+      expect(issues, isEmpty);
+    });
+
+    test('an invalid value is an error and falls back to the default', () {
+      final issues = <ValidationIssue>[];
+      final machine = MachineConfig.fromMap(_machine(limits: {'reviewWarnTokens': 0}), 'machine.yaml', issues)!;
+      expect(machine.limits.reviewWarnTokens, 500000);
+      expect(_errors(issues).map((i) => i.keyPath), contains('limits.reviewWarnTokens'));
+    });
+
+    test('resolveReviewWarnTokens uses a positive machine value, else the default', () {
+      expect(resolveReviewWarnTokens(), 500000);
+      expect(resolveReviewWarnTokens(machineValue: 7), 7);
+      expect(resolveReviewWarnTokens(machineValue: 0), 500000);
+      expect(resolveReviewWarnTokens(machineValue: -3), 500000);
+    });
+
+    test('estimateReviewInputTokens sums unit and surface chars and adds the allowance', () {
+      expect(estimateReviewInputTokens(unitChars: 400, surfaceChars: 0, charsPerToken: 4.0, allowanceTokens: 0), 100);
+      expect(estimateReviewInputTokens(unitChars: 200, surfaceChars: 200, charsPerToken: 4.0, allowanceTokens: 0), 100);
+      expect(
+        estimateReviewInputTokens(unitChars: 400, surfaceChars: 0, charsPerToken: 4.0),
+        100 + kReviewPromptAllowanceTokens,
+      );
+      expect(estimateReviewInputTokens(unitChars: -10, surfaceChars: -10, allowanceTokens: -5), 0);
+    });
+  });
+
   group('route input limit', () {
     test('built-in profile and a parsed profile', () {
       expect(kDefaultInputLimitTokens, 1000000);

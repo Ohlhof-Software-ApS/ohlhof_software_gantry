@@ -11,6 +11,7 @@ import '../config/validation.dart';
 import '../config/workspace_config.dart';
 import '../config/yaml_loader.dart';
 import '../context/snapshot_reader.dart';
+import '../context/surface_extractor.dart';
 import '../context/surface_map.dart';
 import '../context/token_estimate.dart';
 import '../gates/diagnostics.dart';
@@ -229,17 +230,21 @@ List<String> doctorGateLevels(StackProfile stack) {
 
 /// The doctor --units rows of one project: per review unit (declared order, `rest` last) the file count, the
 /// estimated tokens of its files in full at [charsPerToken] and the [budgetTokens] flag, then the rest files when
-/// units are declared and one FAIL row per overlap; uses the shared membership function only.
+/// units are declared and one FAIL row per overlap; uses the shared membership function only. Per unit it also
+/// reports the estimated review mapper input (unit in full, surface of the other units, prompt allowance) and WARN
+/// above [reviewWarnTokens].
 List<DoctorRow> doctorUnitRows({
   required String check,
   required ProjectSpec project,
   required List<SourceFile> files,
   required double charsPerToken,
   required int budgetTokens,
+  int reviewWarnTokens = kDefaultReviewWarnTokens,
 }) {
   final byRel = <String, SourceFile>{for (final f in files) normalizeRelPath(f.relPath): f};
   final membership = computeUnitMembership(project, byRel.keys);
   final ratio = effectiveCharsPerToken(charsPerToken);
+  final surfaceMap = SurfaceExtractor.buildMap(files);
   final rows = <DoctorRow>[];
   for (final unit in membership.unitNames) {
     final paths = membership.filesOf(unit);
@@ -251,18 +256,34 @@ List<DoctorRow> doctorUnitRows({
       continue;
     }
     var tokens = 0;
+    var unitChars = 0;
+    final unitPaths = <String>{};
     for (final p in paths) {
       final f = byRel[normalizeRelPath(p)];
       if (f == null) continue;
       tokens += estimateTokensForChars(f.content.length + f.path.length, charsPerToken: ratio);
+      unitChars += f.content.length;
+      unitPaths.add(normalizeRelPath(f.path));
     }
+    final surfaceChars = surfaceMap.render(excludePaths: unitPaths).length;
+    final estimate = estimateReviewInputTokens(
+      unitChars: unitChars,
+      surfaceChars: surfaceChars,
+      charsPerToken: ratio,
+    );
+    final unitTokens = estimateTokensForChars(unitChars, charsPerToken: ratio);
+    final surfaceTokens = estimateTokensForChars(surfaceChars, charsPerToken: ratio);
     final over = tokens > budgetTokens;
+    final warnInput = estimate > reviewWarnTokens;
+    final level = over || warnInput ? DoctorLevel.warn : DoctorLevel.ok;
     rows.add(
       DoctorRow(
-        over ? DoctorLevel.warn : DoctorLevel.ok,
+        level,
         label,
         '${paths.length} files in full, ~$tokens tokens at $ratio chars/token, budget $budgetTokens: '
-        '${over ? 'EXCEEDS reviewBudgetTokens' : 'within budget'}',
+        '${over ? 'EXCEEDS reviewBudgetTokens' : 'within budget'}'
+        '; review input ~$estimate tokens (unit $unitTokens + surface $surfaceTokens + prompt '
+        '$kReviewPromptAllowanceTokens)${warnInput ? ' WARN > $reviewWarnTokens' : ''}',
       ),
     );
   }
@@ -379,7 +400,7 @@ class Doctor {
   /// runs every gate level except integration in a throwaway worktree
   /// (red unit gates are WARN with the failing test names, env is FAIL),
   /// [units] adds the review unit rows per project (files, estimated tokens,
-  /// budget flag, rest files, overlaps).
+  /// budget flag, review input estimate, rest files, overlaps).
   Future<DoctorReport> run({String? workspace, bool gates = false, bool units = false}) async {
     final rows = <DoctorRow>[];
     void add(DoctorLevel level, String check, String detail) => rows.add(DoctorRow(level, check, detail));
@@ -562,6 +583,7 @@ class Doctor {
         files: files,
         charsPerToken: machine.limits.charsPerToken,
         budgetTokens: machine.limits.reviewBudgetTokens,
+        reviewWarnTokens: machine.limits.reviewWarnTokens,
       )) {
         add(row.level, row.check, row.detail);
       }
