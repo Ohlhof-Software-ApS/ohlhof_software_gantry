@@ -1,5 +1,6 @@
 // Placeholder barrel; the engine-split-2 run moves code into this package.
 
+export 'src/context/barrel_surface.dart';
 export 'src/context/context_selector.dart';
 export 'src/context/contract_diff.dart';
 export 'src/context/decision_block.dart';
