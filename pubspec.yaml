@@ -6,6 +6,12 @@ publish_to: none
 environment:
   sdk: ^3.12.2
 
+workspace:
+  - packages/gantry_platform_base
+  - packages/gantry_platform_kernel
+  - packages/gantry_platform_upper
+  - packages/gantry_steps
+
 dependencies:
   args: ^2.7.0
   http: ^1.6.0
@@ -18,7 +24,14 @@ dependencies:
   shelf_router: ^1.1.2
   yaml: ^3.1.4
   postgres: ^3.4.0
-
+  gantry_platform_base:
+    path: packages/gantry_platform_base
+  gantry_platform_kernel:
+    path: packages/gantry_platform_kernel
+  gantry_platform_upper:
+    path: packages/gantry_platform_upper
+  gantry_steps:
+    path: packages/gantry_steps
 
 executables:
   gantry: gantry
