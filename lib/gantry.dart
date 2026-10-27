@@ -7,19 +7,17 @@
 /// point and are deliberately not exported here.
 library;
 
+export 'package:gantry_platform_base/gantry_platform_base.dart';
+
 export 'src/cli/cli.dart';
 export 'src/cli/doctor.dart';
-export 'src/config/builtin_stacks.dart';
 export 'src/config/config_bundle.dart';
 export 'src/config/machine_config.dart';
 export 'src/config/model_profile.dart';
 export 'src/config/plan_config.dart';
 export 'src/config/review_units.dart';
 export 'src/config/run_config.dart';
-export 'src/config/stack_profile.dart';
-export 'src/config/validation.dart';
 export 'src/config/workspace_config.dart';
-export 'src/config/yaml_loader.dart';
 export 'src/context/context_selector.dart';
 export 'src/context/contract_diff.dart';
 export 'src/context/decision_block.dart';
@@ -27,8 +25,6 @@ export 'src/context/import_resolver.dart';
 export 'src/context/knowledge_projection.dart';
 export 'src/context/snapshot_reader.dart';
 export 'src/context/surface_extractor.dart';
-export 'src/context/surface_map.dart';
-export 'src/context/token_estimate.dart';
 export 'src/engine/ai_wiring.dart';
 export 'src/engine/artifact_keys.dart';
 export 'src/engine/cancel_token.dart';
