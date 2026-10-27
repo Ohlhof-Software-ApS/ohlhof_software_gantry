@@ -250,7 +250,7 @@ class ContextSelector {
     );
   }
 
-  /// Every file of one review unit ([unitPaths]) in full, everything else as surface map; never drops; estimate at [charsPerToken].
+  /// Every file of one review unit ([unitPaths]) in full, everything else as surface map (or the precomputed [surface], e.g. barrel surfaces of package units); never drops; estimate at [charsPerToken].
   static ContextSelection forUnit(
     List<SourceFile> files,
     SurfaceMap map,
@@ -258,15 +258,16 @@ class ContextSelector {
     String unitName = '',
     int budgetTokens = kDefaultBudgetTokens,
     double charsPerToken = kDefaultCharsPerToken,
+    String? surface,
   }) {
     final wanted = unitPaths.map(normalizeRelPath).where((p) => p.isNotEmpty).toSet();
     final selected = files.where((f) => wanted.contains(normalizeRelPath(f.path))).toList()
       ..sort((a, b) => normalizeRelPath(a.path).compareTo(normalizeRelPath(b.path)));
 
     final excluded = selected.map((f) => normalizeRelPath(f.path)).toSet();
-    final surface = map.render(excludePaths: excluded);
+    final surfaceText = surface ?? map.render(excludePaths: excluded);
     final fullChars = selected.fold<int>(0, (s, f) => s + f.content.length + f.path.length + 120);
-    final chars = fullChars + surface.length;
+    final chars = fullChars + surfaceText.length;
     final total = tokensAtRatio(chars, charsPerToken: charsPerToken);
     final ratio = charsPerToken.isFinite && charsPerToken > 0 ? charsPerToken : kDefaultCharsPerToken;
     final others = map.entries.where((e) => !excluded.contains(normalizeRelPath(e.path))).length;
@@ -275,7 +276,7 @@ class ContextSelector {
     final sb = StringBuffer()
       ..writeln('Context preflight — mode: full per unit "$name" · budget ${_k(budgetTokens)} tokens')
       ..writeln('- full files: ${selected.length} (every file of unit $name, $fullChars chars)')
-      ..writeln('- surface map: $others other file(s) (${surface.length} chars)')
+      ..writeln('- surface map: $others other file(s) (${surfaceText.length} chars)')
       ..writeln('- estimate at $ratio chars per token');
     if (total > budgetTokens) {
       sb.writeln(
@@ -287,7 +288,7 @@ class ContextSelector {
     return ContextSelection(
       mode: ContextMode.full,
       fullFiles: List.unmodifiable(selected),
-      surfaceSection: surface,
+      surfaceSection: surfaceText,
       budgetTokens: budgetTokens,
       estimatedTokens: total,
       explanation: sb.toString(),
