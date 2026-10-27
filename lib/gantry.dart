@@ -29,8 +29,6 @@ export 'package:gantry_platform_upper/gantry_platform_upper.dart'
 
 export 'src/cli/cli.dart';
 export 'src/cli/doctor.dart';
-export 'src/engine/merge_hook.dart';
-export 'src/knowledge/findings_ledger.dart';
 export 'src/server/run_queue.dart';
 export 'src/server/supervisor.dart';
 export 'src/steps/capture_step.dart';

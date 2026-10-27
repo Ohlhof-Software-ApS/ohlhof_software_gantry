@@ -1,6 +1,5 @@
-import 'package:ohlhof_software_gantry/src/config/plan_config.dart';
-import 'package:ohlhof_software_gantry/src/context/output_estimate.dart';
-import 'package:ohlhof_software_gantry/src/context/surface_map.dart';
+import 'package:gantry_platform_base/gantry_platform_base.dart';
+import 'package:gantry_platform_upper/gantry_platform_upper.dart';
 import 'package:test/test.dart';
 
 SourceFile _file(String path, int chars) => SourceFile(path: path, content: 'x' * chars);
