@@ -1,6 +1,9 @@
+import 'dart:io';
+
 import 'package:gantry_platform_base/gantry_platform_base.dart';
 import 'package:gantry_platform_kernel/gantry_platform_kernel.dart';
 import 'package:gantry_platform_upper/gantry_platform_upper.dart';
+import 'package:ohlhof_software_ai_core/call.dart' show FileAttachment;
 
 import '../gate_step.dart';
 import '../implement/implement_parts.dart' show DecisionCoverage;
@@ -9,6 +12,7 @@ import '../implement/wp_executor.dart';
 import '../investigate/investigate_step.dart';
 import '../triage/triage_step.dart';
 import 'citation_validator.dart';
+import 'review_impact.dart';
 import 'review_parts.dart';
 
 List<Object?> _list(Object? raw) => raw is List ? raw : const <Object?>[];
@@ -134,15 +138,19 @@ typedef _Scope = ({
 /// The `review` step (mode map_reduce): one mapper per touched project with
 /// that project in full - or, for a project that declares review units, one
 /// mapper per touched unit with that unit in full and the other units as
-/// surface - citations validated by the tool, a reducer that
+/// surface (single-package units through their barrel API) - citations
+/// validated by the tool, a reducer that
 /// sees mapper outputs + seams + final gates (no code) and builds the
 /// decision coverage table, and the honest oracle: the tool verdict fails
 /// on a red final gate, the failOn severities (blockers and majors need a
 /// reachable trigger) and coverage gaps. Every mapper input is estimated
 /// first; a mapper above reviewBudgetTokens escalates instead of shrinking,
 /// a mapper above reviewWarnTokens only warns. Every pass computes the
-/// public contract diff per touched unit (contract-diff.json, review.md) and
-/// gives each mapper the contract changes of the other touched units.
+/// public contract diff per touched unit (barrel-exported symbols for
+/// single-package units; contract-diff.json, review.md) and gives each mapper
+/// the contract changes of the other touched units; a touched unit with a
+/// non-empty contract diff gets one capped impact call per dependent unit
+/// with usage sites, whose findings join the reduce input.
 /// A red verdict raises a review_red
 /// escalation offering `kReviewRedOptions`: fix records the pre-fix commit of
 /// every project, runs the blocker/major follow-ups as fix WPs on routing role
@@ -524,6 +532,47 @@ class ReviewStep implements RunStep {
     return '$input\n\n$block';
   }
 
+  /// Unit name to its project-prefixed files for every non-empty unit of [membership].
+  static Map<String, List<String>> _unitFiles(String project, UnitMembership membership) => {
+    for (final u in membership.unitNames)
+      if (membership.filesOf(u).isNotEmpty) u: [for (final r in membership.filesOf(u)) '$project/$r'],
+  };
+
+  /// The barrel path `project/packages/pkg/lib/pkg.dart` when every path lies in one package folder, else null.
+  static String? _barrelPathOf(String project, Iterable<String> paths) {
+    final list = paths.toList();
+    if (list.isEmpty) return null;
+    final pkg = impactPackageOf(list);
+    return pkg == null ? null : '$project/packages/$pkg/lib/$pkg.dart';
+  }
+
+  /// The package pubspecs of the package units of [project], read from disk under its root (missing files skipped),
+  /// keyed by unit name and by project-prefixed path.
+  static Map<String, String> _pubspecs(WpExecutor executor, String project, Map<String, List<String>> unitFiles) {
+    final out = <String, String>{};
+    final String root;
+    try {
+      root = executor.projectRootFor(project);
+    } catch (_) {
+      return out;
+    }
+    for (final e in unitFiles.entries) {
+      final pkg = impactPackageOf(e.value);
+      if (pkg == null) continue;
+      final rel = 'packages/$pkg/pubspec.yaml';
+      try {
+        final file = File('$root/$rel');
+        if (!file.existsSync()) continue;
+        final content = file.readAsStringSync();
+        out[e.key] = content;
+        out['$project/$rel'] = content;
+      } catch (_) {
+        continue;
+      }
+    }
+    return out;
+  }
+
   /// The base-commit root of [project]: the override, else the prepared sandbox; null when unavailable.
   Future<String?> _baseRootOf(StepContext ctx, String project) async {
     try {
@@ -544,7 +593,8 @@ class ReviewStep implements RunStep {
   }
 
   /// The public contract diff of every touched unit of [scopes] (base from the base-commit root, head from
-  /// [snap]); a project without a base root or with unreadable base files gets empty diffs, never a failure.
+  /// [snap]); single-package units count only barrel-exported declarations; a project without a base root or with
+  /// unreadable base files gets empty diffs, never a failure.
   Future<List<UnitContractDiff>> _contractDiffs(StepContext ctx, WpSnapshot snap, List<_Scope> scopes) async {
     final out = <UnitContractDiff>[];
     for (final s in scopes) {
@@ -604,6 +654,7 @@ class ReviewStep implements RunStep {
                 for (final f in snap.files)
                   if (wanted.contains(normalizeRelPath(f.path))) f,
               ],
+              barrelPath: membership == null ? null : _barrelPathOf(p, wanted),
             ),
           );
         } catch (_) {
@@ -615,9 +666,9 @@ class ReviewStep implements RunStep {
   }
 
   /// Builds every mapper plan before any call: projects without units exactly as before, projects with units one
-  /// plan per touched unit; every input gets the contract changes of the other touched units; a unit overlap returns
-  /// a failure note.
-  Future<({List<_MapperPlan> plans, String? failure, List<UnitContractDiff> diffs})> _planMappers(
+  /// plan per touched unit (other single-package units as barrel surface); every input gets the contract changes of
+  /// the other touched units; a unit overlap returns a failure note.
+  Future<({List<_MapperPlan> plans, String? failure, List<UnitContractDiff> diffs, List<_Scope> scopes})> _planMappers(
     StepContext ctx,
     WpSnapshot snap,
     List<String> touched, {
@@ -656,6 +707,7 @@ class ReviewStep implements RunStep {
           plans: const <_MapperPlan>[],
           failure: 'review unit overlap: ${lines.join('; ')} (project $p)',
           diffs: const <UnitContractDiff>[],
+          scopes: const <_Scope>[],
         );
       }
       var units = [
@@ -700,9 +752,19 @@ class ReviewStep implements RunStep {
         );
         continue;
       }
-      final prefix = '$p/';
+      final unitFiles = _unitFiles(p, membership);
+      _warnBarrelFallbacks(ctx, snap, p, unitFiles, s.units);
       for (final u in s.units) {
-        final full = [for (final r in membership.filesOf(u)) '$prefix$r'];
+        final full = unitFiles[u] ?? const <String>[];
+        final others = renderOtherUnitsSurface(
+          map: snap.map,
+          files: snap.files,
+          unitPaths: full,
+          otherUnits: {
+            for (final e in unitFiles.entries)
+              if (e.key != u) e.key: e.value,
+          },
+        );
         final selection = ContextSelector.forUnit(
           snap.files,
           snap.map,
@@ -710,6 +772,7 @@ class ReviewStep implements RunStep {
           unitName: u,
           budgetTokens: reviewBudget,
           charsPerToken: ratio,
+          surface: others.barrelUnits.isEmpty ? null : others.text,
         );
         final unitSurface = [
           for (final o in membership.unitNames)
@@ -733,7 +796,180 @@ class ReviewStep implements RunStep {
         );
       }
     }
-    return (plans: plans, failure: null, diffs: diffs);
+    return (plans: plans, failure: null, diffs: diffs, scopes: scopes);
+  }
+
+  /// One warning event per unit of [project] that some touched unit sees as surface and whose barrel fell back to
+  /// the full surface.
+  static void _warnBarrelFallbacks(
+    StepContext ctx,
+    WpSnapshot snap,
+    String project,
+    Map<String, List<String>> unitFiles,
+    List<String> touchedUnits,
+  ) {
+    for (final e in unitFiles.entries) {
+      if (!touchedUnits.any((u) => u != e.key)) continue;
+      final r = resolveUnitBarrel(unit: e.key, unitPaths: e.value, files: snap.files);
+      if (r.kind != BarrelResolutionKind.fallback) continue;
+      ctx.emit(RunEventType.warning, {
+        'message': 'review: barrel of $project/${e.key} could not be resolved - full surface used: ${r.warning ?? ''}',
+        'reason': 'barrel_surface_fallback',
+        'project': project,
+        'unit': e.key,
+        'detail': r.warning ?? '',
+      });
+    }
+  }
+
+  /// Runs one capped impact call per dependent unit with usage sites of every touched unit whose contract diff is
+  /// non-empty; validated outputs join [maps], attached paths [attachedAll]; returns the failed outcome of a failed call.
+  Future<StepOutcome?> _impactCalls(
+    StepContext ctx,
+    WpExecutor executor,
+    WpSnapshot snap,
+    List<_Scope> scopes,
+    List<UnitContractDiff> diffs,
+    List<ReviewMapOutput> maps,
+    Map<String, int> attachedAll, {
+    required int round,
+    required ReReviewContext? reReview,
+    required double ratio,
+  }) async {
+    final calls = <ImpactCandidate>[];
+    final dropped = <ImpactCandidate>[];
+    for (final s in scopes) {
+      final membership = s.membership;
+      if (membership == null) continue;
+      final changed = [
+        for (final d in diffs)
+          if (d.project == s.project && !d.isEmpty && s.units.contains(d.unit)) d,
+      ];
+      if (changed.isEmpty) continue;
+      final unitFiles = _unitFiles(s.project, membership);
+      final plan = planImpactCalls(
+        diffs: changed,
+        unitFiles: unitFiles,
+        files: snap.files,
+        pubspecs: _pubspecs(executor, s.project, unitFiles),
+        packageToProject: snap.packages,
+      );
+      calls.addAll(plan.calls);
+      dropped.addAll(plan.dropped);
+    }
+    if (calls.length > kImpactMaxCalls) {
+      dropped.insertAll(0, calls.sublist(kImpactMaxCalls));
+      calls.removeRange(kImpactMaxCalls, calls.length);
+    }
+    if (dropped.isNotEmpty) {
+      ctx.emit(RunEventType.warning, {
+        'message': 'review: ${dropped.length} impact call(s) over the cap of $kImpactMaxCalls not run: '
+            '${dropped.map((c) => c.label).join(', ')}',
+        'reason': 'impact_cap',
+        'cap': kImpactMaxCalls,
+        'skipped': [for (final c in dropped) c.label],
+      });
+    }
+    final byPath = {for (final f in snap.files) normalizeRelPath(f.path): f};
+    for (final c in calls) {
+      ctx.cancel.throwIfCancelled();
+      final sources = [
+        for (final path in c.usage.paths)
+          if (byPath[normalizeRelPath(path)] != null) byPath[normalizeRelPath(path)]!,
+      ];
+      final attachments = [
+        for (final f in sources) FileAttachment(path: f.path, content: f.content, readOnly: true),
+      ];
+      final input = _impactInput(ctx.bundle.run.intent, c, ctx.decisions);
+      final estimated = estimateTextsTokens([
+        const ReviewImpactPart().systemInstructions,
+        input,
+        for (final a in attachments) a.toMarkerText(),
+      ], charsPerToken: ratio);
+      ReviewMapOutput out;
+      try {
+        final result = await ctx.stageRunner('review').execute(
+          stage: kReviewImpactStage,
+          part: const ReviewImpactPart(),
+          input: input,
+          files: attachments,
+          tags: {
+            'project': c.project,
+            'unit': c.dependentUnit,
+            'impact': '${c.changedUnit}->${c.dependentUnit}',
+            'reviewRound': round,
+            if (reReview != null) 'reReview': true,
+            if (reviewOnly) kNoEscalateTag: true,
+          },
+        );
+        out = ReviewMapOutput.parse(result.json, project: c.project, unit: c.dependentUnit);
+      } on RunCancelled {
+        rethrow;
+      } catch (error) {
+        if (ctx.cancel.isCancelled) rethrow;
+        return StepOutcome.failed('review impact call for ${c.project}/${c.label} failed: $error');
+      }
+      final counts = CitationValidator.lineCounts(sources);
+      attachedAll.addAll(counts);
+      final checked = CitationValidator.validate<ReviewFinding>(out.findings, counts, (f) => f.citation);
+      final contributions = ReviewDecisionContribution.validate(out.contributions, counts);
+      CitationValidator.record(ctx, source: 'review_impact', rejected: [
+        for (final r in checked.rejected)
+          {
+            'text': r.item.text,
+            'citation': r.citation,
+            'reason': r.reason,
+            'project': c.project,
+            'unit': c.dependentUnit,
+            'severity': r.item.severity,
+          },
+        for (final r in contributions.rejected) {...r, 'project': c.project},
+      ]);
+      maps.add(
+        out
+            .withFindings(applyTriggerRule(checked.kept), rejectedCount: checked.rejected.length)
+            .withContributions(contributions.kept),
+      );
+      ctx.emit(RunEventType.info, {
+        'message': 'review: impact call ${c.project}/${c.label} - ${checked.kept.length} finding(s) kept',
+        'reason': 'review_impact',
+        'unit': c.changedUnit,
+        'dependent': c.dependentUnit,
+        'symbols': impactChangedSymbols(c.diff).length,
+        'usageSites': c.usage.sites.length,
+        'estimatedTokens': estimated,
+      });
+    }
+    return null;
+  }
+
+  /// The impact call input: the one question, intent, decisions, the API diff of the changed unit and the usage
+  /// sites in the dependent unit.
+  static String _impactInput(String intent, ImpactCandidate c, List<RunDecision> decisions) {
+    final sb = StringBuffer()
+      ..writeln(
+        '### REVIEW IMPACT — project ${c.project}: unit ${c.changedUnit} changed its exported API; '
+        'dependent unit ${c.dependentUnit} ###',
+      )
+      ..writeln(kReviewImpactQuestion)
+      ..writeln('Only the files of unit ${c.dependentUnit} with usage sites are attached in full; cite them as path:line.')
+      ..writeln('### END ###')
+      ..writeln()
+      ..writeln('### RUN INTENT ###')
+      ..writeln(intent.trim().isEmpty ? '(none)' : intent.trim())
+      ..writeln('### END RUN INTENT ###');
+    writeDecisionBlock(sb, decisions);
+    sb
+      ..writeln()
+      ..write(renderContractDiffSection([c.diff]))
+      ..writeln()
+      ..writeln('### USAGE SITES OF THE CHANGED SYMBOLS IN UNIT ${c.dependentUnit} ###');
+    for (final site in c.usage.sites) {
+      sb.writeln(site.toPromptLine());
+    }
+    if (c.usage.droppedSites > 0) sb.writeln('- ... ${c.usage.droppedSites} more usage site(s) not shown');
+    sb.writeln('### END USAGE SITES ###');
+    return sb.toString();
   }
 
   /// Escalates the touched units above the review budget (never shrinking them) and returns the failed outcome.
@@ -922,6 +1158,20 @@ class ReviewStep implements RunStep {
             .withContributions(contributions.kept),
       );
     }
+
+    final impactFailure = await _impactCalls(
+      ctx,
+      executor,
+      snap,
+      planned.scopes,
+      contractDiffs,
+      maps,
+      attachedAll,
+      round: round,
+      reReview: reReview,
+      ratio: ratio,
+    );
+    if (impactFailure != null) return (pass: null, failure: impactFailure);
 
     final kept = [for (final m in maps) ...m.findings];
     ReviewReduceOutput reduced;
