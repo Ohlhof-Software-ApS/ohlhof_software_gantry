@@ -29,8 +29,8 @@ const _units = {
   'root': [_root],
 };
 
-const _pubspecs = {
-  '$_p/packages/kernel_pkg': 'name: kernel_pkg\ndependencies:\n  base_pkg:\n    path: ../base_pkg\n',
+final _pubspecs = {
+  ReviewStep.pubspecFolderKey(_p, 'kernel_pkg'): 'name: kernel_pkg\ndependencies:\n  base_pkg:\n    path: ../base_pkg\n',
 };
 
 const _diff = UnitContractDiff(
@@ -78,6 +78,14 @@ void main() {
     });
   });
 
+  group('ReviewStep.pubspecFolderKey', () {
+    test('is the package folder of the unit files that impactDependents looks up', () {
+      expect(ReviewStep.pubspecFolderKey(_p, 'kernel_pkg'), '$_p/packages/kernel_pkg');
+      final pkg = impactPackageOf(_units['kernel']!)!;
+      expect(_kernel.startsWith('${ReviewStep.pubspecFolderKey(_p, pkg)}/'), isTrue);
+    });
+  });
+
   group('impactDependents', () {
     test('kernel via pubspec, upper via imports, root not', () {
       final deps = impactDependents(unit: 'base', unitFiles: _units, files: _files, pubspecs: _pubspecs);
@@ -98,7 +106,7 @@ void main() {
         unit: 'base',
         unitFiles: _units,
         files: _files,
-        pubspecs: const {'$_p/packages/kernel_pkg': 'name: kernel_pkg\ndependencies:\n  yaml: any\n'},
+        pubspecs: {ReviewStep.pubspecFolderKey(_p, 'kernel_pkg'): 'name: kernel_pkg\ndependencies:\n  yaml: any\n'},
       );
       expect(deps, ['upper']);
     });

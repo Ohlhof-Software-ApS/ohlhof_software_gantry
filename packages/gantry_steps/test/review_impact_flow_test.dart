@@ -71,18 +71,23 @@ String hello(String who) => Greeter().greet(who, loud: true);
 
 const String _betaPath = 'ws/packages/beta/lib/beta.dart';
 
+const String _betaPubspec =
+    'name: beta\nenvironment:\n  sdk: ^3.0.0\ndependencies:\n  alpha:\n    path: ../alpha\n';
+
+const String _betaPubspecWithoutAlpha = 'name: beta\nenvironment:\n  sdk: ^3.0.0\ndependencies:\n  yaml: any\n';
+
 Map<String, String> _tree({
   String greeter = _greeterBase,
   String internal = _internalBase,
   String beta = _betaBase,
+  String betaPubspec = _betaPubspec,
 }) => {
   'pubspec.yaml': 'name: ws\nenvironment:\n  sdk: ^3.0.0\n',
   'packages/alpha/pubspec.yaml': 'name: alpha\nenvironment:\n  sdk: ^3.0.0\n',
   'packages/alpha/lib/alpha.dart': _barrel,
   'packages/alpha/lib/src/greeter.dart': greeter,
   'packages/alpha/lib/src/internal.dart': internal,
-  'packages/beta/pubspec.yaml':
-      'name: beta\nenvironment:\n  sdk: ^3.0.0\ndependencies:\n  alpha:\n    path: ../alpha\n',
+  'packages/beta/pubspec.yaml': betaPubspec,
   'packages/beta/lib/beta.dart': beta,
   'lib/app.dart': '/// Runs the app.\nvoid main() {}\n',
 };
@@ -352,5 +357,25 @@ void main() {
     expect(finished, hasLength(1));
     expect(finished.single.data['ok'], isTrue);
     expect(finished.single.data['inputTokens'], isNotNull);
+  });
+
+  test('a package dependent whose pubspec does not declare the changed package gets no impact call', () async {
+    fx.tree(fx.base, _tree(betaPubspec: _betaPubspecWithoutAlpha));
+    fx.tree(fx.head, _tree(greeter: _greeterHead, beta: _betaHead, betaPubspec: _betaPubspecWithoutAlpha));
+    final r = await _run(
+      fx,
+      [_emptyMap(), _emptyMap(), _reduce()],
+      _diffOf(['packages/alpha/lib/src/greeter.dart', 'packages/beta/lib/beta.dart']),
+    );
+    final why = _why(r.folder);
+
+    expect(r.status, RunStatus.succeeded, reason: why);
+    final requests = r.provider.requests;
+    expect(requests.where((q) => q.part is ReviewImpactPart), isEmpty, reason: why);
+    expect(requests.where((q) => q.part is ReviewMapPart), hasLength(2), reason: why);
+    expect(requests.where((q) => q.part is ReviewReducePart), hasLength(1), reason: why);
+    expect(requests, hasLength(3), reason: why);
+    final events = r.folder.readEvents();
+    expect(events.where((e) => e.data['reason'] == 'review_impact'), isEmpty);
   });
 }

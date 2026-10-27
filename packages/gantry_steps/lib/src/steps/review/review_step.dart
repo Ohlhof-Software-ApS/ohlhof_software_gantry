@@ -546,8 +546,11 @@ class ReviewStep implements RunStep {
     return pkg == null ? null : '$project/packages/$pkg/lib/$pkg.dart';
   }
 
+  /// The key of a package pubspec in the map `impactDependents` reads: the package folder `project/packages/pkg`.
+  static String pubspecFolderKey(String project, String pkg) => '$project/packages/$pkg';
+
   /// The package pubspecs of the package units of [project], read from disk under its root (missing files skipped),
-  /// keyed by unit name and by project-prefixed path.
+  /// keyed by unit name, by project-prefixed path and by the package folder `impactDependents` looks up.
   static Map<String, String> _pubspecs(WpExecutor executor, String project, Map<String, List<String>> unitFiles) {
     final out = <String, String>{};
     final String root;
@@ -566,6 +569,7 @@ class ReviewStep implements RunStep {
         final content = file.readAsStringSync();
         out[e.key] = content;
         out['$project/$rel'] = content;
+        out[pubspecFolderKey(project, pkg)] = content;
       } catch (_) {
         continue;
       }
