@@ -7,6 +7,7 @@ import '../../context/output_estimate.dart';
 import '../../context/surface_map.dart';
 import '../../context/token_estimate.dart';
 import '../../engine/ai_wiring.dart' show kNoEscalateTag;
+import '../../engine/artifact_keys.dart' show kReviewKey, kReviewNeedsChangesKey;
 import '../../engine/cancel_token.dart';
 import '../../engine/escalation.dart';
 import '../../engine/run_state.dart';
@@ -159,10 +160,10 @@ class ReviewStep implements RunStep {
   ReviewStep(this.spec, {this.diffOf, this.changedFilesOf, this.reviewOnly = false, this.projectRootOf});
 
   /// Blackboard key of the review record.
-  static const String reviewKey = 'review';
+  static const String reviewKey = kReviewKey;
 
   /// Blackboard key set to true when a human answered stop on a red review.
-  static const String needsChangesKey = 'reviewNeedsChanges';
+  static const String needsChangesKey = kReviewNeedsChangesKey;
 
   /// Blackboard key of the findings a human accepted on a red review (list of strings).
   static const String acceptedFindingsKey = 'reviewAcceptedFindings';

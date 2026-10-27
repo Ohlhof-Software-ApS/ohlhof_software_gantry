@@ -1,10 +1,9 @@
 import '../../context/surface_map.dart';
+import '../../engine/artifact_keys.dart';
 import '../../engine/step_context.dart';
 import '../../events/run_event.dart';
 
-/// Blackboard key of the findings rejected for invalid citations; they are
-/// listed in the REPORT.md appendix and never acted on.
-const String kRejectedCitationsKey = 'rejectedCitations';
+export '../../engine/artifact_keys.dart' show kRejectedCitationsKey;
 
 /// One parsed `path:line` or `path:line-line` citation.
 class Citation {

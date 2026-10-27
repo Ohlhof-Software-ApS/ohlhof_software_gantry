@@ -29,6 +29,7 @@ export 'src/context/surface_extractor.dart';
 export 'src/context/surface_map.dart';
 export 'src/context/token_estimate.dart';
 export 'src/engine/ai_wiring.dart';
+export 'src/engine/artifact_keys.dart';
 export 'src/engine/cancel_token.dart';
 export 'src/engine/escalation.dart';
 export 'src/engine/merge_hook.dart';

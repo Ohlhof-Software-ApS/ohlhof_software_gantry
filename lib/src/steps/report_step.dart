@@ -2,6 +2,7 @@ import '../config/plan_config.dart';
 import '../config/run_config.dart';
 import '../config/validation.dart';
 import '../context/decision_block.dart';
+import '../engine/artifact_keys.dart' show kReviewKey;
 import '../engine/escalation.dart';
 import '../engine/run_engine.dart' show computeRunStatus;
 import '../engine/run_state.dart';
@@ -108,7 +109,7 @@ abstract final class ReportBuilder {
         if (t.isNotEmpty) findings.add(t);
       }
     } else {
-      final record = blackboard[ReviewStep.reviewKey];
+      final record = blackboard[kReviewKey];
       if (record is Map) {
         final accepted = record['accepted'];
         if (accepted is List) {
@@ -158,7 +159,7 @@ abstract final class ReportBuilder {
 
   /// The review coverage lines per touched project and unit from the review record ('' when the record has none).
   static String reviewCoverageSection(Map<String, Object?> blackboard) {
-    final record = blackboard[ReviewStep.reviewKey];
+    final record = blackboard[kReviewKey];
     if (record is! Map) return '';
     final raw = record[ReviewStep.unitCoverageKey];
     if (raw is! List || raw.isEmpty) return '';
@@ -191,8 +192,8 @@ abstract final class ReportBuilder {
 
   /// Section 2 lines stating that a review fix round was reverted and why (empty when it was not).
   static List<String> reviewRevertLines(Map<String, Object?> blackboard) {
-    // The review record lives under ReviewStep.reviewKey ('review').
-    final record = blackboard['review'];
+    // The review record lives under kReviewKey ('review').
+    final record = blackboard[kReviewKey];
     if (record is! Map || record['fixRoundReverted'] != true) return const <String>[];
     final raw = record['fixRevertReason'];
     final reason = raw is String && raw.trim().isNotEmpty ? raw.trim() : 'reason not recorded';

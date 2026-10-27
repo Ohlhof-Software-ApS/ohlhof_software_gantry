@@ -1,10 +1,10 @@
 import 'dart:convert';
 import 'dart:io';
 
+import '../engine/artifact_keys.dart' show kRejectedCitationsKey;
 import '../engine/run_state.dart';
 import '../engine/step_context.dart';
 import '../events/run_event.dart';
-import '../steps/review/citation_validator.dart' show kRejectedCitationsKey;
 
 List<Object?> _list(Object? raw) => raw is List ? raw : const <Object?>[];
 

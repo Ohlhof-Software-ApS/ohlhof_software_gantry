@@ -1,10 +1,10 @@
 import 'dart:convert';
 import 'dart:io';
 
+import '../engine/artifact_keys.dart' show kReviewKey;
 import '../engine/escalation.dart';
 import '../events/run_folder.dart';
 import '../server/run_queue.dart';
-import '../steps/review/review_step.dart' show ReviewStep;
 import 'room_tools.dart';
 
 const JsonEncoder _pretty = JsonEncoder.withIndent('  ');
@@ -98,7 +98,7 @@ class RunReaders {
         ..writeln('## review.md')
         ..writeln(md.readAsStringSync());
     }
-    final record = folder.readArtifacts()[ReviewStep.reviewKey];
+    final record = folder.readArtifacts()[kReviewKey];
     if (record != null) {
       if (sb.isNotEmpty) sb.writeln();
       sb
