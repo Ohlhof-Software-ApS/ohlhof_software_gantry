@@ -30,12 +30,6 @@ export 'package:gantry_platform_upper/gantry_platform_upper.dart'
 export 'src/cli/cli.dart';
 export 'src/cli/doctor.dart';
 export 'src/engine/merge_hook.dart';
-export 'src/gates/blast_radius.dart';
-export 'src/gates/diagnostics.dart';
-export 'src/gates/gate_runner.dart';
-export 'src/gates/import_manifest_check.dart';
-export 'src/gates/red_first.dart';
-export 'src/gates/seam_check.dart';
 export 'src/knowledge/findings_ledger.dart';
 export 'src/server/run_queue.dart';
 export 'src/server/supervisor.dart';
