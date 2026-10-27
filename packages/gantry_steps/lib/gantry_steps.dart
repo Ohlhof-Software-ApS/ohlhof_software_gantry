@@ -3,5 +3,8 @@
 export 'src/steps/capture_step.dart';
 export 'src/steps/gate_step.dart';
 export 'src/steps/implement/implement_parts.dart';
+export 'src/steps/implement/implement_step.dart';
 export 'src/steps/implement/manual_tasks.dart';
+export 'src/steps/implement/wp_executor.dart';
 export 'src/steps/review/citation_validator.dart';
+export 'src/steps/triage/triage_part.dart';
