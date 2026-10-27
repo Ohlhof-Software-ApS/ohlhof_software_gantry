@@ -11,4 +11,6 @@ export 'src/steps/investigate/investigate_part.dart';
 export 'src/steps/investigate/investigate_step.dart';
 export 'src/steps/investigate/investigate_tools.dart';
 export 'src/steps/review/citation_validator.dart';
+export 'src/steps/review/review_parts.dart';
 export 'src/steps/triage/triage_part.dart';
+export 'src/steps/triage/triage_step.dart';
