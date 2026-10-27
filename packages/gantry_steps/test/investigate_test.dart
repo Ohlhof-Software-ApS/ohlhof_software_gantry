@@ -9,6 +9,9 @@ import 'package:test/test.dart';
 
 import 'support/fake_provider.dart';
 
+/// The examples/hello config root, resolved from the repo root or from inside packages/gantry_steps.
+final String helloRoot = Directory('examples/hello').existsSync() ? 'examples/hello' : '../../examples/hello';
+
 String _machine(String home) =>
     '''
 gantry: 0
@@ -536,8 +539,8 @@ void main() {
 
   test('the hello investigate run file validates', () async {
     final result = await ConfigBundle.validateOnly(
-      configRoot: 'examples/hello',
-      runFile: 'examples/hello/workspaces/hello/runs/hello_investigate.run.yaml',
+      configRoot: helloRoot,
+      runFile: '$helloRoot/workspaces/hello/runs/hello_investigate.run.yaml',
       environment: const {'CLAUDE_API_KEY': 'x-not-real', 'GEMINI_API_KEY': 'y-not-real'},
     );
     expect(result.hasErrors, isFalse, reason: result.format());
