@@ -1,7 +1,9 @@
 // Placeholder barrel; the engine-split-2 run moves code into this package.
 
 export 'src/config/builtin_stacks.dart';
+export 'src/config/config_bundle.dart';
 export 'src/config/glob.dart';
+export 'src/config/machine_config.dart';
 export 'src/config/model_profile.dart';
 export 'src/config/plan_config.dart';
 export 'src/config/review_units.dart';
@@ -12,3 +14,8 @@ export 'src/config/workspace_config.dart';
 export 'src/config/yaml_loader.dart';
 export 'src/context/surface_map.dart';
 export 'src/context/token_estimate.dart';
+export 'src/engine/cancel_token.dart';
+export 'src/engine/run_state.dart';
+export 'src/events/redaction.dart';
+export 'src/events/run_event.dart';
+export 'src/events/run_folder.dart';
