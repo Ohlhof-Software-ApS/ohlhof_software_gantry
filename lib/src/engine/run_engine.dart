@@ -154,12 +154,12 @@ class RunEngine {
     required this.retrySleep,
   });
 
-  /// Creates an engine with the step factory [registry] the shell injects (the default only prepares run folders
-  /// and fails every step). Without [providers] they are built from the machine and [env] (default: the process
-  /// environment); tests inject fakes.
+  /// Creates an engine with the required step factory [registry] the shell injects (a caller that only prepares
+  /// run folders passes `UnregisteredStepFactory` explicitly). Without [providers] they are built from the machine
+  /// and [env] (default: the process environment); tests inject fakes.
   factory RunEngine({
     required ConfigBundle bundle,
-    StepFactory registry = const UnregisteredStepFactory(),
+    required StepFactory registry,
     ServiceRegistry? services,
     RunNotifier? notifier,
     List<RunHook> hooks = const [],

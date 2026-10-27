@@ -10,6 +10,7 @@ import '../engine/run_state.dart';
 import '../events/run_event.dart';
 import '../events/run_folder.dart';
 import '../sandbox/command_allowlist.dart';
+import '../steps/step_registry.dart';
 
 /// True when [processId] is a live (non-zombie) process; checked through `ps`.
 bool processAlive(int processId) {
@@ -305,7 +306,7 @@ class RunQueue {
         '${allowlist.pending.map((c) => '${c.keyPath}: ${c.command}').join('; ')}',
       );
     }
-    final engine = RunEngine(bundle: bundle, providers: const {}, env: environment);
+    final engine = RunEngine(bundle: bundle, registry: const StepRegistry(), providers: const {}, env: environment);
     final folder = await engine.prepare(home);
     folder.writeJson('origin.json', {
       'runFile': bundle.runFilePath,
