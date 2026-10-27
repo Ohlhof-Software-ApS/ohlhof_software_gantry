@@ -216,8 +216,9 @@ List<String> doctorGateLevels(StackProfile stack) {
 /// The doctor --units rows of one project: per review unit (declared order, `rest` last) the file count, the
 /// estimated tokens of its files in full at [charsPerToken] and the [budgetTokens] flag, then the rest files when
 /// units are declared and one FAIL row per overlap; uses the shared membership function only. Per unit it also
-/// reports the estimated review mapper input (unit in full, surface of the other units, prompt allowance) and WARN
-/// above [reviewWarnTokens].
+/// reports the estimated review mapper input (unit in full, surface of the other units - barrel surfaces for
+/// single-package units via the shared `renderOtherUnitsSurface` - prompt allowance) and WARN above
+/// [reviewWarnTokens].
 List<DoctorRow> doctorUnitRows({
   required String check,
   required ProjectSpec project,
@@ -230,6 +231,15 @@ List<DoctorRow> doctorUnitRows({
   final membership = computeUnitMembership(project, byRel.keys);
   final ratio = effectiveCharsPerToken(charsPerToken);
   final surfaceMap = SurfaceExtractor.buildMap(files);
+  final unitFiles = <String, List<String>>{};
+  for (final unit in membership.unitNames) {
+    final prefixed = <String>[];
+    for (final p in membership.filesOf(unit)) {
+      final f = byRel[normalizeRelPath(p)];
+      if (f != null) prefixed.add(normalizeRelPath(f.path));
+    }
+    unitFiles[unit] = prefixed;
+  }
   final rows = <DoctorRow>[];
   for (final unit in membership.unitNames) {
     final paths = membership.filesOf(unit);
@@ -250,7 +260,17 @@ List<DoctorRow> doctorUnitRows({
       unitChars += f.content.length;
       unitPaths.add(normalizeRelPath(f.path));
     }
-    final surfaceChars = surfaceMap.render(excludePaths: unitPaths).length;
+    final surfaceChars = membership.declared
+        ? renderOtherUnitsSurface(
+            map: surfaceMap,
+            files: files,
+            unitPaths: unitPaths,
+            otherUnits: {
+              for (final e in unitFiles.entries)
+                if (e.key != unit && e.value.isNotEmpty) e.key: e.value,
+            },
+          ).chars
+        : surfaceMap.render(excludePaths: unitPaths).length;
     final estimate = estimateReviewInputTokens(
       unitChars: unitChars,
       surfaceChars: surfaceChars,

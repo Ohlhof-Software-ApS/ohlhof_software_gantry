@@ -58,6 +58,98 @@ void _write(String path, String content) {
   f.writeAsStringSync(content);
 }
 
+String _longMethods(String prefix, int n) {
+  final sb = StringBuffer();
+  for (var i = 0; i < n; i++) {
+    sb
+      ..writeln('  /// Method $prefix number $i with a fairly long doc comment to make the surface bigger.')
+      ..writeln(
+        '  int ${prefix}Method$i(int firstArgumentWithLongName, String secondArgumentWithLongName) => $i;',
+      )
+      ..writeln();
+  }
+  return sb.toString();
+}
+
+const _barrelProject = ProjectSpec(
+  name: 'proj',
+  repo: '/tmp/proj',
+  stack: 'dart',
+  units: [
+    ReviewUnitSpec(name: 'pkg', paths: ['packages/pkg/**']),
+    ReviewUnitSpec(name: 'app', paths: ['lib/**']),
+  ],
+);
+
+final _barrelFiles = [
+  const SourceFile(
+    path: 'proj/packages/pkg/lib/pkg.dart',
+    content: "export 'src/a.dart' show Foo;\nexport 'src/b.dart' hide Hidden;\n",
+  ),
+  SourceFile(
+    path: 'proj/packages/pkg/lib/src/a.dart',
+    content:
+        '/// A public greeter type.\n'
+        'class Foo {\n'
+        '  /// Creates a Foo.\n'
+        '  Foo(this.x);\n'
+        '\n'
+        '  /// The x.\n'
+        '  final int x;\n'
+        '\n'
+        '  /// Does one thing.\n'
+        '  int doOne(int y) => x + y;\n'
+        '\n'
+        '  /// Does another thing.\n'
+        '  int doTwo(int y) => x - y;\n'
+        '}\n'
+        '\n'
+        '/// Package-private helper type.\n'
+        'class Internal {\n'
+        '${_longMethods('internal', 12)}'
+        '}\n',
+  ),
+  SourceFile(
+    path: 'proj/packages/pkg/lib/src/b.dart',
+    content:
+        '/// A visible top-level function.\n'
+        'int visible(int a) => a;\n'
+        '\n'
+        '/// A type that is not re-exported.\n'
+        'class Hidden {\n'
+        '${_longMethods('hidden', 12)}'
+        '}\n',
+  ),
+  SourceFile(
+    path: 'proj/packages/pkg/lib/src/c.dart',
+    content:
+        '/// A type no barrel exports.\n'
+        'class Secluded {\n'
+        '${_longMethods('secluded', 12)}'
+        '}\n',
+  ),
+  const SourceFile(
+    path: 'proj/lib/app.dart',
+    content:
+        '/// Runs the app.\n'
+        'void runApp() {}\n'
+        '\n'
+        '/// Stops the app.\n'
+        'void stopApp() {}\n'
+        '\n'
+        '/// Counts.\n'
+        'int count(int a) => a;\n',
+  ),
+];
+
+List<String> _pathsWith(String prefix) => [
+  for (final f in _barrelFiles)
+    if (f.path.startsWith(prefix)) f.path,
+];
+
+int _charsOf(List<String> paths) =>
+    _barrelFiles.where((f) => paths.contains(f.path)).fold<int>(0, (s, f) => s + f.content.length);
+
 void main() {
   group('doctorUnitRows', () {
     test('two declared units plus rest: counts, tokens at the ratio, rest files', () {
@@ -199,6 +291,83 @@ void main() {
         expect(core.detail, contains('EXCEEDS reviewBudgetTokens'));
         expect(_prefixOf(core), _prefixOf(_row(base, 'w/app/core')));
       }
+    });
+  });
+
+  group('barrel surfaces', () {
+    final pkgPaths = _pathsWith('proj/packages/pkg/');
+    final appPaths = _pathsWith('proj/lib/');
+
+    test('a non-package unit sees the package unit through its barrel only', () {
+      final map = SurfaceExtractor.buildMap(_barrelFiles);
+      final fullChars = map.render(excludePaths: appPaths.toSet()).length;
+      final barrel = renderOtherUnitsSurface(
+        map: map,
+        files: _barrelFiles,
+        unitPaths: appPaths,
+        otherUnits: {'pkg': pkgPaths},
+      );
+      final barrelChars = barrel.chars;
+      expect(barrelChars, lessThan(fullChars));
+      expect(barrel.text, contains('Foo'));
+      expect(barrel.text, contains('visible'));
+      expect(barrel.text, isNot(contains('Internal')));
+      expect(barrel.text, isNot(contains('Hidden')));
+      expect(barrel.text, isNot(contains('Secluded')));
+
+      final appChars = _charsOf(appPaths);
+      final barrelEstimate = estimateReviewInputTokens(
+        unitChars: appChars,
+        surfaceChars: barrelChars,
+        charsPerToken: 2.2,
+      );
+      final fullEstimate = estimateReviewInputTokens(unitChars: appChars, surfaceChars: fullChars, charsPerToken: 2.2);
+      expect(barrelEstimate, lessThan(fullEstimate));
+
+      final rows = doctorUnitRows(
+        check: 'w/proj',
+        project: _barrelProject,
+        files: _barrelFiles,
+        charsPerToken: 2.2,
+        budgetTokens: 1000000,
+      );
+      final app = _row(rows, 'w/proj/app');
+      expect(_reviewInputOf(app), barrelEstimate);
+      expect(app.detail, contains('review input ~$barrelEstimate tokens'));
+      expect(app.detail, isNot(contains('review input ~$fullEstimate tokens')));
+      expect(
+        app.detail,
+        contains('surface ${estimateTokensForChars(barrelChars, charsPerToken: 2.2)} + prompt'),
+      );
+    });
+
+    test('a package unit keeps the full surface of a non-package unit', () {
+      final map = SurfaceExtractor.buildMap(_barrelFiles);
+      final full = map.render(excludePaths: pkgPaths.toSet());
+      final other = renderOtherUnitsSurface(
+        map: map,
+        files: _barrelFiles,
+        unitPaths: pkgPaths,
+        otherUnits: {'app': appPaths},
+      );
+      expect(other.text, full);
+      expect(other.chars, full.length);
+
+      final fullEstimate = estimateReviewInputTokens(
+        unitChars: _charsOf(pkgPaths),
+        surfaceChars: full.length,
+        charsPerToken: 2.2,
+      );
+      final rows = doctorUnitRows(
+        check: 'w/proj',
+        project: _barrelProject,
+        files: _barrelFiles,
+        charsPerToken: 2.2,
+        budgetTokens: 1000000,
+      );
+      final pkg = _row(rows, 'w/proj/pkg');
+      expect(_reviewInputOf(pkg), fullEstimate);
+      expect(pkg.detail, contains('${pkgPaths.length} files in full'));
     });
   });
 
