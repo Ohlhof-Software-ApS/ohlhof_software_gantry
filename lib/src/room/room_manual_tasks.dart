@@ -1,8 +1,9 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:gantry_steps/gantry_steps.dart' show ManualTask;
+
 import '../server/run_queue.dart';
-import '../steps/implement/manual_tasks.dart' show ManualTask;
 import 'room_store.dart';
 
 /// The states a room manual task can have.
