@@ -3,7 +3,9 @@ import '../../config/review_units.dart';
 import '../../config/run_config.dart';
 import '../../config/validation.dart';
 import '../../context/context_selector.dart';
+import '../../context/contract_diff.dart';
 import '../../context/output_estimate.dart';
+import '../../context/snapshot_reader.dart';
 import '../../context/surface_map.dart';
 import '../../context/token_estimate.dart';
 import '../../engine/ai_wiring.dart' show kNoEscalateTag;
@@ -39,6 +41,8 @@ class _ReviewPass {
     required this.coverDecisions,
     this.reReview,
     this.unitCoverage = const <Map<String, Object?>>[],
+    this.contractDiffs = const <UnitContractDiff>[],
+    this.sizeWarnings = const <String>[],
   });
 
   final List<ReviewMapOutput> maps;
@@ -48,6 +52,8 @@ class _ReviewPass {
   final List<RunDecision> coverDecisions;
   final ReReviewContext? reReview;
   final List<Map<String, Object?>> unitCoverage;
+  final List<UnitContractDiff> contractDiffs;
+  final List<String> sizeWarnings;
 
   bool isNoted(ReviewFinding f) => review.notedFindings.any(
     (n) => identical(n, f) || (n.citation == f.citation && n.text == f.text && n.project == f.project),
@@ -130,6 +136,17 @@ typedef _GitAccess = ({GitClient git, String Function(String project) root, List
 typedef _InputBuilder =
     String Function(String project, String diff, ContextSelection selection, String? unit, List<String> surfaceUnits);
 
+/// The review scope of one touched project: its diff (projects without units), diff blocks, changed paths,
+/// membership and touched units (projects with units).
+typedef _Scope = ({
+  String project,
+  String diff,
+  Map<String, String> blocks,
+  Set<String> changed,
+  UnitMembership? membership,
+  List<String> units,
+});
+
 /// The `review` step (mode map_reduce): one mapper per touched project with
 /// that project in full - or, for a project that declares review units, one
 /// mapper per touched unit with that unit in full and the other units as
@@ -138,7 +155,10 @@ typedef _InputBuilder =
 /// decision coverage table, and the honest oracle: the tool verdict fails
 /// on a red final gate, the failOn severities (blockers and majors need a
 /// reachable trigger) and coverage gaps. Every mapper input is estimated
-/// first; a mapper above reviewBudgetTokens escalates instead of shrinking.
+/// first; a mapper above reviewBudgetTokens escalates instead of shrinking,
+/// a mapper above reviewWarnTokens only warns. Every pass computes the
+/// public contract diff per touched unit (contract-diff.json, review.md) and
+/// gives each mapper the contract changes of the other touched units.
 /// A red verdict raises a review_red
 /// escalation offering `kReviewRedOptions`: fix records the pre-fix commit of
 /// every project, runs the blocker/major follow-ups as fix WPs on routing role
@@ -155,9 +175,17 @@ typedef _InputBuilder =
 class ReviewStep implements RunStep {
   /// Creates the step; [diffOf] overrides the sandbox diff,
   /// [changedFilesOf] the changed files of the final gate re-run (tests),
-  /// [reviewOnly] runs one review pass only and [projectRootOf] reads the
-  /// project snapshot from these roots instead of the sandbox.
-  ReviewStep(this.spec, {this.diffOf, this.changedFilesOf, this.reviewOnly = false, this.projectRootOf});
+  /// [reviewOnly] runs one review pass only, [projectRootOf] reads the
+  /// project snapshot from these roots instead of the sandbox and
+  /// [baselineRootOf] gives the base-commit roots of the contract diff.
+  ReviewStep(
+    this.spec, {
+    this.diffOf,
+    this.changedFilesOf,
+    this.reviewOnly = false,
+    this.projectRootOf,
+    this.baselineRootOf,
+  });
 
   /// Blackboard key of the review record.
   static const String reviewKey = kReviewKey;
@@ -176,6 +204,15 @@ class ReviewStep implements RunStep {
 
   /// The human decision recorded by a review-only pass.
   static const String reviewOnlyDecision = 'review-only';
+
+  /// Run-folder file of the per-unit public contract diff of the last review pass.
+  static const String contractDiffFile = 'contract-diff.json';
+
+  /// Heading of the review.md section listing the mapper calls above reviewWarnTokens.
+  static const String sizeWarningsHeading = '## Size warnings';
+
+  /// Kind of the warning event of a mapper call above reviewWarnTokens.
+  static const String inputSizeWarningKind = 'review_input_size';
 
   /// Diff cap per project.
   static const int diffCapChars = 60000;
@@ -209,6 +246,9 @@ class ReviewStep implements RunStep {
 
   /// Project -> worktree root override for the review snapshot (no workspace sandbox needed).
   final String Function(String project)? projectRootOf;
+
+  /// Project to its base-commit root override (tests); default `WorkspaceSandbox.baselineRoot`.
+  final Future<String> Function(String project)? baselineRootOf;
 
   /// The review_red options offered: the shared `kReviewRedOptions`, without
   /// fix when [canFix] is false.
@@ -488,9 +528,112 @@ class ReviewStep implements RunStep {
     ...selection.contextSections,
   ], charsPerToken: ratio);
 
+  /// [input] plus the contract changes of every other touched unit with a non-empty diff; unchanged when none.
+  static String _withContractBlock(String input, List<UnitContractDiff> diffs, String project, String unit) {
+    final others = [
+      for (final d in diffs)
+        if (!d.isEmpty && !(d.project == project && d.unit == unit)) d,
+    ];
+    if (others.isEmpty) return input;
+    final block = contractDiffPromptBlock(others);
+    if (block.trim().isEmpty) return input;
+    return '$input\n\n$block';
+  }
+
+  /// The base-commit root of [project]: the override, else the prepared sandbox; null when unavailable.
+  Future<String?> _baseRootOf(StepContext ctx, String project) async {
+    try {
+      final override = baselineRootOf;
+      if (override != null) return await override(project);
+      final sandbox = ctx.services.maybe<WorkspaceSandbox>();
+      if (sandbox == null || !sandbox.isPrepared) return null;
+      return await sandbox.baselineRoot(project);
+    } on RunCancelled {
+      rethrow;
+    } catch (error) {
+      ctx.emit(RunEventType.warning, {
+        'message': 'review: contract diff of $project skipped - no base root: $error',
+        'project': project,
+      });
+      return null;
+    }
+  }
+
+  /// The public contract diff of every touched unit of [scopes] (base from the base-commit root, head from
+  /// [snap]); a project without a base root or with unreadable base files gets empty diffs, never a failure.
+  Future<List<UnitContractDiff>> _contractDiffs(StepContext ctx, WpSnapshot snap, List<_Scope> scopes) async {
+    final out = <UnitContractDiff>[];
+    for (final s in scopes) {
+      ctx.cancel.throwIfCancelled();
+      final p = s.project;
+      final prefix = '$p/';
+      final membership = s.membership;
+      final groups = <String, Set<String>>{};
+      if (membership == null) {
+        groups[''] = {
+          for (final f in snap.files)
+            if (normalizeRelPath(f.path).startsWith(prefix)) normalizeRelPath(f.path),
+          for (final k in splitDiffByFile(s.diff).keys) '$prefix$k',
+        };
+      } else {
+        for (final u in s.units) {
+          groups[u] = {for (final r in membership.filesOf(u)) normalizeRelPath('$prefix$r')};
+        }
+      }
+      final root = await _baseRootOf(ctx, p);
+      List<SourceFile>? baseFiles;
+      if (root != null) {
+        try {
+          final all = {for (final g in groups.values) ...g}.toList()..sort();
+          baseFiles = SnapshotReader(
+            workspace: ctx.bundle.workspace,
+            stacks: ctx.bundle.stacks,
+            projectRoot: (_) => root,
+          ).readFiles(all).files;
+        } on RunCancelled {
+          rethrow;
+        } catch (error) {
+          baseFiles = null;
+          ctx.emit(RunEventType.warning, {
+            'message': 'review: contract diff of $p skipped - base files unreadable: $error',
+            'project': p,
+          });
+        }
+      }
+      for (final e in groups.entries) {
+        final base = baseFiles;
+        if (base == null) {
+          out.add(UnitContractDiff(project: p, unit: e.key));
+          continue;
+        }
+        final wanted = e.value;
+        try {
+          out.add(
+            computeUnitContractDiff(
+              project: p,
+              unit: e.key,
+              baseFiles: [
+                for (final f in base)
+                  if (wanted.contains(normalizeRelPath(f.path))) f,
+              ],
+              headFiles: [
+                for (final f in snap.files)
+                  if (wanted.contains(normalizeRelPath(f.path))) f,
+              ],
+            ),
+          );
+        } catch (_) {
+          out.add(UnitContractDiff(project: p, unit: e.key));
+        }
+      }
+    }
+    return out;
+  }
+
   /// Builds every mapper plan before any call: projects without units exactly as before, projects with units one
-  /// plan per touched unit; a unit overlap returns a failure note.
-  Future<({List<_MapperPlan> plans, String? failure})> _planMappers(
+  /// plan per touched unit; every input gets the contract changes of the other touched units; a unit overlap returns
+  /// a failure note.
+  Future<({List<_MapperPlan> plans, String? failure, List<UnitContractDiff> diffs})> _planMappers(
     StepContext ctx,
     WpSnapshot snap,
     List<String> touched, {
@@ -499,28 +642,20 @@ class ReviewStep implements RunStep {
     required double ratio,
     required _InputBuilder inputFor,
   }) async {
-    final plans = <_MapperPlan>[];
     final allProjects = [for (final p in ctx.bundle.workspace.projects) p.name];
+    final scopes = <_Scope>[];
     for (final p in touched) {
       ctx.cancel.throwIfCancelled();
-      final otherProjects = [
-        for (final n in allProjects)
-          if (n != p) n,
-      ];
       final project = ctx.bundle.workspace.project(p);
       if (project == null || !project.hasUnits) {
-        final selection = ContextSelector.forProject(snap.files, snap.map, p, budgetTokens: budget);
-        final input = inputFor(p, await _diff(ctx, p), selection, null, const <String>[]);
-        plans.add(
-          _MapperPlan(
-            project: p,
-            selection: selection,
-            input: input,
-            estimatedTokens: _estimate(input, selection, ratio),
-            fullPaths: selection.fullPaths,
-            surfaceUnits: otherProjects,
-          ),
-        );
+        scopes.add((
+          project: p,
+          diff: await _diff(ctx, p),
+          blocks: const <String, String>{},
+          changed: const <String>{},
+          membership: null,
+          units: const <String>[],
+        ));
         continue;
       }
       final blocks = splitDiffByFile(await _projectDiff(ctx, p));
@@ -533,7 +668,11 @@ class ReviewStep implements RunStep {
       final membership = computeUnitMembership(project, {...snapPaths, ...changed});
       if (membership.hasOverlaps) {
         final lines = [for (final o in membership.overlaps) '${o.path} matches units ${o.first} and ${o.second}'];
-        return (plans: const <_MapperPlan>[], failure: 'review unit overlap: ${lines.join('; ')} (project $p)');
+        return (
+          plans: const <_MapperPlan>[],
+          failure: 'review unit overlap: ${lines.join('; ')} (project $p)',
+          diffs: const <UnitContractDiff>[],
+        );
       }
       var units = [
         for (final u in membership.unitNames)
@@ -549,7 +688,36 @@ class ReviewStep implements RunStep {
           'project': p,
         });
       }
-      for (final u in units) {
+      scopes.add((project: p, diff: '', blocks: blocks, changed: changed, membership: membership, units: units));
+    }
+
+    final diffs = await _contractDiffs(ctx, snap, scopes);
+
+    final plans = <_MapperPlan>[];
+    for (final s in scopes) {
+      final p = s.project;
+      final otherProjects = [
+        for (final n in allProjects)
+          if (n != p) n,
+      ];
+      final membership = s.membership;
+      if (membership == null) {
+        final selection = ContextSelector.forProject(snap.files, snap.map, p, budgetTokens: budget);
+        final input = _withContractBlock(inputFor(p, s.diff, selection, null, const <String>[]), diffs, p, '');
+        plans.add(
+          _MapperPlan(
+            project: p,
+            selection: selection,
+            input: input,
+            estimatedTokens: _estimate(input, selection, ratio),
+            fullPaths: selection.fullPaths,
+            surfaceUnits: otherProjects,
+          ),
+        );
+        continue;
+      }
+      final prefix = '$p/';
+      for (final u in s.units) {
         final full = [for (final r in membership.filesOf(u)) '$prefix$r'];
         final selection = ContextSelector.forUnit(
           snap.files,
@@ -563,11 +731,11 @@ class ReviewStep implements RunStep {
           for (final o in membership.unitNames)
             if (o != u && membership.filesOf(o).isNotEmpty) o,
         ];
-        final diff = unitDiff(blocks, [
-          for (final c in changed)
+        final diff = unitDiff(s.blocks, [
+          for (final c in s.changed)
             if (membership.unitOf(c) == u) c,
         ]);
-        final input = inputFor(p, diff, selection, u, unitSurface);
+        final input = _withContractBlock(inputFor(p, diff, selection, u, unitSurface), diffs, p, u);
         plans.add(
           _MapperPlan(
             project: p,
@@ -581,7 +749,7 @@ class ReviewStep implements RunStep {
         );
       }
     }
-    return (plans: plans, failure: null);
+    return (plans: plans, failure: null, diffs: diffs);
   }
 
   /// Escalates the touched units above the review budget (never shrinking them) and returns the failed outcome.
@@ -659,6 +827,7 @@ class ReviewStep implements RunStep {
       runValue: spec.reviewBudgetTokens,
       machineValue: limits.reviewBudgetTokens,
     );
+    final warnLimit = resolveReviewWarnTokens(machineValue: limits.reviewWarnTokens);
 
     String inputFor(String p, String diff, ContextSelection selection, String? unit, List<String> surfaceUnits) =>
         ReviewMapPart.buildInput(
@@ -692,6 +861,23 @@ class ReviewStep implements RunStep {
       return (pass: null, failure: StepOutcome.failed(planFailure));
     }
     final plans = planned.plans;
+    final contractDiffs = planned.diffs;
+    ctx.folder.writeJson(contractDiffFile, contractDiffJson(contractDiffs));
+
+    final sizeWarnings = <String>[];
+    for (final m in plans) {
+      if (m.estimatedTokens <= warnLimit) continue;
+      sizeWarnings.add('${m.label}: ~${m.estimatedTokens} estimated input tokens > reviewWarnTokens $warnLimit');
+      ctx.emit(RunEventType.warning, {
+        'message':
+            'review: mapper ${m.label} input ~${m.estimatedTokens} estimated tokens exceeds reviewWarnTokens $warnLimit',
+        'kind': inputSizeWarningKind,
+        'mapper': m.label,
+        'estimatedTokens': m.estimatedTokens,
+        'reviewWarnTokens': warnLimit,
+      });
+    }
+
     final over = [
       for (final m in plans)
         if (m.estimatedTokens > reviewBudget) m,
@@ -809,6 +995,8 @@ class ReviewStep implements RunStep {
         coverDecisions: coverDecisions,
         reReview: reReview,
         unitCoverage: [for (final m in plans) m.toCoverageJson()],
+        contractDiffs: contractDiffs,
+        sizeWarnings: sizeWarnings,
       ),
       failure: null,
     );
@@ -1672,6 +1860,9 @@ class ReviewStep implements RunStep {
 
   static String _mapLabel(ReviewMapOutput m) => m.unit.isEmpty ? m.project : '${m.project}/${m.unit}';
 
+  static final String _contractDiffHeading =
+      kContractDiffSectionHeading.trimLeft().startsWith('#') ? kContractDiffSectionHeading : '## $kContractDiffSectionHeading';
+
   static String _markdown(StepContext ctx, _ReviewPass pass, _Loop loop, String? decision, List<String> failOn) {
     final review = pass.review;
     final maps = pass.maps;
@@ -1862,6 +2053,27 @@ class ReviewStep implements RunStep {
         ..writeln('## Coverage');
       for (final e in pass.unitCoverage) {
         sb.writeln(coverageLine(e));
+      }
+    }
+    final diffs = pass.contractDiffs;
+    if (diffs.every((d) => d.isEmpty)) {
+      sb
+        ..writeln()
+        ..writeln(_contractDiffHeading)
+        ..writeln()
+        ..writeln('no public surface changes');
+    } else {
+      final section = renderContractDiffSection(diffs);
+      sb
+        ..writeln()
+        ..write(section.endsWith('\n') ? section : '$section\n');
+    }
+    if (pass.sizeWarnings.isNotEmpty) {
+      sb
+        ..writeln()
+        ..writeln(sizeWarningsHeading);
+      for (final w in pass.sizeWarnings) {
+        sb.writeln('- $w');
       }
     }
     return sb.toString();
