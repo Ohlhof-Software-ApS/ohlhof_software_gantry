@@ -7,7 +7,7 @@ import 'dart:io';
 import 'package:ohlhof_software_ai_core/routing.dart' show StageRunner;
 import 'package:ohlhof_software_ai_core/schema.dart';
 import 'package:ohlhof_software_gantry/gantry.dart';
-import 'package:ohlhof_software_gantry/src/context/output_estimate.dart';
+import 'package:gantry_platform_upper/gantry_platform_upper.dart';
 import 'package:test/test.dart';
 
 import 'support/fake_provider.dart';
