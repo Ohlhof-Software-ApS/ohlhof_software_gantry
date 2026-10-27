@@ -8,6 +8,7 @@
 library;
 
 export 'package:gantry_platform_base/gantry_platform_base.dart';
+export 'package:gantry_platform_kernel/gantry_platform_kernel.dart';
 
 export 'src/cli/cli.dart';
 export 'src/cli/doctor.dart';
@@ -18,13 +19,10 @@ export 'src/context/import_resolver.dart';
 export 'src/context/knowledge_projection.dart';
 export 'src/context/snapshot_reader.dart';
 export 'src/context/surface_extractor.dart';
-export 'src/engine/ai_wiring.dart';
-export 'src/engine/artifact_keys.dart';
 export 'src/engine/merge_hook.dart';
 export 'src/engine/run_engine.dart';
 export 'src/engine/step_context.dart';
 export 'src/engine/step_factory.dart';
-export 'src/engine/stop_rules.dart';
 export 'src/gates/blast_radius.dart';
 export 'src/gates/diagnostics.dart';
 export 'src/gates/gate_runner.dart';
