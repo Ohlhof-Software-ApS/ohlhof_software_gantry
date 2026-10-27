@@ -2,12 +2,12 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:gantry_platform_kernel/gantry_platform_kernel.dart' show providerKeyForRoute, usageOfError;
 import 'package:ohlhof_software_ai_core/call.dart';
 import 'package:ohlhof_software_ai_core/providers.dart' show StructuredProvider;
 import 'package:ohlhof_software_ai_core/schema.dart';
 import 'package:ohlhof_software_ai_core/usage.dart';
 
-import '../engine/ai_wiring.dart' show providerKeyForRoute, usageOfError;
 import 'condenser.dart';
 import 'context_assembler.dart';
 import 'escalation_inbox.dart';

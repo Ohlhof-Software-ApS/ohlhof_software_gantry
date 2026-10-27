@@ -1,12 +1,12 @@
 import 'dart:io';
 
+import 'package:gantry_platform_base/gantry_platform_base.dart' show MachineConfig;
+import 'package:gantry_platform_kernel/gantry_platform_kernel.dart' show providerKeyForRoute;
 import 'package:ohlhof_software_ai_core/call.dart';
 import 'package:ohlhof_software_ai_core/providers.dart' show StructuredProvider;
 import 'package:ohlhof_software_ai_core/schema.dart';
 import 'package:ohlhof_software_ai_core/usage.dart';
 
-import '../config/machine_config.dart';
-import '../engine/ai_wiring.dart' show providerKeyForRoute;
 import 'path_roots.dart';
 import 'room_docs.dart';
 import 'voice_config.dart';
