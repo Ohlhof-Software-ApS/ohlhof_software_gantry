@@ -184,7 +184,7 @@ class _Fixture {
     Directory(home).createSync(recursive: true);
     write('$cfg/machine/machine.yaml', '''
 gantry: 0
-machine: test
+name: test
 home: "$home"
 providers:
   fake:
@@ -219,6 +219,7 @@ run: impact-flow
 workspace: w
 intent: Review the barrel surfaces and the impact calls.
 routing:
+  default: "fake:m"
   review: "fake:m"
 steps:
   - review: {}
