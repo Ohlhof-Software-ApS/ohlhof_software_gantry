@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 
+import '../room/room_server_entry.dart';
 import '../server/auth.dart';
 import '../server/server_start.dart';
 import 'cli.dart';
@@ -64,7 +65,7 @@ class ServeCommand extends GantryCommand {
           environment: Map<String, String>.of(env),
         ),
         providers: cli.providers,
-        roomEnabled: true,
+        roomBuilder: buildRoomHandler,
       );
     } on ArgumentError catch (e) {
       err.writeln('refusing to start: ${e.message}');

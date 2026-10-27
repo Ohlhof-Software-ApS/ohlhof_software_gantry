@@ -4,7 +4,9 @@ library;
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:ohlhof_software_gantry/src/room/room_server_entry.dart';
 import 'package:ohlhof_software_gantry/src/server/server_start.dart';
+import 'package:shelf/shelf.dart';
 import 'package:test/test.dart';
 
 const _token = 'smoke-token-0123456789-abcdefghijklmnopq';
@@ -65,14 +67,14 @@ void main() {
   });
 
   test('with roomEnabled true GET /room/health answers 200', () async {
-    final room = await startGantryServer(config, startSupervisor: false, roomEnabled: true);
+    final room = await startGantryServer(config, startSupervisor: false, roomBuilder: buildRoomHandler);
     addTearDown(room.close);
     final r = await _get(room.baseUri, '/room/health');
     expect(r.status, 200, reason: r.body);
   });
 
   test('a room route answers 200 and the store is reported unavailable without ROOM_DB_URL', () async {
-    final room = await startGantryServer(config, startSupervisor: false, roomEnabled: true);
+    final room = await startGantryServer(config, startSupervisor: false, roomBuilder: buildRoomHandler);
     addTearDown(room.close);
     expect(room.roomStoreAvailable, isFalse);
     expect(room.roomStoreReason, contains('ROOM_DB_URL'));
@@ -86,6 +88,35 @@ void main() {
     expect(statuses.values, contains(200), reason: 'room route statuses: $statuses');
     final rooms = await _get(room.baseUri, '/room/rooms');
     expect(rooms.status, isNot(200), reason: 'store-backed routes must not serve without a store');
+  });
+
+  test('a builder that reports unavailable yields roomStoreAvailable false with its reason', () async {
+    final room = await startGantryServer(
+      config,
+      startSupervisor: false,
+      roomBuilder: (context, hooks) async {
+        hooks.setStatus(false, 'fake down');
+        return (Request r) => Response.ok('room');
+      },
+    );
+    addTearDown(room.close);
+    expect(room.roomStoreAvailable, isFalse);
+    expect(room.roomStoreReason, 'fake down');
+  });
+
+  test('closing the server runs the callback the builder registered', () async {
+    var closed = false;
+    final room = await startGantryServer(
+      config,
+      startSupervisor: false,
+      roomBuilder: (context, hooks) async {
+        hooks.onClose(() async => closed = true);
+        return (Request r) => Response.ok('room');
+      },
+    );
+    expect(closed, isFalse);
+    await room.close();
+    expect(closed, isTrue);
   });
 
   test('GET /runs without a token stays 401', () async {

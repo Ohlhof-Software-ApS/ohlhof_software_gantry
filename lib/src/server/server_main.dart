@@ -9,7 +9,7 @@ String _absolute(String raw) {
 }
 
 /// The start logic of `bin/server.dart`: resolves config root, machine, home, PORT (default 8080) and token from the
-/// option values and [environment], starts `startGantryServer` on 0.0.0.0 with `roomEnabled` false (no /room routes) and
+/// option values and [environment], starts `startGantryServer` on 0.0.0.0 without a room builder (no /room routes) and
 /// logs the startup lines. Never calls exit, never sets exitCode and never watches signals; a short token throws
 /// ArgumentError, a bad machine file StateError. [startSupervisor] and [spawner] are test seams.
 Future<StartedServer> startServerMain({
@@ -50,7 +50,6 @@ Future<StartedServer> startServerMain({
     startSupervisor: startSupervisor,
     logRequestLines: true,
     log: out,
-    roomEnabled: false,
   );
   out('Gantry server listening on port ${started.server.port} (config root $root)');
   out('room: disabled');

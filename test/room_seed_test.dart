@@ -3,6 +3,7 @@ import 'dart:io';
 import 'package:ohlhof_software_gantry/src/room/memory_room_store.dart';
 import 'package:ohlhof_software_gantry/src/room/room_debug_log.dart';
 import 'package:ohlhof_software_gantry/src/room/room_models.dart';
+import 'package:ohlhof_software_gantry/src/room/room_server_entry.dart';
 import 'package:ohlhof_software_gantry/src/server/server_start.dart';
 import 'package:shelf/shelf.dart';
 import 'package:test/test.dart';
