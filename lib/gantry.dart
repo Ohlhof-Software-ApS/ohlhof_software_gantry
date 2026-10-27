@@ -29,7 +29,6 @@ export 'package:gantry_platform_upper/gantry_platform_upper.dart'
 
 export 'src/cli/cli.dart';
 export 'src/cli/doctor.dart';
-export 'src/context/snapshot_reader.dart';
 export 'src/engine/merge_hook.dart';
 export 'src/gates/blast_radius.dart';
 export 'src/gates/diagnostics.dart';
@@ -38,12 +37,6 @@ export 'src/gates/import_manifest_check.dart';
 export 'src/gates/red_first.dart';
 export 'src/gates/seam_check.dart';
 export 'src/knowledge/findings_ledger.dart';
-export 'src/runners/codemagic_client.dart';
-export 'src/runners/codemagic_runner.dart';
-export 'src/runners/local_runner.dart';
-export 'src/runners/runner.dart';
-export 'src/sandbox/applier.dart';
-export 'src/sandbox/workspace_sandbox.dart';
 export 'src/server/run_queue.dart';
 export 'src/server/supervisor.dart';
 export 'src/steps/capture_step.dart';
