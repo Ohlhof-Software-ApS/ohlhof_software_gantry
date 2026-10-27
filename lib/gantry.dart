@@ -9,16 +9,27 @@ library;
 
 export 'package:gantry_platform_base/gantry_platform_base.dart';
 export 'package:gantry_platform_kernel/gantry_platform_kernel.dart';
+export 'package:gantry_platform_upper/gantry_platform_upper.dart'
+    hide
+        kNewFileAllowanceChars,
+        kSummaryOverheadTokens,
+        kHubOutputSharePercent,
+        kOutputTokensPer40Chars,
+        outputTokensForChars,
+        OutputEstimateEntry,
+        OutputEstimate,
+        estimateTokensOfEntries,
+        estimateWpOutput,
+        fitsBudget,
+        SplitChunk,
+        SplitProposal,
+        isTestPath,
+        pairTestsWithSources,
+        proposeWpSplit;
 
 export 'src/cli/cli.dart';
 export 'src/cli/doctor.dart';
-export 'src/context/context_selector.dart';
-export 'src/context/contract_diff.dart';
-export 'src/context/decision_block.dart';
-export 'src/context/import_resolver.dart';
-export 'src/context/knowledge_projection.dart';
 export 'src/context/snapshot_reader.dart';
-export 'src/context/surface_extractor.dart';
 export 'src/engine/merge_hook.dart';
 export 'src/gates/blast_radius.dart';
 export 'src/gates/diagnostics.dart';
