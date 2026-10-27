@@ -1,10 +1,11 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:gantry_platform_base/gantry_platform_base.dart';
+import 'package:gantry_platform_kernel/gantry_platform_kernel.dart';
 import 'package:ohlhof_software_ai_core/call.dart';
 import 'package:ohlhof_software_ai_core/schema.dart';
 import 'package:ohlhof_software_ai_core/usage.dart' show PriceTable;
-import 'package:ohlhof_software_gantry/gantry.dart';
 import 'package:test/test.dart';
 
 import 'support/fake_provider.dart';
