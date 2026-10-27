@@ -1,5 +1,6 @@
 import 'package:gantry_platform_base/gantry_platform_base.dart';
 
+import 'barrel_surface.dart';
 import 'surface_extractor.dart';
 
 /// Heading of the contract diff section in review.md.
@@ -120,6 +121,9 @@ const Set<String> _modifierWords = {
 final RegExp _identRe = RegExp(r'[A-Za-z_$][A-Za-z0-9_$]*');
 final RegExp _genericRe = RegExp(r'<[^<>]*>');
 final RegExp _wsRe = RegExp(r'\s+');
+final RegExp _typeDeclLineRe = RegExp(
+  r'^(?:(?:abstract|final|sealed|base|interface|mixin)\s+)*(?:class|enum|extension|mixin)\s+([A-Za-z_]\w*)',
+);
 
 String _normalize(String s) => s.replaceAll(_wsRe, ' ').trim();
 
@@ -153,12 +157,142 @@ String _memberName(SurfaceMemberKind kind, String signature) {
   return matches.isEmpty ? signature : matches.last.group(0)!;
 }
 
-List<({String key, String sig})> _surface(SourceFile? f) {
+bool _lineMatches(String line, String sig) {
+  if (line.isEmpty || sig.isEmpty) return false;
+  if (line.startsWith(sig) || sig.startsWith(line)) return true;
+  return sig.length >= 24 && line.startsWith(sig.substring(0, 24));
+}
+
+/// Every surface member of [f] with its owner: the member itself for top-level declarations, the enclosing type
+/// declaration for indented class members.
+List<({SurfaceMember member, String owner, bool topLevel})> _ownedMembers(SourceFile f) {
+  final members = SurfaceExtractor.extract(f).members;
+  final lines = f.content.split('\n');
+  final collapsed = [for (final l in lines) _normalize(l)];
+  final ownerAt = List<String?>.filled(lines.length, null);
+  String? current;
+  for (var i = 0; i < lines.length; i++) {
+    final raw = lines[i];
+    if (raw.isNotEmpty && !raw.startsWith(' ') && !raw.startsWith('\t')) {
+      final m = _typeDeclLineRe.firstMatch(raw.trim());
+      if (m != null) current = m.group(1);
+    }
+    ownerAt[i] = current;
+  }
+  final out = <({SurfaceMember member, String owner, bool topLevel})>[];
+  var cursor = 0;
+  for (final m in members) {
+    final sig = _normalize(m.signature);
+    final name = _memberName(m.kind, sig);
+    var found = -1;
+    for (var j = cursor; j < lines.length; j++) {
+      if (_lineMatches(collapsed[j], sig)) {
+        found = j;
+        break;
+      }
+    }
+    if (found < 0) {
+      out.add((member: m, owner: name, topLevel: true));
+      continue;
+    }
+    cursor = found + 1;
+    final indented = lines[found].startsWith(' ') || lines[found].startsWith('\t');
+    out.add((member: m, owner: indented ? (ownerAt[found] ?? name) : name, topLevel: !indented));
+  }
+  return out;
+}
+
+Set<String> _topLevelNames(SourceFile f) {
+  try {
+    return {
+      for (final o in _ownedMembers(f))
+        if (o.member.isExported && !o.owner.startsWith('_')) o.owner,
+    };
+  } catch (_) {
+    return <String>{};
+  }
+}
+
+String? _joinPath(String dir, String rel) {
+  final parts = <String>[];
+  if (dir.isNotEmpty) parts.addAll(dir.split('/').where((s) => s.isNotEmpty));
+  for (final seg in rel.replaceAll('\\', '/').split('/')) {
+    if (seg.isEmpty || seg == '.') continue;
+    if (seg == '..') {
+      if (parts.isEmpty) return null;
+      parts.removeLast();
+      continue;
+    }
+    parts.add(seg);
+  }
+  return parts.join('/');
+}
+
+String _dirOf(String path) {
+  final i = path.lastIndexOf('/');
+  return i < 0 ? '' : path.substring(0, i);
+}
+
+String? _resolveExportUri(String from, String uri, String pkg, String libDir) {
+  final u = uri.trim();
+  if (u.isEmpty || u.startsWith('dart:')) return null;
+  if (u.startsWith('package:')) {
+    final body = u.substring('package:'.length);
+    final slash = body.indexOf('/');
+    if (slash <= 0 || body.substring(0, slash) != pkg) return null;
+    return _joinPath(libDir, body.substring(slash + 1));
+  }
+  return _joinPath(_dirOf(from), u);
+}
+
+/// Maps each source file reached from the barrel at [barrelPath] to its exported top-level declaration names (show and hide applied, nested exports followed); null when the barrel is not among [files].
+Map<String, Set<String>>? barrelExportedNames(String barrelPath, List<SourceFile> files) {
+  final byPath = {for (final f in files) normalizeRelPath(f.path): f};
+  final barrel = normalizeRelPath(barrelPath);
+  if (!byPath.containsKey(barrel)) return null;
+  final libDir = _dirOf(barrel);
+  final fileName = barrel.substring(barrel.lastIndexOf('/') + 1);
+  final pkg = fileName.endsWith('.dart') ? fileName.substring(0, fileName.length - 5) : fileName;
+  final cache = <String, Set<String>>{};
+  Set<String> topNames(String p) => cache.putIfAbsent(p, () => _topLevelNames(byPath[p]!));
+  final out = <String, Set<String>>{};
+  final own = topNames(barrel);
+  if (own.isNotEmpty) out[barrel] = {...own};
+  void visit(String from, List<BarrelExport> chain, Set<String> ancestors) {
+    if (chain.length >= kBarrelMaxExportDepth) return;
+    for (final e in parseBarrelExports(byPath[from]!.content)) {
+      final target = _resolveExportUri(from, e.uri, pkg, libDir);
+      if (target == null || !byPath.containsKey(target) || ancestors.contains(target)) continue;
+      final next = [...chain, e];
+      final names = {
+        for (final n in topNames(target))
+          if (next.every((x) => x.allows(n))) n,
+      };
+      out.putIfAbsent(target, () => <String>{}).addAll(names);
+      visit(target, next, {...ancestors, target});
+    }
+  }
+
+  visit(barrel, const <BarrelExport>[], {barrel});
+  return out;
+}
+
+List<({String key, String sig})> _surface(SourceFile? f, Set<String>? exported) {
   if (f == null) return const [];
   try {
     final out = <({String key, String sig})>[];
-    for (final m in SurfaceExtractor.extract(f).members) {
-      if (!m.isExported) continue;
+    if (exported == null) {
+      for (final m in SurfaceExtractor.extract(f).members) {
+        if (!m.isExported) continue;
+        final sig = _normalize(m.signature);
+        out.add((key: '${m.kind.label}:${_memberName(m.kind, sig)}', sig: sig));
+      }
+      return out;
+    }
+    if (exported.isEmpty) return const [];
+    for (final o in _ownedMembers(f)) {
+      final m = o.member;
+      if (!m.isExported || !exported.contains(o.owner)) continue;
       final sig = _normalize(m.signature);
       out.add((key: '${m.kind.label}:${_memberName(m.kind, sig)}', sig: sig));
     }
@@ -168,10 +302,16 @@ List<({String key, String sig})> _surface(SourceFile? f) {
   }
 }
 
-/// The public surface diff of one file between [base] (null: not present at base, all added) and [head] (null: deleted on the branch, all removed); signatures only, never docs; never throws.
-FileContractDiff diffFileContract({required String path, SourceFile? base, SourceFile? head}) {
-  final b = _surface(base);
-  final h = _surface(head);
+/// The public surface diff of one file between [base] (null: not present at base, all added) and [head] (null: deleted on the branch, all removed); [baseExported] and [headExported] keep only members owned by those top-level names (null: every public member); signatures only, never docs; never throws.
+FileContractDiff diffFileContract({
+  required String path,
+  SourceFile? base,
+  SourceFile? head,
+  Set<String>? baseExported,
+  Set<String>? headExported,
+}) {
+  final b = _surface(base, baseExported);
+  final h = _surface(head, headExported);
   final baseUsed = List<bool>.filled(b.length, false);
   final headUsed = List<bool>.filled(h.length, false);
   for (var i = 0; i < b.length; i++) {
@@ -207,19 +347,40 @@ FileContractDiff diffFileContract({required String path, SourceFile? base, Sourc
   );
 }
 
-/// The public surface diff of one review unit: base and head files paired by path (union, sorted), only non-empty file diffs kept.
+/// The public surface diff of one review unit: base and head files paired by path (union, sorted), only non-empty file diffs kept; with [barrelPath] (single-package units) only barrel-exported declarations count, falling back to the unfiltered diff when the head barrel is missing or unresolvable.
 UnitContractDiff computeUnitContractDiff({
   required String project,
   required String unit,
   required List<SourceFile> baseFiles,
   required List<SourceFile> headFiles,
+  String? barrelPath,
 }) {
   final baseBy = {for (final f in baseFiles) normalizeRelPath(f.path): f};
   final headBy = {for (final f in headFiles) normalizeRelPath(f.path): f};
   final paths = {...baseBy.keys, ...headBy.keys}.toList()..sort();
+  Map<String, Set<String>>? headMap;
+  Map<String, Set<String>>? baseMap;
+  if (barrelPath != null) {
+    try {
+      headMap = barrelExportedNames(barrelPath, headFiles);
+      if (headMap != null) baseMap = barrelExportedNames(barrelPath, baseFiles) ?? <String, Set<String>>{};
+    } catch (_) {
+      headMap = null;
+      baseMap = null;
+    }
+  }
+  final filtered = headMap != null && baseMap != null;
   final files = <FileContractDiff>[];
   for (final p in paths) {
-    final d = diffFileContract(path: p, base: baseBy[p], head: headBy[p]);
+    final d = filtered
+        ? diffFileContract(
+            path: p,
+            base: baseBy[p],
+            head: headBy[p],
+            baseExported: baseMap[p] ?? const <String>{},
+            headExported: headMap[p] ?? const <String>{},
+          )
+        : diffFileContract(path: p, base: baseBy[p], head: headBy[p]);
     if (!d.isEmpty) files.add(d);
   }
   return UnitContractDiff(project: project, unit: unit, files: List.unmodifiable(files));
