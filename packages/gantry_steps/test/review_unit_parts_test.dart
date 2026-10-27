@@ -1,4 +1,4 @@
-import 'package:ohlhof_software_gantry/gantry.dart';
+import 'package:gantry_steps/gantry_steps.dart';
 import 'package:test/test.dart';
 
 String _mapper({String? unit, List<String>? unitsInFull, List<String>? surfaceUnits, bool explicit = false}) {
