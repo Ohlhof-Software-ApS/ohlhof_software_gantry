@@ -1,13 +1,11 @@
 import 'dart:io';
 
+import 'package:gantry_platform_base/gantry_platform_base.dart';
+import 'package:gantry_platform_kernel/gantry_platform_kernel.dart' show buildProviders;
 import 'package:ohlhof_software_ai_core/providers.dart' show StructuredProvider;
 import 'package:shelf/shelf.dart' as shelf;
 import 'package:shelf/shelf_io.dart' as shelf_io;
 
-import '../config/machine_config.dart';
-import '../config/validation.dart';
-import '../config/yaml_loader.dart';
-import '../engine/ai_wiring.dart' show buildProviders;
 import 'api_router.dart';
 import 'auth.dart';
 import 'debug_log.dart';

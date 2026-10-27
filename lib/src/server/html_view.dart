@@ -1,7 +1,7 @@
 import 'dart:convert';
 
-import '../engine/escalation.dart';
-import '../engine/run_state.dart';
+import 'package:gantry_platform_base/gantry_platform_base.dart';
+
 import 'run_queue.dart';
 
 const String _css = '''
