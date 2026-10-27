@@ -1,7 +1,7 @@
 import 'dart:io';
 
+import 'package:gantry_platform_base/gantry_platform_base.dart';
 import 'package:ohlhof_software_ai_core/usage.dart';
-import 'package:ohlhof_software_gantry/src/config/validation.dart';
 import 'package:ohlhof_software_gantry/src/room/condenser.dart';
 import 'package:ohlhof_software_gantry/src/room/context_assembler.dart';
 import 'package:ohlhof_software_gantry/src/room/escalation_inbox.dart';

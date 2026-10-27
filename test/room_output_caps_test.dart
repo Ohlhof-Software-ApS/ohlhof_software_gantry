@@ -1,6 +1,6 @@
 import 'dart:io';
 
-import 'package:ohlhof_software_gantry/src/config/validation.dart';
+import 'package:gantry_platform_base/gantry_platform_base.dart';
 import 'package:ohlhof_software_gantry/src/room/memory_room_store.dart';
 import 'package:ohlhof_software_gantry/src/room/path_roots.dart';
 import 'package:ohlhof_software_gantry/src/room/recall_tools.dart';

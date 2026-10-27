@@ -3,8 +3,8 @@ library;
 
 import 'dart:io';
 
+import 'package:gantry_platform_base/gantry_platform_base.dart' show RouteSpec;
 import 'package:ohlhof_software_ai_core/call.dart';
-import 'package:ohlhof_software_gantry/src/config/run_config.dart' show RouteSpec;
 import 'package:ohlhof_software_gantry/src/room/condenser.dart';
 import 'package:ohlhof_software_gantry/src/room/context_assembler.dart';
 import 'package:ohlhof_software_gantry/src/room/escalation_inbox.dart';
