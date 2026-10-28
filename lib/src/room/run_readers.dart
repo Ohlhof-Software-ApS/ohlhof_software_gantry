@@ -26,20 +26,22 @@ class RunReaders {
     return null;
   }
 
-  /// One line per run (id, status, workspace, run), newest first.
-  RoomToolResult runList({int limit = 30}) {
+  /// One line per run (id, status, workspace, run), newest first, cut to head plus tail at [maxChars] (the room passes room.yaml `toolResultChars`).
+  RoomToolResult runList({int limit = 30, int maxChars = kRoomToolResultCap}) {
     final runs = queue.list();
-    if (runs.isEmpty) return RoomToolResult.capped('run_list', 'no runs below ${queue.runsDir}');
+    if (runs.isEmpty) {
+      return RoomToolResult.capped('run_list', 'no runs below ${queue.runsDir}', maxChars: maxChars);
+    }
     final sb = StringBuffer();
     for (final s in runs.take(limit)) {
       sb.writeln('${s.runId}  ${s.status.jsonName}  ${s.workspace}  ${s.run}');
     }
     if (runs.length > limit) sb.writeln('... ${runs.length - limit} more runs');
-    return RoomToolResult.capped('run_list', sb.toString());
+    return RoomToolResult.capped('run_list', sb.toString(), maxChars: maxChars);
   }
 
-  /// The run summary as pretty JSON plus the waiting escalation id.
-  Future<RoomToolResult> status(String runId) async {
+  /// The run summary as pretty JSON plus the waiting escalation id, cut to head plus tail at [maxChars] (the room passes room.yaml `toolResultChars`).
+  Future<RoomToolResult> status(String runId, {int maxChars = kRoomToolResultCap}) async {
     final error = checkRunId(runId);
     if (error != null) return RoomToolResult.denied('run_status', error);
     final summary = queue.summary(runId);
@@ -48,17 +50,20 @@ class RunReaders {
     return RoomToolResult.capped(
       'run_status',
       '${_pretty.convert(summary.toJson())}\nwaiting escalation: ${waiting ?? 'none'}\n',
+      maxChars: maxChars,
     );
   }
 
-  /// Every escalation of the run with options, recommendation and answer; the waiting one is marked WAITING.
-  Future<RoomToolResult> escalations(String runId) async {
+  /// Every escalation of the run with options, recommendation and answer; the waiting one is marked WAITING; cut to head plus tail at [maxChars] (the room passes room.yaml `toolResultChars`).
+  Future<RoomToolResult> escalations(String runId, {int maxChars = kRoomToolResultCap}) async {
     final error = checkRunId(runId);
     if (error != null) return RoomToolResult.denied('run_escalations', error);
     final store = EscalationStore(await RunFolder.open(home, runId));
     final waiting = queue.readState(runId)?.waitingEscalationId;
     final list = store.list();
-    if (list.isEmpty) return RoomToolResult.capped('run_escalations', 'no escalations in run $runId');
+    if (list.isEmpty) {
+      return RoomToolResult.capped('run_escalations', 'no escalations in run $runId', maxChars: maxChars);
+    }
     final sb = StringBuffer();
     for (final e in list) {
       sb
@@ -83,7 +88,7 @@ class RunReaders {
       }
       sb.writeln();
     }
-    return RoomToolResult.capped('run_escalations', sb.toString());
+    return RoomToolResult.capped('run_escalations', sb.toString(), maxChars: maxChars);
   }
 
   /// The review.md of the review step, the recorded review (pretty JSON) and any `review-*.md` files of the run folder, cut to head plus tail at [maxChars] (the room passes room.yaml `toolResultChars`).

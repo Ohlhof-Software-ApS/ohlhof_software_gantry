@@ -1611,11 +1611,11 @@ class RoomService {
           final RoomToolResult r;
           switch (tool) {
             case 'run_list':
-              r = runs.runList();
+              r = runs.runList(maxChars: toolResultChars);
             case 'run_status':
-              r = await runs.status(arg);
+              r = await runs.status(arg, maxChars: toolResultChars);
             case 'run_escalations':
-              r = await runs.escalations(arg);
+              r = await runs.escalations(arg, maxChars: toolResultChars);
             case 'run_review':
               r = await runs.review(arg, maxChars: toolResultChars);
             default:

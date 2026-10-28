@@ -541,13 +541,13 @@ class RoomTools {
           final RoomToolResult r;
           switch (tool) {
             case 'run_status':
-              r = await readers.status(runId);
+              r = await readers.status(runId, maxChars: maxChars);
             case 'run_escalations':
-              r = await readers.escalations(runId);
+              r = await readers.escalations(runId, maxChars: maxChars);
             case 'run_review':
-              r = await readers.review(runId);
+              r = await readers.review(runId, maxChars: maxChars);
             default:
-              r = await readers.report(runId);
+              r = await readers.report(runId, maxChars: maxChars);
           }
           if (r.denied || r.text.length <= maxChars) return r;
           return RoomToolResult(
