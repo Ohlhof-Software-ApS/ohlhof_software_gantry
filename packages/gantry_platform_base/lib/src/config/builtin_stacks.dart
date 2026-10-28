@@ -45,6 +45,7 @@ envPatterns:
 ''';
 
 /// Built-in profile for Vite + React + TypeScript apps.
+/// Gates install dependencies only when `node_modules` is missing in the worktree.
 const String kViteReactStackYaml = '''
 gantry: 0
 stack: vite-react
@@ -53,10 +54,10 @@ toolchain: node
 manifest: package.json
 importCheck: ts
 surface: ts
-writeExtensions: [.ts, .tsx, .css]
+writeExtensions: [.ts, .tsx, .css, .html, .webmanifest, .json, .svg]
 gates:
-  static: "{npx} tsc --noEmit"
-  build: "{npm} run build"
+  static: '([ -d node_modules ] || {npm} ci) && {npx} tsc --noEmit'
+  build: '([ -d node_modules ] || {npm} ci) && {npm} run build'
 envPatterns:
   - "command not found"
   - "npm ERR! code E"

@@ -385,7 +385,7 @@ gates:
   test('built-in stacks parse', () {
     final stacks = builtinStacks();
     expect(stacks['flutter']!.gateLevels, {'static', 'unit', 'integration'});
-    expect(stacks['vite-react']!.writeExtensions, ['.ts', '.tsx', '.css']);
+    expect(stacks['vite-react']!.writeExtensions, ['.ts', '.tsx', '.css', '.html', '.webmanifest', '.json', '.svg']);
     expect(stacks['node-lab']!.gates, isEmpty);
     expect(stacks['dart']!.envPatterns, isNot(contains('No connected devices')));
   });

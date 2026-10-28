@@ -1,4 +1,7 @@
+import 'dart:io';
+
 import 'package:gantry_platform_base/gantry_platform_base.dart';
+import 'package:ohlhof_software_ai_core/workspace.dart' show ShellRunner;
 import 'package:test/test.dart';
 
 Map<String, dynamic> _machine(Map<String, dynamic>? models) => <String, dynamic>{
@@ -17,6 +20,8 @@ Map<String, dynamic> _machine(Map<String, dynamic>? models) => <String, dynamic>
   final config = MachineConfig.fromMap(_machine(models), 'machine.yaml', issues);
   return (config: config, issues: issues);
 }
+
+const String _npmCiPrefix = '([ -d node_modules ] || {npm} ci) && ';
 
 void main() {
   group('profile lookup order', () {
@@ -169,5 +174,52 @@ void main() {
     final p = parsed.config!.profileFor('lyceum:any');
     expect(p.extraBodyFor('implement'), {'temperature': 0.3, 'top_p': 0.9});
     expect(p.extraBodyFor('review'), {'temperature': 0.1});
+  });
+
+  group('vite-react profile', () {
+    final profile = builtinStacks()['vite-react']!;
+
+    test('lists the web write extensions', () {
+      expect(profile.writeExtensions, ['.ts', '.tsx', '.css', '.html', '.webmanifest', '.json', '.svg']);
+    });
+
+    test('every gate installs dependencies only when node_modules is missing', () {
+      expect(profile.gates.keys, containsAll(['static', 'build']));
+      for (final entry in profile.gates.entries) {
+        final template = entry.value;
+        expect(template, startsWith(_npmCiPrefix), reason: entry.key);
+        final check = template.substring(template.indexOf(') && ') + ') && '.length).trim();
+        expect(check, isNotEmpty, reason: entry.key);
+      }
+      expect(profile.gates['static'], endsWith('&& {npx} tsc --noEmit'));
+      expect(profile.gates['build'], endsWith('&& {npm} run build'));
+    });
+
+    test('the rendered conditional command is an allowlisted stack command', () {
+      final rendered = profile.renderGate('static', {'npm': 'npm', 'npx': 'npx'})!;
+      expect(rendered, '([ -d node_modules ] || npm ci) && npx tsc --noEmit');
+      final allowlist = CommandAllowlist(stackCommands: [rendered]);
+      expect(allowlist.isAllowed(rendered), isTrue);
+      expect(allowlist.isAllowed('$rendered src/a.test.ts'), isTrue);
+    });
+
+    test('the conditional installs only without node_modules (real shell)', () async {
+      final tmp = Directory.systemTemp.createTempSync('gantry_vite_gate_');
+      addTearDown(() {
+        if (tmp.existsSync()) tmp.deleteSync(recursive: true);
+      });
+      final cmd = profile.renderGate('static', {'npm': 'echo npm', 'npx': 'echo npx'})!;
+      const shell = ShellRunner();
+      final fresh = await shell.run(cmd, workingDirectory: tmp.path, environment: {'PATH': '/usr/bin:/bin'});
+      expect(fresh.exitCode, 0, reason: fresh.output);
+      expect(fresh.output, contains('npm ci'));
+      expect(fresh.output, contains('npx tsc --noEmit'));
+
+      Directory('${tmp.path}/node_modules').createSync();
+      final reused = await shell.run(cmd, workingDirectory: tmp.path, environment: {'PATH': '/usr/bin:/bin'});
+      expect(reused.exitCode, 0, reason: reused.output);
+      expect(reused.output, isNot(contains('npm ci')));
+      expect(reused.output, contains('npx tsc --noEmit'));
+    });
   });
 }
