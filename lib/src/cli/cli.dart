@@ -11,6 +11,7 @@ import 'package:http/http.dart' as http;
 import 'package:ohlhof_software_ai_core/providers.dart' show StructuredProvider;
 import 'package:ohlhof_software_ai_core/workspace.dart' show ShellRunner;
 
+import '../build_info.dart';
 import '../server/run_queue.dart' show processAlive;
 import 'doctor.dart';
 import 'serve_command.dart';
@@ -19,7 +20,7 @@ import 'serve_command.dart';
 const String kGantryVersion = '0.1.0';
 
 /// Runs the `gantry` CLI with [args] and returns the exit code; [providers] replaces the machine providers of
-/// commands that make AI calls (tests).
+/// commands that make AI calls (tests). The global `--version` flag prints the build info and exits 0.
 Future<int> runCli(
   List<String> args, {
   IOSink? out,
@@ -30,7 +31,14 @@ Future<int> runCli(
   final e = err ?? stderr;
   final runner = GantryCommandRunner(out: o, err: e, providers: providers);
   try {
-    return await runner.run(args) ?? 0;
+    final results = runner.parse(args);
+    if (results['version'] == true) {
+      for (final line in BuildInfo.current.toLines()) {
+        o.writeln(line);
+      }
+      return 0;
+    }
+    return await runner.runCommand(results) ?? 0;
   } on UsageException catch (error) {
     e.writeln(error);
     return 64;
@@ -579,7 +587,7 @@ String? _escalationClassOf(String runDir, String escalationId) {
   return null;
 }
 
-/// The `gantry` command runner with the global options.
+/// The `gantry` command runner with the global options (including `--version`).
 class GantryCommandRunner extends CommandRunner<int> {
   /// Creates the runner; [providers] replaces the machine providers of AI commands (tests).
   GantryCommandRunner({required this.out, required this.err, this.providers})
@@ -587,7 +595,8 @@ class GantryCommandRunner extends CommandRunner<int> {
     argParser
       ..addOption('config-root', help: 'Config root (env GANTRY_CONFIG_ROOT, default: current directory).')
       ..addOption('home', help: 'Gantry home (env GANTRY_HOME, overrides machine.home).')
-      ..addOption('machine', help: 'Machine file (env GANTRY_MACHINE, default <config-root>/machine/machine.yaml).');
+      ..addOption('machine', help: 'Machine file (env GANTRY_MACHINE, default <config-root>/machine/machine.yaml).')
+      ..addFlag('version', negatable: false, help: 'Print the version, git commit and build time and exit.');
     addCommand(ValidateCommand(this));
     addCommand(DoctorCommand(this));
     addCommand(RunCommand(this));
