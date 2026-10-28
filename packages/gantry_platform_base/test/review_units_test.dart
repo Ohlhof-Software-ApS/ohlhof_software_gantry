@@ -202,6 +202,51 @@ void main() {
     });
   });
 
+  group('review flag', () {
+    test('a unit without the flag is reviewed and gives no issue', () {
+      final issues = <ValidationIssue>[];
+      final units = _parse([
+        {
+          'name': 'core',
+          'paths': ['lib/**'],
+        },
+      ], issues);
+      expect(issues, isEmpty);
+      expect(units.single.review, isTrue);
+      expect(const ReviewUnitSpec(name: 'x', paths: ['x/**']).review, isTrue);
+    });
+
+    test('review: false parses to false', () {
+      final issues = <ValidationIssue>[];
+      final units = _parse([
+        {
+          'name': 'manifests',
+          'paths': ['pubspec.yaml'],
+          'review': false,
+        },
+      ], issues);
+      expect(issues.where((i) => i.isError), isEmpty);
+      expect(issues.where((i) => i.keyPath.contains('review')), isEmpty);
+      expect(units.single.review, isFalse);
+    });
+
+    test('a non-bool review is one error at its key path and the unit is kept as reviewed', () {
+      final issues = <ValidationIssue>[];
+      final units = _parse([
+        {
+          'name': 'manifests',
+          'paths': ['pubspec.yaml'],
+          'review': 'no',
+        },
+      ], issues);
+      final errors = issues.where((i) => i.isError).toList();
+      expect(errors, hasLength(1));
+      expect(errors.single.keyPath, 'projects[0].units[0].review');
+      expect(errors.single.message, contains('review must be true or false'));
+      expect(units.single.review, isTrue);
+    });
+  });
+
   group('workspace parsing', () {
     test('a project with valid units carries them', () {
       final issues = <ValidationIssue>[];

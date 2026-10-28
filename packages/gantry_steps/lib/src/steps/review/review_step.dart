@@ -31,6 +31,7 @@ class _ReviewPass {
     this.unitCoverage = const <Map<String, Object?>>[],
     this.contractDiffs = const <UnitContractDiff>[],
     this.sizeWarnings = const <String>[],
+    this.skippedUnits = const <String>[],
   });
 
   final List<ReviewMapOutput> maps;
@@ -42,6 +43,7 @@ class _ReviewPass {
   final List<Map<String, Object?>> unitCoverage;
   final List<UnitContractDiff> contractDiffs;
   final List<String> sizeWarnings;
+  final List<String> skippedUnits;
 
   bool isNoted(ReviewFinding f) => review.notedFindings.any(
     (n) => identical(n, f) || (n.citation == f.citation && n.text == f.text && n.project == f.project),
@@ -60,6 +62,8 @@ class _ReviewPass {
     for (final r in review.coverage)
       if (!r.isCovered) '${r.decisionId} (${r.status})',
   ];
+
+  String get skippedNote => skippedUnits.isEmpty ? '' : ' · skipped units: ${skippedUnits.join(', ')}';
 }
 
 class _Loop {
@@ -143,7 +147,9 @@ typedef _Scope = ({
 /// sees mapper outputs + seams + final gates (no code) and builds the
 /// decision coverage table, and the honest oracle: the tool verdict fails
 /// on a red final gate, the failOn severities (blockers and majors need a
-/// reachable trigger) and coverage gaps. Every mapper input is estimated
+/// reachable trigger) and coverage gaps. Units declared with `review: false`
+/// get no mapper and are listed as skipped; when every touched unit has
+/// `review: false` no call runs and the skip is recorded. Every mapper input is estimated
 /// first; a mapper above reviewBudgetTokens escalates instead of shrinking,
 /// a mapper above reviewWarnTokens only warns. Every pass computes the
 /// public contract diff per touched unit (barrel-exported symbols for
@@ -193,6 +199,15 @@ class ReviewStep implements RunStep {
 
   /// Key of the per-mapper coverage list (project, unit, fullFiles, surfaceUnits, estimatedTokens) in the review record and review.json.
   static const String unitCoverageKey = 'unitCoverage';
+
+  /// Key of the `project/unit` list of touched units skipped by `review: false` in the review record and review.json.
+  static const String skippedUnitsKey = 'skippedUnits';
+
+  /// Heading of the review.md section listing the touched units skipped by `review: false`.
+  static const String skippedUnitsHeading = '## Skipped units';
+
+  /// The reason recorded when every touched unit has `review: false`.
+  static const String allSkippedReason = 'all touched units have review: false';
 
   /// The human decision recorded by a review-only pass.
   static const String reviewOnlyDecision = 'review-only';
@@ -454,8 +469,59 @@ class ReviewStep implements RunStep {
         'review-only ${review.passed ? 'PASSED' : 'NOT PASSED'}: ${pass.maps.length} mapper(s), '
         '${pass.blockerOrMajor} blocker/major, ${review.followUps.length} follow-up(s)'
         '${review.coverage.isEmpty ? '' : ', ${review.coverage.length - gaps}/${review.coverage.length} decision(s) covered'}'
-        ' - no fix round';
+        ' - no fix round${pass.skippedNote}';
     return StepOutcome.succeeded(note: note, artifacts: {reviewKey: record});
+  }
+
+  /// Records a review that ran no call because every touched unit has `review: false`: review.md, review.json,
+  /// the review record, an info event and a succeeded outcome naming the skipped units.
+  StepOutcome _skipAll(StepContext ctx, List<String> skipped) {
+    final list = skipped.join(', ');
+    ctx.emit(RunEventType.info, {
+      'message': 'review skipped: $allSkippedReason ($list)',
+      'reviewSkipped': true,
+      skippedUnitsKey: skipped,
+    });
+    final md = StringBuffer()
+      ..writeln('# Review — ${ctx.folder.runId}')
+      ..writeln()
+      ..writeln('Review skipped: every touched unit has review: false.')
+      ..writeln()
+      ..writeln(skippedUnitsHeading);
+    for (final u in skipped) {
+      md.writeln('- $u (review: false)');
+    }
+    ctx.folder.writeText('review.md', md.toString());
+    ctx.folder.writeJson('review.json', {
+      'passed': true,
+      'skipped': true,
+      'reason': allSkippedReason,
+      skippedUnitsKey: skipped,
+      'findings': const <Object?>[],
+      'mappers': const <Object?>[],
+      'coverage': const <Object?>[],
+      unitCoverageKey: const <Object?>[],
+    });
+    final record = <String, Object?>{
+      'passed': true,
+      'skipped': true,
+      'reason': allSkippedReason,
+      'file': 'review.md',
+      skippedUnitsKey: skipped,
+      'followUps': 0,
+      'seamConflicts': 0,
+      'findings': 0,
+      'fixRounds': 0,
+      'fixWps': 0,
+      'coverage': {'decisions': 0, 'uncovered': 0, 'partial': 0},
+      unitCoverageKey: const <Object?>[],
+    };
+    ctx.blackboard[reviewKey] = record;
+    ctx.folder.writeArtifacts(ctx.blackboard);
+    return StepOutcome.succeeded(
+      note: 'review skipped: $allSkippedReason ($list)',
+      artifacts: {reviewKey: record, if (!reviewOnly) needsChangesKey: false},
+    );
   }
 
   Future<StepOutcome> _skipReReview(StepContext ctx, _ReviewPass pass, List<String> touched, _Loop loop) async {
@@ -670,9 +736,19 @@ class ReviewStep implements RunStep {
   }
 
   /// Builds every mapper plan before any call: projects without units exactly as before, projects with units one
-  /// plan per touched unit (other single-package units as barrel surface); every input gets the contract changes of
-  /// the other touched units; a unit overlap returns a failure note.
-  Future<({List<_MapperPlan> plans, String? failure, List<UnitContractDiff> diffs, List<_Scope> scopes})> _planMappers(
+  /// plan per touched reviewable unit (other single-package units as barrel surface; touched `review: false` units
+  /// are dropped and returned as `project/unit` in skipped); every input gets the contract changes of the other
+  /// touched units; a unit overlap returns a failure note.
+  Future<
+    ({
+      List<_MapperPlan> plans,
+      String? failure,
+      List<UnitContractDiff> diffs,
+      List<_Scope> scopes,
+      List<String> skipped,
+    })
+  >
+  _planMappers(
     StepContext ctx,
     WpSnapshot snap,
     List<String> touched, {
@@ -683,6 +759,7 @@ class ReviewStep implements RunStep {
   }) async {
     final allProjects = [for (final p in ctx.bundle.workspace.projects) p.name];
     final scopes = <_Scope>[];
+    final skipped = <String>[];
     for (final p in touched) {
       ctx.cancel.throwIfCancelled();
       final project = ctx.bundle.workspace.project(p);
@@ -712,6 +789,7 @@ class ReviewStep implements RunStep {
           failure: 'review unit overlap: ${lines.join('; ')} (project $p)',
           diffs: const <UnitContractDiff>[],
           scopes: const <_Scope>[],
+          skipped: const <String>[],
         );
       }
       var units = [
@@ -728,6 +806,20 @@ class ReviewStep implements RunStep {
           'project': p,
         });
       }
+      final noReview = {
+        for (final unitSpec in project.units)
+          if (!unitSpec.review) unitSpec.name,
+      };
+      if (noReview.isNotEmpty) {
+        for (final u in units) {
+          if (noReview.contains(u)) skipped.add('$p/$u');
+        }
+        units = [
+          for (final u in units)
+            if (!noReview.contains(u)) u,
+        ];
+      }
+      if (units.isEmpty) continue;
       scopes.add((project: p, diff: '', blocks: blocks, changed: changed, membership: membership, units: units));
     }
 
@@ -800,7 +892,7 @@ class ReviewStep implements RunStep {
         );
       }
     }
-    return (plans: plans, failure: null, diffs: diffs, scopes: scopes);
+    return (plans: plans, failure: null, diffs: diffs, scopes: scopes, skipped: skipped);
   }
 
   /// One warning event per unit of [project] that some touched unit sees as surface and whose barrel fell back to
@@ -1084,6 +1176,17 @@ class ReviewStep implements RunStep {
       ctx.emit(RunEventType.warning, {'message': 'review: $planFailure'});
       return (pass: null, failure: StepOutcome.failed(planFailure));
     }
+    final skippedUnits = planned.skipped;
+    if (planned.scopes.isEmpty && skippedUnits.isNotEmpty) {
+      // Every touched unit has review: false - the skip outcome ends the step without any call.
+      return (pass: null, failure: _skipAll(ctx, skippedUnits));
+    }
+    if (skippedUnits.isNotEmpty) {
+      ctx.emit(RunEventType.info, {
+        'message': 'review: units with review: false skipped: ${skippedUnits.join(', ')}',
+        'reviewSkippedUnits': skippedUnits,
+      });
+    }
     final plans = planned.plans;
     final contractDiffs = planned.diffs;
     ctx.folder.writeJson(contractDiffFile, contractDiffJson(contractDiffs));
@@ -1235,6 +1338,7 @@ class ReviewStep implements RunStep {
         unitCoverage: [for (final m in plans) m.toCoverageJson()],
         contractDiffs: contractDiffs,
         sizeWarnings: sizeWarnings,
+        skippedUnits: skippedUnits,
       ),
       failure: null,
     );
@@ -1890,7 +1994,8 @@ class ReviewStep implements RunStep {
         '${review.notes.isEmpty ? '' : ', ${review.notes.length} note(s) outside failOn'}'
         '${loop.tooLarge.isEmpty ? '' : ', ${loop.tooLarge.length} follow-up(s) $tooLargeLabel'}'
         '${accepted ? ' - accepted by a human' : ''}'
-        '${stopped ? ' - stopped by a human (needs changes)' : ''}';
+        '${stopped ? ' - stopped by a human (needs changes)' : ''}'
+        '${pass.skippedNote}';
     final artifacts = <String, Object?>{
       reviewKey: record,
       needsChangesKey: stopped,
@@ -1952,6 +2057,7 @@ class ReviewStep implements RunStep {
       'fixRevertReason': loop.revertReason,
       'reReviewSkipped': loop.reReviewSkipped,
       unitCoverageKey: pass.unitCoverage,
+      skippedUnitsKey: pass.skippedUnits,
     };
     ctx.folder.writeJson('review.json', json);
     ctx.folder.writeText('review.md', _markdown(ctx, pass, loop, decision, spec.failOn));
@@ -1977,6 +2083,7 @@ class ReviewStep implements RunStep {
       'fixRevertReason': loop.revertReason,
       'reReviewSkipped': loop.reReviewSkipped,
       unitCoverageKey: pass.unitCoverage,
+      skippedUnitsKey: pass.skippedUnits,
     };
     ctx.blackboard[reviewKey] = record;
     ctx.folder.writeArtifacts(ctx.blackboard);
@@ -2291,6 +2398,14 @@ class ReviewStep implements RunStep {
         ..writeln('## Coverage');
       for (final e in pass.unitCoverage) {
         sb.writeln(coverageLine(e));
+      }
+    }
+    if (pass.skippedUnits.isNotEmpty) {
+      sb
+        ..writeln()
+        ..writeln(skippedUnitsHeading);
+      for (final u in pass.skippedUnits) {
+        sb.writeln('- $u (review: false)');
       }
     }
     final diffs = pass.contractDiffs;

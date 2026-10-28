@@ -16,7 +16,7 @@ RegExp _globRegExp(String glob) => _globCache.putIfAbsent(glob, () => globToRegE
 /// One declared review unit of a project: a name and the globs (relative to the repo root) of its files.
 class ReviewUnitSpec {
   /// Creates a unit spec.
-  const ReviewUnitSpec({required this.name, required this.paths, this.keyPath = ''});
+  const ReviewUnitSpec({required this.name, required this.paths, this.keyPath = '', this.review = true});
 
   /// The unit name (simple-name rule).
   final String name;
@@ -26,6 +26,9 @@ class ReviewUnitSpec {
 
   /// Key path of the unit in the workspace file (`projects[0].units[1]`).
   final String keyPath;
+
+  /// False when the unit is gated but never reviewed (`review: false`).
+  final bool review;
 
   /// True when any glob matches the project-relative [relPath].
   bool matches(String relPath) {
@@ -54,7 +57,7 @@ class ReviewUnitSpec {
       final map = asStringMap(raw[i], file, itemPath, issues, expected: 'a map {name, paths}');
       if (map == null) continue;
       final r = FieldReader(map, file, itemPath, issues);
-      r.warnUnknownKeys(const ['name', 'paths']);
+      r.warnUnknownKeys(const ['name', 'paths', 'review']);
       final name = r.str('name', required: true);
       var valid = name != null;
       if (name != null) {
@@ -67,6 +70,15 @@ class ReviewUnitSpec {
         } else if (!names.add(name)) {
           r.error('name', 'duplicate unit name "$name"');
           valid = false;
+        }
+      }
+      var review = true;
+      if (map.containsKey('review')) {
+        final rawReview = map['review'];
+        if (rawReview is bool) {
+          review = rawReview;
+        } else if (rawReview != null) {
+          r.error('review', 'review must be true or false');
         }
       }
       final rawGlobs = r.stringList('paths', required: true);
@@ -94,7 +106,7 @@ class ReviewUnitSpec {
         }
       }
       if (!valid || name == null || globs.isEmpty) continue;
-      out.add(ReviewUnitSpec(name: name, paths: List.unmodifiable(globs), keyPath: itemPath));
+      out.add(ReviewUnitSpec(name: name, paths: List.unmodifiable(globs), keyPath: itemPath, review: review));
     }
     return out;
   }
