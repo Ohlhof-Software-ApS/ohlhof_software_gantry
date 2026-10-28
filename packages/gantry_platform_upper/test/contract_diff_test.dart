@@ -203,6 +203,49 @@ void main() {
     expect(renderContractDiffSection(const []), contains('no touched units'));
   });
 
+  group('computed flag', () {
+    test('a not computed unit renders (not computed) with its reason and computed false in JSON', () {
+      const d = UnitContractDiff.notComputed(project: 'p', unit: 'u', reason: 'no base snapshot');
+      final md = renderContractDiffSection([d]);
+      expect(md, contains('### p/u'));
+      expect(md, contains('(not computed) - no base snapshot'));
+      expect(md, isNot(contains('no public surface change')));
+      expect(md, isNot(contains('(no changes)')));
+      final units = contractDiffJson([d])['units'] as List;
+      final entry = units.single as Map;
+      expect(entry['computed'], isFalse);
+      expect(entry['reason'], 'no base snapshot');
+      expect(entry['files'], isEmpty);
+    });
+
+    test('a not computed unit without a reason renders (not computed) only', () {
+      const d = UnitContractDiff.notComputed(project: 'p', unit: 'u');
+      expect(renderContractDiffSection([d]), contains('(not computed)\n'));
+      expect((d.toJson()).containsKey('reason'), isFalse);
+    });
+
+    test('a computed empty unit keeps the no-change wording and computed true in JSON', () {
+      const d = UnitContractDiff(project: 'p', unit: 'u');
+      final md = renderContractDiffSection([d]);
+      expect(md, contains('no public surface change'));
+      expect(md, isNot(contains('(not computed)')));
+      final entry = (contractDiffJson([d])['units'] as List).single as Map;
+      expect(entry['computed'], isTrue);
+      expect(entry.containsKey('reason'), isFalse);
+    });
+
+    test('defaults and prompt block', () {
+      const computed = UnitContractDiff(project: 'p', unit: 'u');
+      expect(computed.computed, isTrue);
+      expect(computed.hasChanges, isFalse);
+      const notComputed = UnitContractDiff.notComputed(project: 'p', unit: 'u', reason: 'error: x');
+      expect(notComputed.computed, isFalse);
+      expect(notComputed.isEmpty, isTrue);
+      expect(notComputed.hasChanges, isFalse);
+      expect(contractDiffPromptBlock([notComputed]), '');
+    });
+  });
+
   group('barrel filter', () {
     test('a change only in non-exported declarations gives an empty unit diff', () {
       final headA = _a.replaceFirst('void work(int x) {}', 'void work(int x, int y) {}');

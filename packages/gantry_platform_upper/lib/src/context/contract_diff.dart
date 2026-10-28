@@ -15,6 +15,9 @@ const String kContractDiffTruncatedMarker = '... (contract diff truncated)';
 /// Default character limit of the contract diff block of one mapper call.
 const int kContractDiffBlockMaxChars = 6000;
 
+/// The review.md text of a unit whose contract diff could not be computed.
+const String kContractDiffNotComputed = '(not computed)';
+
 /// One public member whose signature changed between base and head.
 class ContractChange {
   /// Creates a change record.
@@ -66,8 +69,19 @@ class FileContractDiff {
 
 /// The public surface diff of one review unit: only its non-empty file diffs, sorted by path.
 class UnitContractDiff {
-  /// Creates a unit diff.
-  const UnitContractDiff({required this.project, required this.unit, this.files = const []});
+  /// Creates a unit diff; computed and empty means no public surface change.
+  const UnitContractDiff({
+    required this.project,
+    required this.unit,
+    this.files = const [],
+    this.computed = true,
+    this.reason = '',
+  });
+
+  /// A unit diff that could not be computed (no base or head snapshot, or an error), with the [reason].
+  const UnitContractDiff.notComputed({required this.project, required this.unit, this.reason = ''})
+    : files = const [],
+      computed = false;
 
   /// The project name.
   final String project;
@@ -78,17 +92,28 @@ class UnitContractDiff {
   /// Non-empty file diffs sorted by path.
   final List<FileContractDiff> files;
 
+  /// False when the diff could not be computed (no base or head snapshot, or an error); true otherwise.
+  final bool computed;
+
+  /// Why the diff was not computed ('' when computed).
+  final String reason;
+
   /// `project` when the unit is empty, else `project/unit`.
   String get label => unit.isEmpty ? project : '$project/$unit';
 
-  /// True when no file of the unit changed its public surface.
+  /// True when no file of the unit changed its public surface (also true for a not computed unit).
   bool get isEmpty => files.isEmpty;
 
-  /// JSON representation.
+  /// True when the diff was computed and at least one file changed its public surface.
+  bool get hasChanges => computed && files.isNotEmpty;
+
+  /// JSON representation; `reason` only appears when set.
   Map<String, Object?> toJson() => {
     'project': project,
     'unit': unit,
     'files': [for (final f in files) f.toJson()],
+    'computed': computed,
+    if (reason.isNotEmpty) 'reason': reason,
   };
 }
 
@@ -386,7 +411,7 @@ UnitContractDiff computeUnitContractDiff({
   return UnitContractDiff(project: project, unit: unit, files: List.unmodifiable(files));
 }
 
-/// The content of contract-diff.json: every touched unit (empty ones included) under `units`.
+/// The content of contract-diff.json: every touched unit (empty and not computed ones included) under `units`.
 Map<String, Object?> contractDiffJson(List<UnitContractDiff> units) => {
   'units': [for (final u in units) u.toJson()],
 };
@@ -400,7 +425,12 @@ List<String> _fileLines(UnitContractDiff u) => [
   ],
 ];
 
-/// The review.md section of [units]: heading, one subsection per unit with its file changes.
+/// The review.md line of a not computed unit: `(not computed)` plus ` - reason` when a reason is set.
+String notComputedLine(UnitContractDiff u) =>
+    u.reason.isEmpty ? kContractDiffNotComputed : '$kContractDiffNotComputed - ${u.reason}';
+
+/// The review.md section of [units]: heading, one subsection per unit with its file changes; a not computed unit
+/// says so instead of claiming no change.
 String renderContractDiffSection(List<UnitContractDiff> units) {
   final sb = StringBuffer()
     ..writeln(kContractDiffSectionHeading)
@@ -411,7 +441,9 @@ String renderContractDiffSection(List<UnitContractDiff> units) {
   }
   for (final u in units) {
     sb.writeln('### ${u.label}');
-    if (u.isEmpty) {
+    if (!u.computed) {
+      sb.writeln(notComputedLine(u));
+    } else if (u.isEmpty) {
       sb.writeln('no public surface change');
     } else {
       for (final l in _fileLines(u)) {

@@ -139,6 +139,9 @@ typedef _Scope = ({
   List<String> units,
 });
 
+/// Max chars of the error text kept in the reason of a not computed contract diff.
+const int _kContractDiffErrorChars = 200;
+
 /// The `review` step (mode map_reduce): one mapper per touched project with
 /// that project in full - or, for a project that declares review units, one
 /// mapper per touched unit with that unit in full and the other units as
@@ -664,7 +667,8 @@ class ReviewStep implements RunStep {
 
   /// The public contract diff of every touched unit of [scopes] (base from the base-commit root, head from
   /// [snap]); single-package units count only barrel-exported declarations; a project without a base root or with
-  /// unreadable base files gets empty diffs, never a failure.
+  /// unreadable base files gets not computed diffs with a reason, a failing diff a warning event and a not computed
+  /// diff - never a failure.
   Future<List<UnitContractDiff>> _contractDiffs(StepContext ctx, WpSnapshot snap, List<_Scope> scopes) async {
     final out = <UnitContractDiff>[];
     for (final s in scopes) {
@@ -707,7 +711,13 @@ class ReviewStep implements RunStep {
       for (final e in groups.entries) {
         final base = baseFiles;
         if (base == null) {
-          out.add(UnitContractDiff(project: p, unit: e.key));
+          out.add(
+            UnitContractDiff.notComputed(
+              project: p,
+              unit: e.key,
+              reason: root == null ? 'no base snapshot' : 'base files unreadable',
+            ),
+          );
           continue;
         }
         final wanted = e.value;
@@ -727,8 +737,18 @@ class ReviewStep implements RunStep {
               barrelPath: membership == null ? null : _barrelPathOf(p, wanted),
             ),
           );
-        } catch (_) {
-          out.add(UnitContractDiff(project: p, unit: e.key));
+        } catch (e2) {
+          final label = e.key.isEmpty ? p : '$p/${e.key}';
+          ctx.emit(RunEventType.warning, {
+            'message': 'review: contract diff of $label failed - not computed: $e2',
+            'what': 'contract_diff_failed',
+            'project': p,
+            'unit': e.key,
+            'error': '$e2',
+          });
+          var reason = 'error: $e2';
+          if (reason.length > _kContractDiffErrorChars) reason = reason.substring(0, _kContractDiffErrorChars);
+          out.add(UnitContractDiff.notComputed(project: p, unit: e.key, reason: reason));
         }
       }
     }
@@ -2415,6 +2435,9 @@ class ReviewStep implements RunStep {
         ..writeln(_contractDiffHeading)
         ..writeln()
         ..writeln('no public surface changes');
+      for (final d in diffs) {
+        if (!d.computed) sb.writeln('- ${d.label}: ${notComputedLine(d)}');
+      }
     } else {
       final section = renderContractDiffSection(diffs);
       sb
