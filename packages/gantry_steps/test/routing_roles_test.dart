@@ -1,8 +1,15 @@
 import 'dart:convert';
 import 'dart:io';
 
-import 'package:ohlhof_software_gantry/gantry.dart';
+import 'package:gantry_platform_base/gantry_platform_base.dart';
+import 'package:gantry_platform_kernel/gantry_platform_kernel.dart';
+import 'package:gantry_steps/gantry_steps.dart';
 import 'package:test/test.dart';
+
+/// The run schema path, resolved from the repo root or from inside packages/gantry_steps.
+final String _runSchemaPath = File('schemas/run.schema.json').existsSync()
+    ? 'schemas/run.schema.json'
+    : '../../schemas/run.schema.json';
 
 const _machine = MachineConfig(
   file: 'machine.yaml',
@@ -213,7 +220,7 @@ void main() {
   });
 
   test('run.schema.json lists derive and fix as routing roles', () {
-    final schema = jsonDecode(File('schemas/run.schema.json').readAsStringSync()) as Map<String, dynamic>;
+    final schema = jsonDecode(File(_runSchemaPath).readAsStringSync()) as Map<String, dynamic>;
     final routing = (schema['properties'] as Map)['routing'] as Map;
     final names = ((routing['propertyNames'] as Map)['enum'] as List).cast<String>();
     expect(names, ['default', 'investigate', 'implement', 'derive', 'fix', 'triage', 'review']);

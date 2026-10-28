@@ -10,7 +10,7 @@ abstract interface class StepFactory {
 
 /// The step factory of an engine that only prepares run folders (e.g. the server queue); every step it creates throws.
 class UnregisteredStepFactory implements StepFactory {
-  /// Creates the placeholder factory.
+  /// Creates the step factory of a prepare-only engine.
   const UnregisteredStepFactory();
 
   /// Always throws: no step factory was injected into this engine.

@@ -1,4 +1,6 @@
-// Placeholder barrel; the engine-split-2 run moves code into this package.
+/// Platform services above the kernel: context selection and surface extraction, contract diffs, gates and
+/// diagnostics, runners, the sandbox applier and workspace sandbox, the merge hook and the findings ledger.
+library;
 
 export 'src/context/barrel_surface.dart';
 export 'src/context/context_selector.dart';

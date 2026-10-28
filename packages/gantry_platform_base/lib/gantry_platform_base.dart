@@ -1,4 +1,7 @@
-// Placeholder barrel; the engine-split-2 run moves code into this package.
+/// The platform foundation of Gantry: config loading and validation, stack profiles, run state and escalations,
+/// run folder events and redaction, notifiers and the sandbox primitives (git, repo cache, toolchains, command
+/// allowlist).
+library;
 
 export 'src/config/builtin_stacks.dart';
 export 'src/config/config_bundle.dart';

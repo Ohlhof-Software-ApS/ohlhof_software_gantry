@@ -58,7 +58,7 @@ void main() {
     expect(jsonDecode(r.body), containsPair('runs', isEmpty));
   });
 
-  test('with the default roomEnabled false GET /room/health answers 404 and no store is opened', () async {
+  test('without a room builder GET /room/health answers 404 and no store is opened', () async {
     expect(started.roomStoreAvailable, isFalse);
     expect(started.store, isNull);
     expect(started.roomStoreReason, kRoomDisabledReason);
@@ -66,7 +66,7 @@ void main() {
     expect(r.status, 404, reason: r.body);
   });
 
-  test('with roomEnabled true GET /room/health answers 200', () async {
+  test('with the room handler builder GET /room/health answers 200', () async {
     final room = await startGantryServer(config, startSupervisor: false, roomBuilder: buildRoomHandler);
     addTearDown(room.close);
     final r = await _get(room.baseUri, '/room/health');

@@ -1,4 +1,6 @@
-// Placeholder barrel; the engine-split-2 run moves code into this package.
+/// The engine core of Gantry: the run engine and its resumable state machine, step context and services, the step
+/// factory seam, stop rules and the AI call wiring.
+library;
 
 export 'src/engine/ai_wiring.dart';
 export 'src/engine/artifact_keys.dart';

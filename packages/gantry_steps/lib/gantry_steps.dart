@@ -1,3 +1,7 @@
+/// The fixed step implementations of Gantry (capture, gate, implement, investigate, triage, review, report) and the
+/// step registry the shell injects into the engine.
+library;
+
 export 'src/steps/capture_step.dart';
 export 'src/steps/gate_step.dart';
 export 'src/steps/implement/implement_parts.dart';
