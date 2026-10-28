@@ -69,6 +69,12 @@ const String kRoomDraftFieldsInstruction =
     '(no preamble, no reasoning, no markdown headings); option = one of the escalation option ids, or empty; '
     'reasoning = your markdown explanation; answer = the same as answerText.';
 
+// The note of the draft call input: read tools refresh live figures, proposals are never processed in a draft.
+const String _kDraftToolsNote =
+    'This is a draft: use the read tools (run_status, run_escalations, read_spend, recall, ...) to refresh live '
+    'figures before you write answerText instead of quoting them from the conversation. Do not propose actions - '
+    'proposedActions are ignored in a draft; Frank answers himself.';
+
 /// The lead context block of [open] manual tasks: '' when empty, else heading, instruction and one line per task.
 String roomManualTasksBlock(List<RoomManualTask> open) {
   if (open.isEmpty) return '';
@@ -1159,37 +1165,58 @@ class RoomService {
   Future<String?> draftEscalation(String escId, {String roomId = kGeneralRoomId}) async =>
       (await draftEscalationParts(escId, roomId: roomId))?.answerText;
 
-  /// A structured lead draft for [escId]: answerText (stored as draftAnswer), option and reasoning (stored as a lead turn in [roomId] when non-empty); the lead call gets the open manual tasks block like every lead call; null for an unknown escalation.
+  /// A structured lead draft for [escId]: answerText (stored as draftAnswer), option and reasoning (stored as a lead turn in [roomId] when non-empty); the lead call gets the open manual tasks block like every lead call and runs the same read-only tool loop as a lead turn (rounds, requests per round and the answer cost cap reused), proposals are ignored and every round is recorded as a call record with turn id null; null for an unknown escalation.
   Future<EscalationDraft?> draftEscalationParts(String escId, {String roomId = kGeneralRoomId}) async {
     if (await inbox.find(escId) == null) return null;
     final spec = voices.voice('lead');
     final draft = await inbox.draftStructured(escId, (item) async {
       final assembly = await _assemble(roomId, spec, item.escalation.question);
       final tasksBlock = await _manualTasksBlock();
-      final input = StringBuffer()
+      final head = StringBuffer()
         ..writeln('Draft Frank\'s answer to this Gantry escalation. Name the option you recommend and why; Frank decides.')
         ..writeln()
         ..writeln(const JsonEncoder.withIndent('  ').convert(item.toJson()))
-        ..writeln()
-        ..writeln(roomProvenanceBlock(_rules))
-        ..writeln()
-        ..writeln(kRoomDraftFieldsInstruction);
+        ..writeln();
+      final system = _systemFor(spec);
       final recorded = <_PendingCall>[];
-      final Map<String, dynamic> json;
+      final calls = <_ToolCall>[];
+      final answerCap = voices.settings.answerCostCapUsd;
+      var capReached = false;
+      var round = 0;
+      var json = <String, dynamic>{};
       try {
-        json = await _invoke(
-          spec,
-          _systemFor(spec),
-          input.toString(),
-          [
-            ...await _liveSections(roomId, spec, assembly),
-            if (tasksBlock.isNotEmpty) redactor.redact(tasksBlock),
-          ],
-          tools: false,
-          draftFields: true,
-          roomId: roomId,
-          onCall: recorded.add,
-        );
+        while (true) {
+          final forced = round >= kRoomMaxToolRounds || capReached;
+          json = await _invoke(
+            spec,
+            system,
+            _draftInput(head.toString(), calls, forced: forced),
+            [
+              ...await _liveSections(roomId, spec, assembly),
+              if (tasksBlock.isNotEmpty) redactor.redact(tasksBlock),
+            ],
+            tools: !forced,
+            draftFields: true,
+            roomId: roomId,
+            onCall: recorded.add,
+          );
+          // proposedActions of a draft round are dropped on purpose: a draft never proposes or executes
+          // anything, so the approval rule (nothing runs without an approve call) stays intact.
+          final requests = forced ? const <({String tool, String arg})>[] : _requestsOf(json);
+          if (requests.isEmpty) break;
+          round++;
+          for (final r in requests.take(kRoomMaxToolRequestsPerRound)) {
+            final call = _redacted(await _runTool(r.tool, r.arg, roomId));
+            calls.add(call);
+            debugLog.add(
+              'room: draft $escId round $round tool ${call.tool} ${call.label}${call.truncated ? ' (truncated)' : ''}',
+            );
+          }
+          if (_knownCost(recorded) > answerCap) {
+            capReached = true;
+            debugLog.add('room: draft $escId: ${roomAnswerCapNote(answerCap)}');
+          }
+        }
       } finally {
         await _saveCalls(roomId, null, recorded);
       }
@@ -1205,6 +1232,32 @@ class RoomService {
     });
     if (draft.reasoning.isNotEmpty) await _storeDraftReasoning(roomId, draft.reasoning, spec.route?.model ?? '');
     return draft;
+  }
+
+  // The input of one draft round: draft head, provenance, tools block with the no-proposals note, the draft fields
+  // instruction and the tool results gathered so far.
+  String _draftInput(String head, List<_ToolCall> calls, {required bool forced}) {
+    final rules = _rules;
+    final sb = StringBuffer()
+      ..write(head)
+      ..writeln(roomProvenanceBlock(rules))
+      ..writeln()
+      ..writeln(roomToolsBlock(forced: forced, rules: rules))
+      ..writeln(_kDraftToolsNote)
+      ..writeln()
+      ..writeln(kRoomDraftFieldsInstruction);
+    if (calls.isNotEmpty) {
+      sb
+        ..writeln()
+        ..writeln('## Tool results');
+      for (final c in calls) {
+        sb
+          ..writeln()
+          ..writeln(c.label)
+          ..writeln(c.text);
+      }
+    }
+    return sb.toString();
   }
 
   Future<void> _storeDraftReasoning(String roomId, String reasoning, String model) async {
