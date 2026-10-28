@@ -6,6 +6,7 @@ import 'package:shelf/shelf.dart';
 import 'package:shelf_router/shelf_router.dart';
 
 import '../server/auth.dart';
+import '../server/run_detail.dart';
 import '../server/run_queue.dart';
 import 'path_roots.dart';
 import 'room_actions.dart';
@@ -208,6 +209,8 @@ class RoomRouter {
   Router _build() => Router()
     ..get('/room/health', _health)
     ..get('/room/status', _status)
+    ..get('/room/runs/<id>', _runDetail)
+    ..get('/room/version', _version)
     ..get('/room/rooms', _listRooms)
     ..post('/room/rooms', _postRoom)
     ..get('/room/rooms/<roomId>/turns', _listTurns)
@@ -406,6 +409,20 @@ class RoomRouter {
         for (final s in queue.list()) {...s.toJson(), 'waitingEscalationId': s.state.waitingEscalationId},
       ],
     });
+  }
+
+  Future<Response> _runDetail(Request req, String id) async {
+    final denied = _deny(req);
+    if (denied != null) return denied;
+    final payload = await runDetailPayload(queue, id);
+    if (payload == null) return _json(404, {'error': 'unknown run $id'});
+    return _json(200, payload);
+  }
+
+  Response _version(Request req) {
+    final denied = _deny(req);
+    if (denied != null) return denied;
+    return _json(200, versionPayload());
   }
 
   Future<Response> _listRooms(Request req) async {

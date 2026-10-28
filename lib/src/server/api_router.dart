@@ -8,6 +8,7 @@ import 'package:shelf_router/shelf_router.dart';
 
 import 'auth.dart';
 import 'html_view.dart';
+import 'run_detail.dart';
 import 'run_queue.dart';
 import 'supervisor.dart';
 
@@ -123,6 +124,7 @@ class GantryApi {
       ..post('/runs/<id>/resume', _resume)
       ..post('/escalations/<id>/answer', _answer)
       ..post('/callbacks/codemagic/<jobId>', _callback)
+      ..get('/version', _version)
       ..get('/ui', _uiList)
       ..get('/ui/runs/<id>', _uiRun);
     final ui = uiDir;
@@ -239,19 +241,15 @@ class GantryApi {
   Future<Response> _getRun(Request req, String id) async {
     final denied = _deny(req);
     if (denied != null) return denied;
-    final summary = queue.summary(id);
-    if (summary == null) return _json(404, {'error': 'unknown run $id'});
-    final store = EscalationStore(await queue.open(id));
-    final sup = supervisor;
-    return _json(200, {
-      'runId': id,
-      'summary': summary.toJson(),
-      'state': summary.state.toJson(),
-      'escalations': [
-        for (final e in store.list()) {...e.toJson(), 'answer': store.readAnswer(e.id)?.toJson()},
-      ],
-      'supervisor': {'executing': sup?.isExecuting(id) ?? false, 'pid': sup?.pidOf(id)},
-    });
+    final payload = await runDetailPayload(queue, id, supervisor: supervisor);
+    if (payload == null) return _json(404, {'error': 'unknown run $id'});
+    return _json(200, payload);
+  }
+
+  Response _version(Request req) {
+    final denied = _deny(req);
+    if (denied != null) return denied;
+    return _json(200, versionPayload());
   }
 
   Response _getLog(Request req, String id) {
