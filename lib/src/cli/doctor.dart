@@ -106,6 +106,9 @@ const int kDoctorMaxListedFailures = 20;
 /// Max rest-unit paths listed in one doctor --units row.
 const int kDoctorMaxListedRestFiles = 50;
 
+/// The marker a doctor --units row carries for a unit declared review: false (gated, never sent to a review mapper).
+const String kDoctorReviewSkipMarker = 'review: false (not reviewed)';
+
 /// Structural checks of a pubspec.yaml (YAML syntax errors with line info).
 List<ManifestProblem> checkPubspec(String content) {
   final issues = <ValidationIssue>[];
@@ -218,7 +221,8 @@ List<String> doctorGateLevels(StackProfile stack) {
 /// units are declared and one FAIL row per overlap; uses the shared membership function only. Per unit it also
 /// reports the estimated review mapper input (unit in full, surface of the other units - barrel surfaces for
 /// single-package units via the shared `renderOtherUnitsSurface` - prompt allowance) and WARN above
-/// [reviewWarnTokens].
+/// [reviewWarnTokens]. Units declared `review: false` are marked with `kDoctorReviewSkipMarker` and never warn on
+/// budget or review input (they get no mapper call).
 List<DoctorRow> doctorUnitRows({
   required String check,
   required ProjectSpec project,
@@ -229,6 +233,7 @@ List<DoctorRow> doctorUnitRows({
 }) {
   final byRel = <String, SourceFile>{for (final f in files) normalizeRelPath(f.relPath): f};
   final membership = computeUnitMembership(project, byRel.keys);
+  final specs = <String, ReviewUnitSpec>{for (final u in project.units) u.name: u};
   final ratio = effectiveCharsPerToken(charsPerToken);
   final surfaceMap = SurfaceExtractor.buildMap(files);
   final unitFiles = <String, List<String>>{};
@@ -244,9 +249,18 @@ List<DoctorRow> doctorUnitRows({
   for (final unit in membership.unitNames) {
     final paths = membership.filesOf(unit);
     final label = '$check/$unit';
+    final skipReview = specs[unit]?.review == false;
     if (paths.isEmpty && membership.declared) {
       if (unit != kRestUnitName) {
-        rows.add(DoctorRow(DoctorLevel.info, label, '0 files (no file matches its paths)'));
+        rows.add(
+          DoctorRow(
+            DoctorLevel.info,
+            label,
+            skipReview
+                ? '0 files (no file matches its paths); $kDoctorReviewSkipMarker'
+                : '0 files (no file matches its paths)',
+          ),
+        );
       }
       continue;
     }
@@ -279,8 +293,8 @@ List<DoctorRow> doctorUnitRows({
     final unitTokens = estimateTokensForChars(unitChars, charsPerToken: ratio);
     final surfaceTokens = estimateTokensForChars(surfaceChars, charsPerToken: ratio);
     final over = tokens > budgetTokens;
-    final warnInput = estimate > reviewWarnTokens;
-    final level = over || warnInput ? DoctorLevel.warn : DoctorLevel.ok;
+    final warnInput = !skipReview && estimate > reviewWarnTokens;
+    final level = !skipReview && (over || warnInput) ? DoctorLevel.warn : DoctorLevel.ok;
     rows.add(
       DoctorRow(
         level,
@@ -288,7 +302,8 @@ List<DoctorRow> doctorUnitRows({
         '${paths.length} files in full, ~$tokens tokens at $ratio chars/token, budget $budgetTokens: '
         '${over ? 'EXCEEDS reviewBudgetTokens' : 'within budget'}'
         '; review input ~$estimate tokens (unit $unitTokens + surface $surfaceTokens + prompt '
-        '$kReviewPromptAllowanceTokens)${warnInput ? ' WARN > $reviewWarnTokens' : ''}',
+        '$kReviewPromptAllowanceTokens)${warnInput ? ' WARN > $reviewWarnTokens' : ''}'
+        '${skipReview ? '; $kDoctorReviewSkipMarker' : ''}',
       ),
     );
   }

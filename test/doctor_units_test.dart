@@ -6,6 +6,8 @@ import 'dart:io';
 import 'package:ohlhof_software_gantry/gantry.dart';
 import 'package:test/test.dart';
 
+const _skipMarker = 'review: false (not reviewed)';
+
 const _units = [
   ReviewUnitSpec(name: 'core', paths: ['lib/core/**']),
   ReviewUnitSpec(name: 'cli', paths: ['lib/cli/**']),
@@ -150,6 +152,24 @@ List<String> _pathsWith(String prefix) => [
 int _charsOf(List<String> paths) =>
     _barrelFiles.where((f) => paths.contains(f.path)).fold<int>(0, (s, f) => s + f.content.length);
 
+/// Seeds a bare repo at `root/remote/repo.git` with [files] (repo-relative path to content) and returns its path.
+Future<String> _seedRepo(String root, Map<String, String> files) async {
+  final bare = '$root/remote/repo.git';
+  Directory(bare).createSync(recursive: true);
+  await _git(['init', '-q', '--bare', '--initial-branch=main', bare], root);
+  final seed = '$root/seed';
+  Directory(seed).createSync(recursive: true);
+  await _git(['init', '-q', '--initial-branch=main', seed], root);
+  for (final e in files.entries) {
+    _write('$seed/${e.key}', e.value);
+  }
+  await _git(['add', '-A'], seed);
+  await _git(['commit', '-q', '-m', 'seed'], seed);
+  await _git(['remote', 'add', 'origin', bare], seed);
+  await _git(['push', '-q', 'origin', 'main'], seed);
+  return bare;
+}
+
 void main() {
   group('doctorUnitRows', () {
     test('two declared units plus rest: counts, tokens at the ratio, rest files', () {
@@ -230,6 +250,69 @@ void main() {
       expect(fail.single.detail, contains('lib/cli/a.dart'));
       expect(fail.single.detail, contains('core'));
       expect(fail.single.detail, contains('cli'));
+    });
+  });
+
+  group('doctorUnitRows review flag', () {
+    const flagged = ProjectSpec(
+      name: 'app',
+      repo: '/tmp/app',
+      stack: 'dart',
+      units: [
+        ReviewUnitSpec(name: 'core', paths: ['lib/**']),
+        ReviewUnitSpec(name: 'manifests', paths: ['pubspec.yaml'], review: false),
+      ],
+    );
+    final flaggedFiles = [
+      SourceFile(path: 'app/lib/a.dart', content: 'a' * 300),
+      SourceFile(path: 'app/pubspec.yaml', content: 'name: app\n' * 30, readOnly: true),
+    ];
+
+    test('a review: false unit carries the skip marker and never warns; a default unit does not', () {
+      final rows = doctorUnitRows(
+        check: 'w/app',
+        project: flagged,
+        files: flaggedFiles,
+        charsPerToken: 2.2,
+        budgetTokens: 1,
+        reviewWarnTokens: 1,
+      );
+      final manifests = rows.where((r) => r.check == 'w/app/manifests').toList();
+      expect(manifests, isNotEmpty);
+      for (final r in manifests) {
+        expect(r.level, isNot(DoctorLevel.warn));
+        expect(r.detail, contains(_skipMarker));
+      }
+      expect(manifests.single.detail, contains('1 files in full'));
+      expect(manifests.single.detail, contains('review input ~'));
+      final core = _row(rows, 'w/app/core');
+      expect(core.detail, isNot(contains(_skipMarker)));
+      expect(core.level, DoctorLevel.warn);
+    });
+
+    test('units default to reviewed, parsed or constructed', () {
+      expect(const ReviewUnitSpec(name: 'x', paths: ['lib/**']).review, isTrue);
+      final issues = <ValidationIssue>[];
+      final parsed = ReviewUnitSpec.parseList(
+        [
+          {
+            'name': 'core',
+            'paths': ['lib/**'],
+          },
+          {
+            'name': 'manifests',
+            'paths': ['pubspec.yaml'],
+            'review': false,
+          },
+        ],
+        file: 'workspace.yaml',
+        keyPath: 'projects[0].units',
+        issues: issues,
+      );
+      expect(issues.where((i) => i.isError), isEmpty, reason: issues.join('\n'));
+      expect(parsed, hasLength(2));
+      expect(parsed.first.review, isTrue);
+      expect(parsed.last.review, isFalse);
     });
   });
 
@@ -444,6 +527,114 @@ projects:
       final plain = await doctor.run();
       expect(plain.rows.where((r) => r.check == 'w/repo/core'), isEmpty);
       expect(plain.rows.where((r) => r.check.endsWith('rest files')), isEmpty);
+    });
+
+    test('end to end: review-input column, package-barrel surface row and the review: false marker', () async {
+      root = tmp.resolveSymbolicLinksSync();
+      const pubspec = 'name: repo\nenvironment:\n  sdk: ^3.0.0\n';
+      final bare = await _seedRepo(root, {
+        'pubspec.yaml': pubspec,
+        for (final f in _barrelFiles) f.relPath: f.content,
+      });
+
+      final cfg = '$root/config';
+      _write('$cfg/workspaces/w/workspace.yaml', '''
+gantry: 0
+workspace: w
+projects:
+  - name: repo
+    repo: "$bare"
+    stack: dart
+    scopes:
+      write: [lib, packages]
+    units:
+      - name: pkg
+        paths: ["packages/pkg/**"]
+      - name: app
+        paths: ["lib/**"]
+      - name: manifests
+        paths: ["pubspec.yaml"]
+        review: false
+''');
+      final machine = MachineConfig(
+        file: 'machine.yaml',
+        name: 't',
+        home: '$root/home',
+        pathDirs: const ['/opt/homebrew/bin'],
+      );
+      final doctor = Doctor(
+        configRoot: cfg,
+        machine: machine,
+        home: '$root/home',
+        environment: {
+          'HOME': root,
+          'GIT_CONFIG_NOSYSTEM': '1',
+          'PATH': Platform.environment['PATH'] ?? '/usr/bin:/bin',
+        },
+      );
+
+      final report = await doctor.run(units: true);
+      final reason = report.format();
+      final app = report.rows.where((r) => r.check == 'w/repo/app').toList();
+      final pkg = report.rows.where((r) => r.check == 'w/repo/pkg').toList();
+      final manifests = report.rows.where((r) => r.check == 'w/repo/manifests').toList();
+      expect(app, hasLength(1), reason: reason);
+      expect(pkg, hasLength(1), reason: reason);
+      expect(manifests, hasLength(1), reason: reason);
+
+      final mirror = [
+        for (final f in _barrelFiles) SourceFile(path: 'repo/${f.relPath}', content: f.content),
+        const SourceFile(path: 'repo/pubspec.yaml', content: pubspec, readOnly: true),
+      ];
+      final mirrorApp = [
+        for (final f in mirror)
+          if (f.path.startsWith('repo/lib/')) f.path,
+      ];
+      final mirrorPkg = [
+        for (final f in mirror)
+          if (f.path.startsWith('repo/packages/pkg/')) f.path,
+      ];
+      final map = SurfaceExtractor.buildMap(mirror);
+      final barrel = renderOtherUnitsSurface(
+        map: map,
+        files: mirror,
+        unitPaths: mirrorApp,
+        otherUnits: {
+          'pkg': mirrorPkg,
+          'manifests': const ['repo/pubspec.yaml'],
+        },
+      );
+      final fullChars = map.render(excludePaths: mirrorApp.toSet()).length;
+      expect(barrel.barrelUnits, contains('pkg'));
+      expect(barrel.chars, lessThan(fullChars));
+
+      final ratio = machine.limits.charsPerToken;
+      final appChars = mirror.where((f) => mirrorApp.contains(f.path)).fold<int>(0, (s, f) => s + f.content.length);
+      final expected = estimateReviewInputTokens(unitChars: appChars, surfaceChars: barrel.chars, charsPerToken: ratio);
+
+      // (a) the review-input column of a named unit row.
+      expect(_reviewInputOf(app.single), expected, reason: reason);
+      expect(app.single.detail, contains('review input ~$expected tokens'), reason: reason);
+      expect(
+        app.single.detail,
+        contains('unit ${estimateTokensForChars(appChars, charsPerToken: ratio)} + '),
+        reason: reason,
+      );
+      expect(app.single.detail, contains('prompt $kReviewPromptAllowanceTokens'), reason: reason);
+
+      // (b) the app row sees the package unit through its barrel surface only.
+      expect(
+        app.single.detail,
+        contains('surface ${estimateTokensForChars(barrel.chars, charsPerToken: ratio)} + prompt'),
+        reason: reason,
+      );
+      expect(pkg.single.detail, contains('${mirrorPkg.length} files in full'), reason: reason);
+
+      // The review: false unit is marked and never warns.
+      expect(manifests.single.detail, contains(_skipMarker), reason: reason);
+      expect(manifests.single.level, isNot(DoctorLevel.warn), reason: reason);
+      expect(app.single.detail, isNot(contains(_skipMarker)));
+      expect(reason, contains(_skipMarker));
     });
   });
 }
