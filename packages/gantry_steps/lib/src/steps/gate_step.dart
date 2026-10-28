@@ -22,11 +22,12 @@ class GateTarget {
 
 /// The final gate logic of the gate step, reusable outside it (review fix
 /// rounds): baseline-aware gates over the changed projects (plus their blast
-/// radius, extra gates and plan acceptance tests), the import vs. manifest
-/// check, the seam check and red-first. The returned outcome carries the
-/// artifacts finalGates, finalGatesRed, touchedProjects, blastRadius and
-/// redFirst. [changedFilesOf], [projectRootOf] and [baselineRootOf] replace
-/// the workspace sandbox (tests); without them the sandbox must be prepared.
+/// radius filtered by provider apiSurface, extra gates and plan acceptance
+/// tests), the import vs. manifest check, the seam check and red-first. The
+/// returned outcome carries the artifacts finalGates, finalGatesRed,
+/// touchedProjects, blastRadius, blastRadiusSkipped and redFirst.
+/// [changedFilesOf], [projectRootOf] and [baselineRootOf] replace the
+/// workspace sandbox (tests); without them the sandbox must be prepared.
 Future<StepOutcome> runFinalGates(
   StepContext ctx,
   GateSpec spec, {
@@ -55,9 +56,26 @@ Future<StepOutcome> runFinalGates(
   }
   final touched = changedByProject.keys.toList();
   final roots = {for (final p in projects) p: rootOf(p)};
-  final dependents = spec.blastRadius == 'auto'
-      ? (BlastRadius.dependents(touched.toSet(), workspace, roots).toList()..sort())
-      : <String>[];
+  final radius = spec.blastRadius == 'auto'
+      ? BlastRadius.dependentsFiltered(
+          touched.toSet(),
+          workspace,
+          roots,
+          changedFiles: {
+            for (final e in changedByProject.entries) e.key: [for (final f in e.value) f.path],
+          },
+        )
+      : const BlastRadiusResult();
+  final dependents = radius.dependents.toList()..sort();
+  final skippedRadius = <Map<String, Object?>>[];
+  for (final e in radius.skipped.entries) {
+    skippedRadius.add({'project': e.key, 'reason': e.value});
+    ctx.emit(RunEventType.info, {
+      'blastRadiusSkipped': e.key,
+      'reason': e.value,
+      'message': 'blast radius: gates of ${e.key} skipped - ${e.value}',
+    });
+  }
 
   final targets = <GateTarget>[];
   final seen = <String>{};
@@ -97,6 +115,7 @@ Future<StepOutcome> runFinalGates(
         'gate targets: ${targets.isEmpty ? '(none)' : targets.map((t) => '${t.project}/${t.level}').join(', ')}',
     'touched': touched,
     'blastRadius': dependents,
+    if (skippedRadius.isNotEmpty) 'blastRadiusSkipped': skippedRadius,
     'targets': [for (final t in targets) t.toJson()],
     'levelsNotInStack': missingLevels,
   });
@@ -188,6 +207,7 @@ Future<StepOutcome> runFinalGates(
     'finalGatesRed': red.isNotEmpty,
     'touchedProjects': touched,
     'blastRadius': dependents,
+    if (skippedRadius.isNotEmpty) 'blastRadiusSkipped': skippedRadius,
     'redFirst': redFirst,
   };
   String label(List<GateReport> list) => list.map((r) => '${r.project}/${r.level}').join(', ');

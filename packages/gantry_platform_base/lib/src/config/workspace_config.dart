@@ -1,3 +1,5 @@
+import '../context/surface_map.dart';
+import 'glob.dart';
 import 'review_units.dart';
 import 'validation.dart';
 
@@ -46,6 +48,9 @@ class ProjectSpec {
   /// Declared review units (empty = one implicit unit covering the project).
   final List<ReviewUnitSpec> units;
 
+  /// Path globs, relative to the repo root, of the files that form the project's HTTP/API contract; empty means not declared.
+  final List<String> apiSurface;
+
   /// Creates a project spec.
   const ProjectSpec({
     required this.name,
@@ -57,6 +62,7 @@ class ProjectSpec {
     this.codemagic,
     this.keyPath = '',
     this.units = const [],
+    this.apiSurface = const [],
   });
 
   /// The runner id for gate [level].
@@ -67,6 +73,21 @@ class ProjectSpec {
 
   /// True when the project declares review units.
   bool get hasUnits => units.isNotEmpty;
+
+  /// True when the project declares an API surface.
+  bool get hasApiSurface => apiSurface.isNotEmpty;
+
+  /// True when any project-relative path of [relPaths] matches any API surface glob.
+  bool touchesApiSurface(Iterable<String> relPaths) {
+    if (apiSurface.isEmpty) return false;
+    final patterns = [for (final g in apiSurface) globToRegExp(g)];
+    for (final raw in relPaths) {
+      final p = normalizeRelPath(raw);
+      if (p.isEmpty) continue;
+      if (patterns.any((re) => re.hasMatch(p))) return true;
+    }
+    return false;
+  }
 
   /// True when the project-relative [relPath] lies inside a write scope.
   bool isWritable(String relPath) => writeScopes.any((s) => relPath == s || relPath.startsWith('$s/'));
@@ -107,9 +128,42 @@ class ProjectSpec {
     return value;
   }
 
+  static List<String> _apiSurface(FieldReader r) {
+    if (!r.data.containsKey('apiSurface')) return const [];
+    final raw = r.data['apiSurface'];
+    if (raw == null) return const [];
+    if (raw is! List) {
+      r.error('apiSurface', 'must be a list of path globs relative to the repo root, got ${describeType(raw)}');
+      return const [];
+    }
+    final out = <String>[];
+    for (var i = 0; i < raw.length; i++) {
+      final item = raw[i];
+      if (item is! String) {
+        r.issues.add(
+          ValidationIssue.error(r.file, '${r.path('apiSurface')}[$i]', 'must be a path glob, got ${describeType(item)}'),
+        );
+        continue;
+      }
+      final t = item.trim();
+      if (t.isNotEmpty && !out.contains(t)) out.add(t);
+    }
+    return out;
+  }
+
   /// Parses one `projects[i]` item; null when unusable (issues recorded).
   static ProjectSpec? fromReader(FieldReader r) {
-    r.warnUnknownKeys(const ['name', 'repo', 'branch', 'stack', 'scopes', 'runners', 'codemagic', 'units']);
+    r.warnUnknownKeys(const [
+      'name',
+      'repo',
+      'branch',
+      'stack',
+      'scopes',
+      'runners',
+      'codemagic',
+      'units',
+      'apiSurface',
+    ]);
     final name = r.str('name', required: true);
     final validName = name != null && kSimpleNamePattern.hasMatch(name);
     if (name != null && !validName) {
@@ -168,6 +222,8 @@ class ProjectSpec {
       issues: r.issues,
     );
 
+    final apiSurface = _apiSurface(r);
+
     if (!validName || repo == null || stack == null) return null;
     return ProjectSpec(
       name: name,
@@ -179,6 +235,7 @@ class ProjectSpec {
       codemagic: codemagic,
       keyPath: r.pathPrefix,
       units: List.unmodifiable(units),
+      apiSurface: List.unmodifiable(apiSurface),
     );
   }
 }
