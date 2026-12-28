@@ -77,11 +77,11 @@ commit lock, restore override, `pub get`, `--skip-worktree` → compile → tag 
 
 | Root | Path | Content |
 |---|---|---|
-| Config root | `/Users/frankohlhof/Development/ai_projects/gantry_workspaces` (versioned) | what humans/AI write |
-| Gantry home | `/Users/frankohlhof/gantry-home` (not versioned) | `runs/<runId>/`, `repos/` (Gantry's clones) |
+| Config root | `/Users/<you>/ai_projects/gantry_workspaces` (versioned) | what humans/AI write |
+| Gantry home | `/Users/<you>/gantry-home` (not versioned) | `runs/<runId>/`, `repos/` (Gantry's clones) |
 
 ```
-cd /Users/frankohlhof/Development/ai_projects/ohlhof_software_gantry && fvm dart pub get && mkdir -p build && fvm dart compile exe bin/gantry.dart -o build/gantry
+cd /Users/<you>/ai_projects/ohlhof_software_gantry && fvm dart pub get && mkdir -p build && fvm dart compile exe bin/gantry.dart -o build/gantry
 ```
 
 The alias `gantry` = `build/gantry --config-root <config root>` (in `~/.zshrc`). **The
@@ -105,9 +105,9 @@ gantry_workspaces/
 
 ```yaml
 gantry: 0
-name: frank-mac
-home: /Users/frankohlhof/gantry-home
-pathDirs: [/opt/homebrew/bin, /Users/frankohlhof/.nvm/versions/node/v22.23.2/bin]
+name: dev-mac
+home: /Users/<you>/gantry-home
+pathDirs: [/opt/homebrew/bin, /Users/<you>/.nvm/versions/node/v22.23.2/bin]
 providers:
   claude: {kind: anthropic, keyEnv: CLAUDE_API_KEY}
   gemini: {kind: gemini, keyEnv: GEMINI_API_KEY}
@@ -148,7 +148,7 @@ gantry: 0
 workspace: efh
 projects:
   - name: efh_campus_server            # = folder name
-    repo: /Users/frankohlhof/Development/ai_projects/efh_campus_server
+    repo: /Users/<you>/ai_projects/efh_campus_server
     stack: dart
     scopes: {write: [bin, lib, test, migrations]}
 edges:

@@ -1,23 +1,20 @@
 # Gantry
 
-Gantry is Ohlhof Software's run-file driven AI build engine: a Dart library,
-the `gantry` CLI and a small shelf server. It builds and changes Frank's own
-projects by running **bounded loops under a human-authored contract**:
+> **Contract-driven AI build engine (Dart CLI, library & `gantry serve`, 887 tests) paired with a React 19 / TypeScript Command Room (`ohlhof_software_gantry_web`, 285 tests).**
+>
+> 📖 **Project Overview & Architecture Site (GitHub Pages):** _See `site/index.html` (auto-deployed via `.github/workflows/pages.yml`)_
+
+Gantry is Ohlhof Software's Gen-2 run-file driven AI build engine. It builds and evolves multi-repository software projects by running **bounded loops under a human-authored contract**:
 
 - a `*.run.yaml` names fixed steps from a closed vocabulary,
-- every loop has a budget, a stop condition and a written trail (a run folder
-  with `events.jsonl`, `run.log`, `calls/`, `gates/` and a pasteable `REPORT.md`),
-- decisions Gantry is not entitled to make are **escalated**, never decided
-  silently (contract changes, manifests, CI config, security rules, unmeasured
-  external behaviour, environment failures, cost fuse, merge conflicts).
+- every loop has a budget, explicit stop conditions (`noProgressRounds`, `sameErrorTwice`, `costFuse`), and a complete written trail (`events.jsonl`, `run.log`, `calls/`, `gates/`, and a pasteable `REPORT.md`),
+- review findings are verified against real files and line numbers (`CitationValidator`) so reviewer models cannot hallucinate citations,
+- secrets named in machine config plus `Bearer`/`x-api-key` headers are scrubbed from trails (`RoomRedactor`),
+- decisions Gantry is not entitled to make are **escalated**, never decided silently (contract changes, manifests, CI config, security rules, unmeasured external behavior, environment failures, cost fuse, merge conflicts).
 
-The thesis: *context-assembled multi-call instead of context-complete single
-call*. Retrieval is an explicit, logged step (`investigate`), gates are
-baseline-aware and honest (*gates inform, never mislead*), and everything is
-config-as-code that an AI can write and Frank can read.
+The thesis: *context-assembled multi-call instead of context-complete single call*. Retrieval is an explicit, logged step (`investigate`), gates are baseline-aware and honest (*gates inform, never mislead*), and everything is config-as-code that both humans and coding agents can read and audit.
 
-This README is written for AI readers (a sparring partner writing run files)
-and for Frank.
+> **Historical Context:** Gantry was hardened directly against real multi-repo modernization work (such as the 5-repo `efh` workspace referenced in the examples below) and also self-hosted 8 Gantry-on-Gantry build runs. Real measured multi-model benchmarks across Claude Opus, DeepSeek V4 Flash, Kimi K3, and Qwen 3.8 (via Lyceum) are documented in [`GANTRY.md`](./GANTRY.md#9-models-measured-efh-benchmark--gantry-builds).
 
 ---
 
@@ -41,8 +38,8 @@ JSON Schemas for editor and AI-writer support are in `schemas/`.
 
 ```yaml
 gantry: 0
-name: frank-mac
-home: /Users/frank/gantry-home        # runs/ and repos/ live here
+name: dev-mac
+home: /Users/<you>/gantry-home       # runs/ and repos/ live here
 pathDirs: [/opt/homebrew/bin]         # PATH is NEVER inherited by children
 providers:
   claude: {kind: anthropic, keyEnv: CLAUDE_API_KEY}

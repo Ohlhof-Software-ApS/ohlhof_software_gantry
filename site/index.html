@@ -1,0 +1,401 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Gantry — Contract-Driven AI Build Engine</title>
+  <meta name="description" content="Gantry is a contract-driven AI build engine running bounded loops under JSON Schema contracts, baseline-aware gates, CitationValidator, StopRules, and a React 19 / TypeScript Command Room." />
+  <style>
+    :root {
+      --bg: #0b1120;
+      --surface: #111827;
+      --card: #162033;
+      --line: #24324a;
+      --ink: #f1f5f9;
+      --muted: #94a3b8;
+      --accent: #2dd4bf;
+      --accent-dim: rgba(45, 212, 191, 0.12);
+      --amber: #fbbf24;
+      --code-bg: #070d19;
+    }
+    * { box-sizing: border-box; }
+    html { scroll-behavior: smooth; }
+    body {
+      margin: 0;
+      font-family: Inter, ui-sans-serif, system-ui, -apple-system, sans-serif;
+      background: var(--bg);
+      color: var(--ink);
+      line-height: 1.6;
+    }
+    a { color: var(--accent); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    .wrap { max-width: 1080px; margin: 0 auto; padding: 0 24px; }
+    nav.top {
+      position: sticky; top: 0; z-index: 20;
+      backdrop-filter: blur(12px);
+      background: rgba(11, 17, 32, 0.86);
+      border-bottom: 1px solid var(--line);
+    }
+    nav.top .inner {
+      display: flex; align-items: center; justify-content: space-between;
+      gap: 16px; height: 60px;
+    }
+    .brand { font-weight: 800; letter-spacing: -0.02em; font-size: 16px; color: #fff; display: flex; align-items: center; gap: 8px; }
+    .brand-dot { width: 9px; height: 9px; border-radius: 99px; background: var(--accent); display: inline-block; }
+    .nav-links { display: flex; gap: 20px; font-size: 13.5px; color: var(--muted); flex-wrap: wrap; }
+    .nav-links a { color: var(--muted); font-weight: 500; }
+    .nav-links a:hover { color: #fff; text-decoration: none; }
+
+    header.hero {
+      padding: 72px 0 56px;
+      background: radial-gradient(900px 420px at 50% -10%, rgba(45, 212, 191, 0.14), transparent 70%);
+      border-bottom: 1px solid var(--line);
+    }
+    .eyebrow {
+      display: inline-block;
+      font-size: 12px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.09em;
+      color: var(--accent); background: var(--accent-dim);
+      border: 1px solid rgba(45, 212, 191, 0.28);
+      padding: 4px 12px; border-radius: 999px; margin-bottom: 18px;
+    }
+    h1 { margin: 0 0 16px; font-size: clamp(32px, 5vw, 48px); line-height: 1.12; letter-spacing: -0.03em; max-width: 820px; }
+    .lead { margin: 0 0 28px; font-size: 17.5px; color: var(--muted); max-width: 760px; }
+    .cta-row { display: flex; flex-wrap: wrap; gap: 12px; margin-bottom: 36px; }
+    .btn {
+      display: inline-flex; align-items: center; gap: 8px;
+      padding: 10px 18px; border-radius: 10px; font-weight: 600; font-size: 14px;
+      border: 1px solid var(--line); background: var(--card); color: #fff;
+    }
+    .btn:hover { border-color: var(--accent); text-decoration: none; }
+    .btn.primary { background: var(--accent); color: #042f2e; border-color: var(--accent); }
+    .btn.primary:hover { filter: brightness(1.06); }
+
+    .metrics {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 14px;
+    }
+    .metric {
+      background: var(--surface); border: 1px solid var(--line); border-radius: 12px; padding: 16px 18px;
+    }
+    .metric .num { font-size: 24px; font-weight: 800; color: #fff; letter-spacing: -0.02em; }
+    .metric .lbl { font-size: 12.5px; color: var(--muted); margin-top: 2px; }
+
+    section { padding: 56px 0; border-bottom: 1px solid var(--line); }
+    h2 { margin: 0 0 12px; font-size: 26px; letter-spacing: -0.02em; }
+    .sec-intro { margin: 0 0 28px; color: var(--muted); max-width: 780px; font-size: 15.5px; }
+
+    .grid-3 { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 16px; }
+    .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 18px; }
+    .card {
+      background: var(--card); border: 1px solid var(--line); border-radius: 14px; padding: 20px 22px;
+    }
+    .card h3 { margin: 0 0 8px; font-size: 16px; color: #fff; }
+    .card p { margin: 0; font-size: 14px; color: var(--muted); }
+    .tag {
+      display: inline-block; font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.06em;
+      color: var(--accent); margin-bottom: 8px;
+    }
+
+    .diagram-box {
+      background: var(--surface); border: 1px solid var(--line); border-radius: 14px;
+      padding: 20px; overflow-x: auto;
+    }
+    pre {
+      margin: 0; padding: 18px 20px; border-radius: 12px;
+      background: var(--code-bg); border: 1px solid var(--line);
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 12.8px; line-height: 1.55; color: #cbd5e1; overflow-x: auto;
+    }
+    code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 0.9em; background: rgba(148, 163, 184, 0.14); padding: 1px 5px; border-radius: 4px; color: #e2e8f0;
+    }
+    pre code { background: transparent; padding: 0; }
+
+    table { width: 100%; border-collapse: collapse; font-size: 13.8px; }
+    th, td { text-align: left; padding: 11px 12px; border-bottom: 1px solid var(--line); vertical-align: top; }
+    th { font-size: 11.5px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); background: var(--surface); }
+    .badge {
+      display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 11.5px; font-weight: 700;
+      background: var(--accent-dim); color: var(--accent);
+    }
+    .badge.warn { background: rgba(251, 191, 36, 0.14); color: var(--amber); }
+
+    ol.lessons { padding-left: 20px; margin: 0; display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 12px 32px; }
+    ol.lessons li { font-size: 14px; color: var(--muted); }
+    ol.lessons strong { color: #fff; }
+
+    footer { padding: 36px 0 56px; font-size: 13.5px; color: var(--muted); display: flex; flex-wrap: wrap; justify-content: space-between; gap: 12px; }
+  </style>
+</head>
+<body>
+  <nav class="top">
+    <div class="wrap inner">
+      <div class="brand"><span class="brand-dot"></span>Gantry</div>
+      <div class="nav-links">
+        <a href="#thesis">Thesis</a>
+        <a href="#architecture">Loop Architecture</a>
+        <a href="#guardrails">Guardrails</a>
+        <a href="#benchmarks">Open-Weight Benchmarks</a>
+        <a href="#lessons">Field Lessons</a>
+        <a href="#ecosystem">Repos</a>
+      </div>
+    </div>
+  </nav>
+
+  <header class="hero">
+    <div class="wrap">
+      <span class="eyebrow">Contract-Driven AI Build Engine · Gen 2</span>
+      <h1>Bounded AI coding loops under human-authored contracts.</h1>
+      <p class="lead">
+        Gantry is a run-file driven AI build engine (Dart CLI, library &amp; <code>gantry serve</code>) paired with a
+        <strong>React 19 / TypeScript Multi-Voice Command Room</strong>. Instead of letting autonomous agents silently guess on
+        ambiguous specs or corrupt shared files, every run executes a closed vocabulary of steps with JSON Schema contracts,
+        isolated git worktrees, baseline-aware gates, citation-checked reviews, and explicit human escalations.
+      </p>
+      <div class="cta-row">
+        <a class="btn primary" href="https://github.com/Ohlhof-Software-ApS/ohlhof_software_gantry">Engine Repo (Dart)</a>
+        <a class="btn" href="https://github.com/Ohlhof-Software-ApS/ohlhof_software_gantry_web">Command Room UI (TypeScript / React 19)</a>
+        <a class="btn" href="https://github.com/Ohlhof-Software-ApS/ohlhof_software_ai_core">Shared AI Core</a>
+      </div>
+      <div class="metrics">
+        <div class="metric"><div class="num">887 + 285</div><div class="lbl">Automated tests (Dart engine + TS/Vitest Command Room)</div></div>
+        <div class="metric"><div class="num">5 JSON Schemas</div><div class="lbl">Machine, Stack, Workspace, Plan &amp; Run contracts</div></div>
+        <div class="metric"><div class="num">8 Self-Host Runs</div><div class="lbl">Gantry-on-Gantry builds &amp; real 5-repo feature runs</div></div>
+        <div class="metric"><div class="num">EU Open-Weight</div><div class="lbl">Measured routing across DeepSeek, Kimi, Qwen (Lyceum) &amp; Claude</div></div>
+      </div>
+    </div>
+  </header>
+
+  <main class="wrap">
+    <section id="thesis">
+      <h2>The Core Thesis</h2>
+      <p class="sec-intro">
+        <strong>Context-assembled multi-call beats context-complete single call.</strong> Rather than stuffing an entire repository
+        into one opaque prompt and praying, Gantry makes retrieval, planning, execution, testing, and code review separate,
+        logged, contract-bounded phases.
+      </p>
+      <div class="grid-3">
+        <div class="card">
+          <div class="tag">Principle 01</div>
+          <h3>Gates inform, never mislead</h3>
+          <p>Baseline gates run before any edit (<code>doctor --gates</code>). Pre-existing red tests are separated from newly introduced regressions, and an oracle never parses truncated compiler logs.</p>
+        </div>
+        <div class="card">
+          <div class="tag">Principle 02</div>
+          <h3>Escalate — never decide silently</h3>
+          <p>Contract changes, protected manifests (<code>pubspec.yaml</code>, <code>package.json</code>), CI rules, security boundaries, cost fuses, and open spec trade-offs pause cleanly in the Escalation Inbox.</p>
+        </div>
+        <div class="card">
+          <div class="tag">Principle 03</div>
+          <h3>Full audit trail on disk</h3>
+          <p>Every run writes <code>events.jsonl</code>, <code>run.log</code>, raw <code>calls/</code> (including <code>*_FAILED.json</code>), gate outputs, escalations, and a pasteable <code>REPORT.md</code> with secrets scrubbed.</p>
+        </div>
+      </div>
+    </section>
+
+    <section id="architecture">
+      <h2>How a Gantry Run Executes</h2>
+      <p class="sec-intro">
+        A single <code>*.run.yaml</code> declares intent, operational decisions, knowledge references, and per-stage model routing.
+        Each work package runs inside an isolated sibling git worktree with write scopes enforced by <code>ScopedPathGuard</code>.
+      </p>
+      <div class="diagram-box">
+        <svg viewBox="0 0 980 220" width="100%" role="img" aria-label="Gantry Execution Loop Diagram">
+          <defs>
+            <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="#2dd4bf" />
+            </marker>
+          </defs>
+          <!-- Boxes -->
+          <rect x="10" y="34" width="145" height="86" rx="10" fill="#162033" stroke="#24324a" stroke-width="1.5" />
+          <text x="82" y="64" text-anchor="middle" fill="#2dd4bf" font-size="11" font-weight="700">1. CONTRACT</text>
+          <text x="82" y="84" text-anchor="middle" fill="#f1f5f9" font-size="12.5" font-weight="600">*.run.yaml</text>
+          <text x="82" y="102" text-anchor="middle" fill="#94a3b8" font-size="10.5">JSON Schema + Decisions</text>
+
+          <rect x="180" y="34" width="145" height="86" rx="10" fill="#162033" stroke="#24324a" stroke-width="1.5" />
+          <text x="252" y="64" text-anchor="middle" fill="#2dd4bf" font-size="11" font-weight="700">2. INVESTIGATE</text>
+          <text x="252" y="84" text-anchor="middle" fill="#f1f5f9" font-size="12.5" font-weight="600">Logged Retrieval</text>
+          <text x="252" y="102" text-anchor="middle" fill="#94a3b8" font-size="10.5">Dossier + Blast Radius</text>
+
+          <rect x="350" y="34" width="150" height="86" rx="10" fill="#162033" stroke="#24324a" stroke-width="1.5" />
+          <text x="425" y="64" text-anchor="middle" fill="#2dd4bf" font-size="11" font-weight="700">3. TWO-PHASE DERIVE</text>
+          <text x="425" y="84" text-anchor="middle" fill="#f1f5f9" font-size="12.5" font-weight="600">Work Packages</text>
+          <text x="425" y="102" text-anchor="middle" fill="#94a3b8" font-size="10.5">Open Qs → Escalations</text>
+
+          <rect x="525" y="34" width="170" height="86" rx="10" fill="#162033" stroke="#2dd4bf" stroke-width="1.5" />
+          <text x="610" y="64" text-anchor="middle" fill="#2dd4bf" font-size="11" font-weight="700">4. BOUNDED IMPLEMENT</text>
+          <text x="610" y="84" text-anchor="middle" fill="#f1f5f9" font-size="12.5" font-weight="600">Worktree + Gates</text>
+          <text x="610" y="102" text-anchor="middle" fill="#94a3b8" font-size="10.5">StopRules + Senior Fallback</text>
+
+          <rect x="720" y="34" width="248" height="86" rx="10" fill="#162033" stroke="#24324a" stroke-width="1.5" />
+          <text x="844" y="64" text-anchor="middle" fill="#2dd4bf" font-size="11" font-weight="700">5. VERIFY &amp; REPORT</text>
+          <text x="844" y="84" text-anchor="middle" fill="#f1f5f9" font-size="12.5" font-weight="600">CitationValidator + Judge</text>
+          <text x="844" y="102" text-anchor="middle" fill="#94a3b8" font-size="10.5">Scoped Commits + REPORT.md</text>
+
+          <!-- Arrows -->
+          <line x1="155" y1="77" x2="178" y2="77" stroke="#2dd4bf" stroke-width="1.8" marker-end="url(#arrow)" />
+          <line x1="325" y1="77" x2="348" y2="77" stroke="#2dd4bf" stroke-width="1.8" marker-end="url(#arrow)" />
+          <line x1="500" y1="77" x2="523" y2="77" stroke="#2dd4bf" stroke-width="1.8" marker-end="url(#arrow)" />
+          <line x1="695" y1="77" x2="718" y2="77" stroke="#2dd4bf" stroke-width="1.8" marker-end="url(#arrow)" />
+
+          <!-- Human-in-the-loop lane -->
+          <rect x="350" y="150" width="345" height="54" rx="10" fill="#070d19" stroke="#fbbf24" stroke-width="1.2" stroke-dasharray="5 4" />
+          <text x="522" y="173" text-anchor="middle" fill="#fbbf24" font-size="11" font-weight="700">HUMAN-IN-THE-LOOP · GANTRY WEB COMMAND ROOM (REACT 19 / TS)</text>
+          <text x="522" y="191" text-anchor="middle" fill="#94a3b8" font-size="10.5">EscalationInbox · ManualTaskList · SpendPanel · Multi-Voice Chat</text>
+          <line x1="425" y1="120" x2="425" y2="148" stroke="#fbbf24" stroke-width="1.4" stroke-dasharray="4 3" marker-end="url(#arrow)" />
+          <line x1="610" y1="148" x2="610" y2="122" stroke="#fbbf24" stroke-width="1.4" stroke-dasharray="4 3" marker-end="url(#arrow)" />
+        </svg>
+      </div>
+
+      <div class="grid-2" style="margin-top:20px;">
+        <div>
+          <h3 style="margin:0 0 10px; font-size:15px;">Example Run Contract (<code>*.run.yaml</code>)</h3>
+          <pre><code>gantry: 0
+workspace: multi-repo-app
+intent: &gt;
+  Add deterministic request prioritization without altering
+  existing auth or session persistence contracts.
+decisions:
+  - {id: d1, text: "Interactive UI requests preempt background sync."}
+  - {id: d2, kind: constraint, text: "Zero PII in server logs."}
+routing:
+  default:  "lyceum:deepseek/deepseek-v4-flash-0731"
+  fallback: ["lyceum:moonshotai/kimi-k3"]
+  fix:      "lyceum:moonshotai/kimi-k3"
+  review:   "claude:claude-opus-5-5"</code></pre>
+        </div>
+        <div>
+          <h3 style="margin:0 0 10px; font-size:15px;">Five Config Layers</h3>
+          <pre><code>&lt;config-root&gt;/
+  machine/machine.yaml           # toolchains, provider *Env names, limits
+  stacks/&lt;stack&gt;.stack.yaml      # gate templates (dart, flutter, vite-react)
+  workspaces/&lt;ws&gt;/workspace.yaml # repos, write scopes, edges, manualFiles
+  workspaces/&lt;ws&gt;/plans/*.json   # optional work-package plans
+  workspaces/&lt;ws&gt;/runs/*.yaml    # run contracts &amp; routing
+  workspaces/&lt;ws&gt;/findings.jsonl # persistent findings ledger</code></pre>
+        </div>
+      </div>
+    </section>
+
+    <section id="guardrails">
+      <h2>Verification &amp; Safety Primitives</h2>
+      <p class="sec-intro">Every guardrail in Gantry exists because an actual model failure mode triggered it during multi-repo runs.</p>
+      <div class="grid-3">
+        <div class="card">
+          <div class="tag">Anti-Hallucination</div>
+          <h3><code>CitationValidator</code></h3>
+          <p>Verifies every <code>path:line</code> finding emitted by a reviewer model against the actual checked-out files so fabricated review comments are rejected before triggering fix rounds.</p>
+        </div>
+        <div class="card">
+          <div class="tag">Loop Protection</div>
+          <h3><code>StopRules</code> &amp; Sticky Fallback</h3>
+          <p>Detects <code>noProgressRounds: 2</code>, <code>sameErrorTwice</code>, and <code>costFuse: 10x</code>. When a fast builder spirals on a riddle WP, Gantry diagnoses and hands over to a senior model (e.g. Kimi K3).</p>
+        </div>
+        <div class="card">
+          <div class="tag">Secret Hygiene</div>
+          <h3><code>RoomRedactor</code> &amp; Env Isolation</h3>
+          <p>Configs hold only environment variable <em>names</em> (<code>*Env</code>). Child shells never inherit parent environment variables by default, and redactors mask secrets plus auth headers across logs.</p>
+        </div>
+        <div class="card">
+          <div class="tag">Write Boundaries</div>
+          <h3><code>ScopedPathGuard</code> &amp; <code>manualFiles</code></h3>
+          <p>Fail-closed write gate blocks path traversal, symlinks, and out-of-scope edits. Protected manifests (<code>pubspec.yaml</code>, <code>package.json</code>) become explicit human <code>ManualTasks</code>.</p>
+        </div>
+        <div class="card">
+          <div class="tag">Cross-Repo Contracts</div>
+          <h3><code>SeamCheck</code> &amp; <code>ImportManifestCheck</code></h3>
+          <p>Tracks HTTP contracts and cross-language seams (e.g. TypeScript API types ↔ Dart JSON codecs) so transitive blast radius stays visible across multi-repo workspaces.</p>
+        </div>
+        <div class="card">
+          <div class="tag">Human Control</div>
+          <h3>Multi-Voice Command Room</h3>
+          <p><code>ohlhof_software_gantry_web</code> (TypeScript, React 19, 285 Vitest tests) renders live runs, EscalationInbox cards, spend telemetry, and multi-voice workspace rooms.</p>
+        </div>
+      </div>
+    </section>
+
+    <section id="benchmarks">
+      <h2>Measured Open-Weight vs. Frontier Routing</h2>
+      <p class="sec-intro">
+        Real production observations documented in <code>GANTRY.md</code> from running European-hosted open-weight models
+        (via <strong>Lyceum</strong>) alongside Claude Opus on real multi-repo builds and Gantry self-host runs:
+      </p>
+      <div class="diagram-box" style="padding:0; overflow-x:auto;">
+        <table>
+          <thead>
+            <tr><th>Model</th><th>Measured Role</th><th>Real Run Evidence &amp; Failure Modes</th></tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>DeepSeek V4 Flash 0731</strong><br><span class="badge">EU Open-Weight · Lyceum</span></td>
+              <td>Default Builder &amp; Investigate</td>
+              <td>Wave 2: 3/5 → 5/5 final at <strong>~$3 builder cost</strong>. Strong retrieval; occasional <code>verification_spiral</code> on ambiguous riddle WPs (cleanly handed off to Kimi K3).</td>
+            </tr>
+            <tr>
+              <td><strong>Kimi K3</strong><br><span class="badge">EU Open-Weight · Lyceum</span></td>
+              <td>Senior Fallback, Fix &amp; Shadow Judge</td>
+              <td>Finished every takeover; senior fix WPs <strong>3/4 first try</strong>; caught every behaviour breaker shown (n=4). Strict on test reach, occasionally misses vacuous guards.</td>
+            </tr>
+            <tr>
+              <td><strong>Qwen 3.8 2.4T</strong><br><span class="badge">EU Open-Weight · Lyceum</span></td>
+              <td>Config B Builder</td>
+              <td>Wave 2: <strong>3/5 → 5/5</strong>, 0 failed calls, 61 min end-to-end (n=1).</td>
+            </tr>
+            <tr>
+              <td><strong>Claude Opus 5.5</strong><br><span class="badge">Frontier Judge</span></td>
+              <td>Primary Code Reviewer</td>
+              <td>Highest trust as judge; reliably detects vacuous guards and hollow tests that pass naive CI gates.</td>
+            </tr>
+            <tr>
+              <td><strong>MiniMax M3</strong><br><span class="badge warn">Dropped</span></td>
+              <td>Disqualified in Eval</td>
+              <td>Schema noncompliant and certified a vacuous guard — eliminated via measured run evidence rather than vibes.</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section id="lessons">
+      <h2>Hard-Won Field Lessons</h2>
+      <p class="sec-intro">Selected operational rules codified in <code>GANTRY.md §12</code> after running hundreds of model calls across multi-repo workspaces:</p>
+      <ol class="lessons">
+        <li><strong>A new test counts only after it was red once.</strong> Green-on-first-write tests frequently assert mocks or tautologies.</li>
+        <li><strong>An oracle that parses a truncated log is blind.</strong> Always parse full compiler/test output before classifying a failure.</li>
+        <li><strong>Open trade-offs in a spec make flash models spiral.</strong> Resolve architectural forks upfront via two-phase derive &amp; escalations.</li>
+        <li><strong>Unit tests prove parts, not wiring.</strong> Every new state mutation needs a real production call site and a path test.</li>
+        <li><strong>Review finds what gates can't.</strong> Passing CI does not catch hollow tests or vacuous guards — and review verdicts must fail on majors.</li>
+        <li><strong>A re-review is a fresh draw.</strong> Bound re-reviews strictly to prior follow-ups and the fix diff to avoid moving goalposts.</li>
+        <li><strong>Knowledge holds lessons &amp; decisions, never code facts.</strong> Code facts drift immediately; always retrieve live code during <code>investigate</code>.</li>
+        <li><strong>Producer/consumer WP splits invite hollow tests.</strong> Keep contract producers and consumers aligned in test scope.</li>
+      </ol>
+    </section>
+
+    <section id="ecosystem">
+      <h2>The Gantry Ecosystem</h2>
+      <div class="grid-3">
+        <div class="card">
+          <div class="tag">Core Engine · Dart</div>
+          <h3><a href="https://github.com/Ohlhof-Software-ApS/ohlhof_software_gantry">ohlhof_software_gantry</a></h3>
+          <p>4-package Dart engine, CLI, JSON Schemas, <code>gantry serve</code>, <code>CitationValidator</code>, <code>StopRules</code>, <code>RoomRedactor</code> — 887 automated tests.</p>
+        </div>
+        <div class="card">
+          <div class="tag">Command Room · TypeScript / React 19</div>
+          <h3><a href="https://github.com/Ohlhof-Software-ApS/ohlhof_software_gantry_web">ohlhof_software_gantry_web</a></h3>
+          <p>Multi-Voice Command Room, EscalationInbox, ManualTaskList, StatusBoard, SpendPanel — 10.7k LOC TypeScript + 285 Vitest tests.</p>
+        </div>
+        <div class="card">
+          <div class="tag">Shared LLM Core · Pure Dart</div>
+          <h3><a href="https://github.com/Ohlhof-Software-ApS/ohlhof_software_ai_core">ohlhof_software_ai_core</a></h3>
+          <p>4 structured providers, 4-dialect schema compiler, O(n) KMP <code>StreamWatchdog</code>, <code>ScopedPathGuard</code>, <code>ShellRunner</code> — 123 passing tests.</p>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="wrap">
+    <div>Gantry · Open-source under MIT License · Built by Frank Ole Ohlhof (Ohlhof Software ApS)</div>
+    <div><a href="https://github.com/Ohlhof-Software-ApS/ohlhof_software_gantry">GitHub</a> · <a href="https://ohlhof-software.dk">ohlhof-software.dk</a></div>
+  </footer>
+</body>
+</html>
